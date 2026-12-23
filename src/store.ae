@@ -1,0 +1,543 @@
+// L2 append-only event log storage for memlog.
+//
+// events.jsonl is the authoritative source of truth: one compact standard
+// Event per line, written only in append mode and never rewritten in place.
+
+use "./types.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+/// The L2 directory under a memlog data directory.
+pub fn l2_dir(data_dir: &string) -> string {
+    return child(data_dir, "l2");
+}
+
+/// The canonical L2 event log path for a data directory.
+pub fn l2_events_path(data_dir: &string) -> string {
+    return child(l2_dir(data_dir), "events.jsonl");
+}
+
+/// The canonical external-log offset store path for a data directory.
+pub fn l2_offsets_path(data_dir: &string) -> string {
+    return child(l2_dir(data_dir), "offsets.json");
+}
+
+fn store_copy_string(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn store_kv_string(key: &string, value: &string) -> string {
+    return json_quote(key) + ":" + json_quote(value);
+}
+
+fn store_kv_i64(key: &string, value: i64) -> string {
+    return json_quote(key) + ":" + to_string(value);
+}
+
+fn store_kv_f64(key: &string, value: f64) -> string {
+    return json_quote(key) + ":" + store_f64_json(value);
+}
+
+fn store_f64_json(value: f64) -> string {
+    if value != value {
+        return "1.0";
+    }
+    let text = to_string(value);
+    if text == "inf" || text == "-inf" {
+        return "1.0";
+    }
+    return text;
+}
+
+fn store_valid_role(role: &string) -> bool {
+    return role == "user"
+        || role == "assistant"
+        || role == "tool"
+        || role == "decision";
+}
+
+fn store_required_string(
+    doc: &JsonDoc,
+    node: i64,
+    key: &string
+) -> Result[string, string] {
+    let field = json_member(doc, node, key);
+    if field < 0 {
+        return Result[string, string]::Err("missing field " + key);
+    }
+    if json_kind(doc, field) != 3 {
+        return Result[string, string]::Err("field " + key + " must be a string");
+    }
+    return Result[string, string]::Ok(json_text(doc, field));
+}
+
+fn store_optional_string(
+    doc: &JsonDoc,
+    node: i64,
+    key: &string
+) -> Result[string, string] {
+    let field = json_member(doc, node, key);
+    if field < 0 {
+        return Result[string, string]::Ok("");
+    }
+    if json_kind(doc, field) != 3 {
+        return Result[string, string]::Err("field " + key + " must be a string");
+    }
+    return Result[string, string]::Ok(json_text(doc, field));
+}
+
+fn store_parse_event_doc(doc: &JsonDoc) -> Result[Event, string] {
+    if !doc.ok {
+        return Result[Event, string]::Err("invalid event JSON: " + doc.error);
+    }
+    if json_kind(doc, doc.root) != 5 {
+        return Result[Event, string]::Err("event JSON must be an object");
+    }
+
+    var id = "";
+    match store_required_string(doc, doc.root, "id") {
+        Result::Ok(value) => { id = store_copy_string(value); }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+    var session_id = "";
+    match store_required_string(doc, doc.root, "session_id") {
+        Result::Ok(value) => { session_id = store_copy_string(value); }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+    var project_root = "";
+    match store_optional_string(doc, doc.root, "project_root") {
+        Result::Ok(value) => { project_root = store_copy_string(value); }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+    var role = "";
+    match store_required_string(doc, doc.root, "role") {
+        Result::Ok(value) => { role = store_copy_string(value); }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+    var content = "";
+    match store_required_string(doc, doc.root, "content") {
+        Result::Ok(value) => { content = store_copy_string(value); }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+    var tool_name = "";
+    match store_optional_string(doc, doc.root, "tool_name") {
+        Result::Ok(value) => { tool_name = store_copy_string(value); }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+    var touched_files = "";
+    match store_optional_string(doc, doc.root, "touched_files") {
+        Result::Ok(value) => { touched_files = store_copy_string(value); }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+
+    if len(id) == 0 {
+        return Result[Event, string]::Err("field id must not be empty");
+    }
+    if len(session_id) == 0 {
+        return Result[Event, string]::Err("field session_id must not be empty");
+    }
+    if !store_valid_role(role) {
+        return Result[Event, string]::Err(
+            "field role must be user, assistant, tool, or decision"
+        );
+    }
+
+    let ts_node = json_member(doc, doc.root, "timestamp");
+    if ts_node < 0 {
+        return Result[Event, string]::Err("missing field timestamp");
+    }
+    if json_kind(doc, ts_node) != 2 {
+        return Result[Event, string]::Err("field timestamp must be an integer");
+    }
+    let ts_text = json_number_text(doc, ts_node);
+    var timestamp = 0;
+    match parse_int(ts_text) {
+        IntResult::Ok(value) => {
+            timestamp = value;
+        }
+        IntResult::Err(_) => {
+            return Result[Event, string]::Err("field timestamp must be an integer");
+        }
+    }
+
+    var weight = 1.0;
+    let weight_node = json_member(doc, doc.root, "weight");
+    if weight_node >= 0 {
+        if json_kind(doc, weight_node) != 2 {
+            return Result[Event, string]::Err("field weight must be a number");
+        }
+        weight = json_number(doc, weight_node);
+    }
+
+    return Result[Event, string]::Ok(Event {
+        id: id,
+        session_id: session_id,
+        project_root: project_root,
+        timestamp: timestamp,
+        role: role,
+        content: content,
+        tool_name: tool_name,
+        touched_files: touched_files,
+        weight: weight,
+    });
+}
+
+/// Copy an Event into an owned value. Useful when reading an element of a
+/// borrowed vector or a match payload.
+pub fn copy_event(ev: &Event) -> Event {
+    return Event {
+        id: store_copy_string(ev.id),
+        session_id: store_copy_string(ev.session_id),
+        project_root: store_copy_string(ev.project_root),
+        timestamp: ev.timestamp,
+        role: store_copy_string(ev.role),
+        content: store_copy_string(ev.content),
+        tool_name: store_copy_string(ev.tool_name),
+        touched_files: store_copy_string(ev.touched_files),
+        weight: ev.weight,
+    };
+}
+
+/// Serialize one Event as a compact, deterministic JSON object.
+pub fn event_to_json(ev: &Event) -> string {
+    var out = "{";
+    out += store_kv_string("id", ev.id);
+    out += ",";
+    out += store_kv_string("session_id", ev.session_id);
+    out += ",";
+    out += store_kv_string("project_root", ev.project_root);
+    out += ",";
+    out += store_kv_i64("timestamp", ev.timestamp);
+    out += ",";
+    out += store_kv_string("role", ev.role);
+    out += ",";
+    out += store_kv_string("content", ev.content);
+    out += ",";
+    out += store_kv_string("tool_name", ev.tool_name);
+    out += ",";
+    out += store_kv_string("touched_files", ev.touched_files);
+    out += ",";
+    out += store_kv_f64("weight", ev.weight);
+    out += "}";
+    return out;
+}
+
+/// Deserialize and validate one Event JSON object.
+pub fn event_from_json(line: &string) -> Result[Event, string] {
+    let doc = json_parse(line);
+    return store_parse_event_doc(&doc);
+}
+
+/// Compatibility alias for event_to_json.
+pub fn serialize_event(ev: &Event) -> string {
+    return event_to_json(ev);
+}
+
+/// Compatibility alias for event_from_json.
+pub fn deserialize_event(line: &string) -> Result[Event, string] {
+    return event_from_json(line);
+}
+
+/// Serialize a vector of Events as JSONL text (each line newline-terminated).
+pub fn events_to_jsonl(events: &Vec[Event]) -> string {
+    var out = "";
+    var i = 0;
+    while i < len(events) {
+        out += event_to_json(&events[i]);
+        out += "\n";
+        i += 1;
+    }
+    return out;
+}
+
+/// Parse valid Event lines from JSONL text, skipping blank or corrupt lines.
+pub fn events_from_jsonl(text: &string) -> Vec[Event] {
+    var events: Vec[Event] = Vec[];
+    let raw_lines = lines(text);
+    var i = 0;
+    while i < len(raw_lines) {
+        let line = trim(raw_lines[i]);
+        if len(line) > 0 {
+            let parsed = event_from_json(line);
+            match parsed {
+                Result::Ok(ev) => {
+                    push(events, copy_event(ev));
+                }
+                Result::Err(_) => {}
+            }
+        }
+        i += 1;
+    }
+    return events;
+}
+
+/// Strict JSONL parser: the first malformed event fails the whole load.
+pub fn try_events_from_jsonl(text: &string) -> Result[Vec[Event], string] {
+    var events: Vec[Event] = Vec[];
+    let raw_lines = lines(text);
+    var i = 0;
+    while i < len(raw_lines) {
+        let line = trim(raw_lines[i]);
+        if len(line) > 0 {
+            let parsed = event_from_json(line);
+            match parsed {
+                Result::Ok(ev) => {
+                    push(events, copy_event(ev));
+                }
+                Result::Err(reason) => {
+                    return Result[Vec[Event], string]::Err(
+                        "line " + to_string(i + 1) + ": " + reason
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+    return Result[Vec[Event], string]::Ok(events);
+}
+
+fn store_resolve_events_path(path: &string) -> string {
+    if len(path) > 0 && is_dir(path) {
+        return l2_events_path(path);
+    }
+    if ends_with(path, ".jsonl") {
+        return store_copy_string(path);
+    }
+    return l2_events_path(path);
+}
+
+fn store_ensure_parent(path: &string) -> () {
+    let dir = parent(path);
+    if len(dir) > 0 && !is_dir(dir) {
+        let _created = mkdir(dir);
+    }
+}
+
+fn store_utf8_prefix_bytes(text: &string, max_bytes: i64) -> string {
+    if max_bytes <= 0 {
+        return "";
+    }
+    if len(text) <= max_bytes {
+        return store_copy_string(text);
+    }
+    let raw = bytes(text);
+    var cut = max_bytes;
+    while cut > 0 && (raw[cut] & 192) == 128 {
+        cut -= 1;
+    }
+    return slice(text, 0, cut);
+}
+
+/// Append one Event as one JSONL line. `path` may be the events.jsonl path, an
+/// existing data directory, or a new data directory (gets /l2/events.jsonl).
+pub fn try_append_event(path: &string, ev: &Event) -> WriteResult {
+    let resolved = store_resolve_events_path(path);
+    store_ensure_parent(resolved);
+    let line = event_to_json(ev) + "\n";
+    return append_text(resolved, line);
+}
+
+/// Append several Events in a single open/write/close operation.
+pub fn try_append_events(path: &string, events: &Vec[Event]) -> WriteResult {
+    if len(events) == 0 {
+        return WriteResult::Ok(0);
+    }
+    let resolved = store_resolve_events_path(path);
+    store_ensure_parent(resolved);
+    var body = "";
+    var i = 0;
+    while i < len(events) {
+        body += event_to_json(&events[i]);
+        body += "\n";
+        i += 1;
+    }
+    return append_text(resolved, body);
+}
+
+/// Boolean append helper used by callers that only need success/failure.
+pub fn append_event(path: &string, ev: &Event) -> bool {
+    match try_append_event(path, ev) {
+        WriteResult::Ok(_) => { return true; }
+        WriteResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+/// Boolean batch append helper.
+pub fn append_events(path: &string, events: &Vec[Event]) -> bool {
+    match try_append_events(path, events) {
+        WriteResult::Ok(_) => { return true; }
+        WriteResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+/// Load all valid Events from events.jsonl. Missing files and corrupt lines
+/// are ignored so the append-only log remains recoverable.
+pub fn load_events(path: &string) -> Vec[Event] {
+    let resolved = store_resolve_events_path(path);
+    match read_text(resolved) {
+        ReadResult::Ok(text) => {
+            return events_from_jsonl(text);
+        }
+        ReadResult::Err(_) => {}
+    }
+    var empty: Vec[Event] = Vec[];
+    return empty;
+}
+
+/// Load events strictly, reporting the first malformed line. A missing file is
+/// an empty log.
+pub fn try_load_events(path: &string) -> Result[Vec[Event], string] {
+    let resolved = store_resolve_events_path(path);
+    if !exists(resolved) {
+        var empty: Vec[Event] = Vec[];
+        return Result[Vec[Event], string]::Ok(empty);
+    }
+    match read_text(resolved) {
+        ReadResult::Ok(text) => {
+            return try_events_from_jsonl(text);
+        }
+        ReadResult::Err(reason) => {
+            return Result[Vec[Event], string]::Err(
+                "cannot read events file: " + reason
+            );
+        }
+    }
+    return Result[Vec[Event], string]::Err("cannot read events file");
+}
+
+/// Load events from `<data_dir>/l2/events.jsonl`.
+pub fn load_events_from_data_dir(data_dir: &string) -> Vec[Event] {
+    return load_events(l2_events_path(data_dir));
+}
+
+/// Append an Event to `<data_dir>/l2/events.jsonl`.
+pub fn append_event_to_data_dir(data_dir: &string, ev: &Event) -> bool {
+    return append_event(l2_events_path(data_dir), ev);
+}
+
+/// Sum the UTF-8 content bytes of a vector of Events.
+pub fn context_bytes(events: &Vec[Event]) -> i64 {
+    var total = 0;
+    var i = 0;
+    while i < len(events) {
+        total += len(events[i].content);
+        i += 1;
+    }
+    return total;
+}
+
+/// Read an ordered context window around `event_id` within `session_id`.
+///
+/// The window contains up to `window_before` events before the anchor and up
+/// to `window_after` events after it, all from the same session, in log order.
+/// The anchor is always retained when `max_bytes > 0`. If the window exceeds
+/// the UTF-8 content byte budget, the farthest events from the anchor are
+/// dropped first; if the anchor alone is too large, its content is truncated
+/// on a UTF-8 boundary to fit `max_bytes`.
+pub fn read_context(
+    events: &Vec[Event],
+    session_id: &string,
+    event_id: &string,
+    window_before: i64,
+    window_after: i64,
+    max_bytes: i64
+) -> Vec[Event] {
+    var empty: Vec[Event] = Vec[];
+    if max_bytes <= 0 || len(events) == 0 || len(event_id) == 0 {
+        return empty;
+    }
+
+    var session_positions: Vec[i64] = Vec[];
+    var i = 0;
+    while i < len(events) {
+        if len(session_id) == 0 || events[i].session_id == session_id {
+            push(session_positions, i);
+        }
+        i += 1;
+    }
+
+    var anchor_pos = -1;
+    var p = 0;
+    while p < len(session_positions) {
+        let event_index = session_positions[p];
+        if events[event_index].id == event_id {
+            anchor_pos = p;
+            break;
+        }
+        p += 1;
+    }
+    if anchor_pos < 0 {
+        return empty;
+    }
+
+    var before_n = window_before;
+    if before_n < 0 { before_n = 0; }
+    var after_n = window_after;
+    if after_n < 0 { after_n = 0; }
+
+    var start = 0;
+    if before_n <= anchor_pos {
+        start = anchor_pos - before_n;
+    }
+    let available_after = len(session_positions) - anchor_pos - 1;
+    var take_after = after_n;
+    if take_after > available_after {
+        take_after = available_after;
+    }
+    var end = anchor_pos + take_after + 1;
+
+    var total = 0;
+    var j = start;
+    while j < end {
+        let event_index = session_positions[j];
+        total += len(events[event_index].content);
+        j += 1;
+    }
+
+    // Drop the event farthest from the anchor until the window fits. Ties
+    // drop the earlier event first, keeping a contiguous chronological range.
+    while total > max_bytes && (end - start) > 1 {
+        let left_dist = anchor_pos - start;
+        let right_dist = (end - 1) - anchor_pos;
+        if left_dist >= right_dist && left_dist > 0 {
+            let event_index = session_positions[start];
+            total -= len(events[event_index].content);
+            start += 1;
+        } else if right_dist > 0 {
+            end -= 1;
+            let event_index = session_positions[end];
+            total -= len(events[event_index].content);
+        } else {
+            break;
+        }
+    }
+
+    var result: Vec[Event] = Vec[];
+    j = start;
+    while j < end {
+        let event_index = session_positions[j];
+        var copy = copy_event(&events[event_index]);
+        if j == anchor_pos && total > max_bytes {
+            copy.content = store_utf8_prefix_bytes(events[event_index].content, max_bytes);
+        }
+        push(result, copy);
+        j += 1;
+    }
+    return result;
+}

@@ -1,0 +1,1730 @@
+// Shallow sleep (Git-aware stale marks) and deep sleep (L0 Markdown health).
+
+use "./types.ae";
+use "./profile.ae";
+use "./store.ae";
+use "./ingest.ae";
+use "./index.ae";
+use "../../ae/ae/std/core/json_value.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/core/utf8.ae";
+use "../../ae/ae/std/core/string_utils.ae";
+
+pub struct FileStaleInfo {
+    file: string,
+    full_path: string,
+    exists: bool,
+    status: string,
+    changed_at: i64,
+    commit_time: i64,
+    mtime: i64,
+    stale: bool,
+    reason: string,
+}
+
+pub struct StaleMark {
+    event_id: string,
+    session_id: string,
+    project_root: string,
+    stale: bool,
+    changed_at: i64,
+    reason: string,
+    files: Vec[FileStaleInfo],
+}
+
+pub struct ShallowSleepReport {
+    event_count: i64,
+    file_count: i64,
+    stale_count: i64,
+    clean_count: i64,
+    marks: Vec[StaleMark],
+}
+
+struct SleepResolvedPath {
+    full_path: string,
+    git_path: string,
+    in_repo: bool,
+}
+
+struct SleepBaseFile {
+    file: string,
+    full_path: string,
+    exists: bool,
+    status: string,
+    changed_at: i64,
+    commit_time: i64,
+    mtime: i64,
+    git_ok: bool,
+}
+
+struct SleepProbeCache {
+    keys: Vec[string],
+    files: Vec[SleepBaseFile],
+}
+
+pub struct DuplicateRule {
+    source: string,
+    rule: string,
+    first_line: i64,
+    line: i64,
+    last_line: i64,
+    count: i64,
+}
+
+pub struct BrokenReference {
+    source: string,
+    line: i64,
+    reference: string,
+    resolved_path: string,
+    reason: string,
+}
+
+pub struct DeepSleepReport {
+    healthy: bool,
+    checked_lines: i64,
+    files_checked: i64,
+    duplicate_count: i64,
+    duplicate_line_count: i64,
+    broken_reference_count: i64,
+    issues: i64,
+    duplicate_rules: Vec[DuplicateRule],
+    broken_references: Vec[BrokenReference],
+}
+
+pub struct DeepSleepCursor {
+    cursor: i64,
+    processed_events: i64,
+    skipped_lines: i64,
+    events: Vec[Event],
+}
+
+pub struct DeepSleepResult {
+    report: DeepSleepReport,
+    cursor: DeepSleepCursor,
+}
+
+fn sleep_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn sleep_is_ascii_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn sleep_is_ascii_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn sleep_is_ascii_alnum(b: i64) -> bool {
+    return sleep_is_ascii_alpha(b) || sleep_is_ascii_digit(b);
+}
+
+fn sleep_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+fn sleep_effective_repo(project_root: &string) -> string {
+    let root = trim(project_root);
+    if len(root) > 0 {
+        return normalize(root);
+    }
+    match cwd() {
+        ReadResult::Ok(here) => { return normalize(here); }
+        ReadResult::Err(_) => { return ""; }
+    }
+    return "";
+}
+
+fn sleep_strip_quotes(text: &string) -> string {
+    var value = trim(text);
+    let size = len(value);
+    if size >= 2 {
+        let is_double = starts_with(value, "\"") && ends_with(value, "\"");
+        let is_single = starts_with(value, "'") && ends_with(value, "'");
+        if is_double || is_single {
+            value = trim(slice(value, 1, size - 1));
+        }
+    }
+    return value;
+}
+
+fn sleep_clean_file_text(raw: &string) -> string {
+    let stripped = sleep_strip_quotes(raw);
+    if len(stripped) == 0 {
+        return "";
+    }
+    let replaced = replace(stripped, "\\", "/");
+    return normalize(replaced);
+}
+
+fn sleep_ascii_prefix_equal(left: &string, right: &string) -> bool {
+    if len(left) < len(right) {
+        return false;
+    }
+    let a = bytes(left);
+    let b = bytes(right);
+    var i = 0;
+    while i < len(b) {
+        if sleep_lower_byte(a[i]) != sleep_lower_byte(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn sleep_path_has_prefix(path: &string, root: &string) -> bool {
+    if len(root) == 0 || len(path) <= len(root) {
+        return false;
+    }
+    if !sleep_ascii_prefix_equal(path, root) {
+        return false;
+    }
+    if ends_with(root, "/") {
+        return true;
+    }
+    return slice(path, len(root), len(root) + 1) == "/";
+}
+
+fn sleep_relative_to_root(root: &string, path: &string) -> string {
+    if len(root) == 0 || len(path) <= len(root) {
+        return "";
+    }
+    if ends_with(root, "/") {
+        return slice(path, len(root), len(path));
+    }
+    return slice(path, len(root) + 1, len(path));
+}
+
+fn sleep_resolve_touched(repo: &string, raw: &string) -> SleepResolvedPath {
+    let file = sleep_clean_file_text(raw);
+    if len(file) == 0 {
+        return SleepResolvedPath {
+            full_path: "",
+            git_path: "",
+            in_repo: false,
+        };
+    }
+    if is_absolute(file) {
+        let root = normalize(repo);
+        if sleep_path_has_prefix(file, root) {
+            let full_copy = sleep_copy(file);
+            let git_path = sleep_relative_to_root(root, file);
+            return SleepResolvedPath {
+                full_path: full_copy,
+                git_path: git_path,
+                in_repo: true,
+            };
+        }
+        let full_copy = sleep_copy(file);
+        let git_copy = sleep_copy(file);
+        return SleepResolvedPath {
+            full_path: full_copy,
+            git_path: git_copy,
+            in_repo: false,
+        };
+    }
+    let git_path = sleep_copy(file);
+    var full = sleep_copy(file);
+    if len(repo) > 0 {
+        full = child(repo, file);
+    }
+    return SleepResolvedPath {
+        full_path: normalize(full),
+        git_path: git_path,
+        in_repo: len(repo) > 0,
+    };
+}
+
+fn sleep_git_run(repo: &string, arguments: &Vec[string]) -> CommandResult {
+    var command: Vec[string] = strvec_new();
+    push(command, "-C");
+    push(command, sleep_copy(repo));
+    var i = 0;
+    while i < len(arguments) {
+        push(command, sleep_copy(arguments[i]));
+        i += 1;
+    }
+    return run_command("git", command);
+}
+
+fn sleep_status_from_porcelain(output: &string) -> string {
+    let rows = lines(output);
+    if len(rows) == 0 {
+        return "clean";
+    }
+    var row = trim(rows[0]);
+    var i = 0;
+    while i < len(rows) && len(row) == 0 {
+        i += 1;
+        if i < len(rows) {
+            row = trim(rows[i]);
+        }
+    }
+    if len(row) == 0 {
+        return "clean";
+    }
+    if len(row) < 2 {
+        return "changed";
+    }
+    let x = slice(row, 0, 1);
+    let y = slice(row, 1, 2);
+    if x == "D" || y == "D" {
+        return "deleted";
+    }
+    if x == "R" || y == "R" {
+        return "renamed";
+    }
+    if x == "?" || y == "?" {
+        return "untracked";
+    }
+    if x == "A" || y == "A" {
+        return "added";
+    }
+    if x == "U" || y == "U" {
+        return "conflicted";
+    }
+    if x == "M" || y == "M" || x == "T" || y == "T" {
+        return "modified";
+    }
+    return "changed";
+}
+
+fn sleep_git_status(repo: &string, path: &string) -> string {
+    var arguments: Vec[string] = strvec_new();
+    push(arguments, "status");
+    push(arguments, "--porcelain");
+    push(arguments, "--");
+    push(arguments, sleep_copy(path));
+    match sleep_git_run(repo, &arguments) {
+        CommandResult::Ok(finished) => {
+            if finished.status != 0 {
+                return "not_git";
+            }
+            return sleep_status_from_porcelain(finished.output);
+        }
+        CommandResult::Err(_) => {
+            return "git_error";
+        }
+    }
+    return "not_git";
+}
+
+fn sleep_git_commit_time(repo: &string, path: &string) -> i64 {
+    var arguments: Vec[string] = strvec_new();
+    push(arguments, "log");
+    push(arguments, "-1");
+    push(arguments, "--format=%ct");
+    push(arguments, "--");
+    push(arguments, sleep_copy(path));
+    match sleep_git_run(repo, &arguments) {
+        CommandResult::Ok(finished) => {
+            if finished.status != 0 {
+                return 0;
+            }
+            let rows = lines(finished.output);
+            if len(rows) == 0 {
+                return 0;
+            }
+            let stamp = trim(rows[0]);
+            if len(stamp) == 0 {
+                return 0;
+            }
+            match parse_int(stamp) {
+                IntResult::Ok(value) => { return value; }
+                IntResult::Err(_) => { return 0; }
+            }
+        }
+        CommandResult::Err(_) => {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+fn sleep_file_mtime(path: &string) -> i64 {
+    match try_file_info(path) {
+        FileResult::Ok(meta) => {
+            if meta.is_dir {
+                return 0;
+            }
+            return meta.mtime;
+        }
+        FileResult::Err(_) => {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+fn sleep_is_dirty_status(status: &string) -> bool {
+    return status == "modified"
+    || status == "deleted"
+    || status == "renamed"
+    || status == "untracked"
+    || status == "added"
+    || status == "conflicted"
+    || status == "changed";
+}
+
+fn sleep_probe_uncached(repo: &string, raw_file: &string) -> SleepBaseFile {
+    let file = sleep_clean_file_text(raw_file);
+    if len(file) == 0 {
+        return SleepBaseFile {
+            file: "",
+            full_path: "",
+            exists: false,
+            status: "missing",
+            changed_at: 0,
+            commit_time: 0,
+            mtime: 0,
+            git_ok: false,
+        };
+    }
+    let resolved = sleep_resolve_touched(repo, raw_file);
+    let full_path = sleep_copy(resolved.full_path);
+    let git_path = sleep_copy(resolved.git_path);
+    let in_repo = resolved.in_repo;
+    let file_exists = len(full_path) > 0 && exists(full_path);
+    let mtime = sleep_if_exists_mtime(full_path, file_exists);
+    var status = "missing";
+    var git_ok = false;
+    var commit_time = 0;
+    if in_repo && len(git_path) > 0 {
+        let observed = sleep_git_status(repo, git_path);
+        if observed == "not_git" || observed == "git_error" {
+            if file_exists {
+                status = observed;
+            } else {
+                status = "missing";
+            }
+        } else {
+            git_ok = true;
+            commit_time = sleep_git_commit_time(repo, git_path);
+            status = observed;
+            if status == "clean" && !file_exists {
+                status = "missing";
+            }
+        }
+    } else {
+        if file_exists {
+            status = "not_git";
+        } else {
+            status = "missing";
+        }
+    }
+    if !file_exists && status == "clean" {
+        status = "missing";
+    }
+    var changed_at = mtime;
+    if git_ok {
+        if status == "clean" {
+            changed_at = commit_time;
+        } else {
+            if commit_time > mtime {
+                changed_at = commit_time;
+            } else {
+                changed_at = mtime;
+            }
+        }
+    }
+    return SleepBaseFile {
+        file: file,
+        full_path: full_path,
+        exists: file_exists,
+        status: status,
+        changed_at: changed_at,
+        commit_time: commit_time,
+        mtime: mtime,
+        git_ok: git_ok,
+    };
+}
+
+fn sleep_if_exists_mtime(path: &string, file_exists: bool) -> i64 {
+    if !file_exists {
+        return 0;
+    }
+    return sleep_file_mtime(path);
+}
+
+fn sleep_copy_base(base: &SleepBaseFile) -> SleepBaseFile {
+    return SleepBaseFile {
+        file: sleep_copy(base.file),
+        full_path: sleep_copy(base.full_path),
+        exists: base.exists,
+        status: sleep_copy(base.status),
+        changed_at: base.changed_at,
+        commit_time: base.commit_time,
+        mtime: base.mtime,
+        git_ok: base.git_ok,
+    };
+}
+
+fn sleep_cache_probe(
+cache: &mut SleepProbeCache,
+key: &string,
+repo: &string,
+raw_file: &string
+) -> SleepBaseFile {
+    var i = 0;
+    while i < len(cache.keys) {
+        if cache.keys[i] == key {
+            return sleep_copy_base(&cache.files[i]);
+        }
+        i += 1;
+    }
+    let probed = sleep_probe_uncached(repo, raw_file);
+    push(cache.keys, sleep_copy(key));
+    push(cache.files, sleep_copy_base(&probed));
+    return probed;
+}
+
+fn sleep_evaluate_file(base: &SleepBaseFile, event_ts: i64) -> FileStaleInfo {
+    var stale = false;
+    var reason = "unchanged since event";
+    if !base.exists {
+        stale = true;
+        if base.status == "deleted" {
+            reason = "file is deleted in git";
+        } else {
+            reason = "file is missing";
+        }
+    } else if sleep_is_dirty_status(base.status) {
+        stale = true;
+        if base.status == "modified" {
+            reason = "uncommitted modification";
+        } else if base.status == "untracked" {
+            reason = "untracked file";
+        } else if base.status == "added" {
+            reason = "newly added file";
+        } else if base.status == "renamed" {
+            reason = "renamed file";
+        } else if base.status == "conflicted" {
+            reason = "merge conflict";
+        } else if base.status == "deleted" {
+            reason = "file is deleted in git";
+        } else {
+            reason = "git status " + sleep_copy(base.status);
+        }
+    } else if base.status == "clean" {
+        if event_ts > 0 && base.commit_time > event_ts {
+            stale = true;
+            reason = "git change after event";
+        }
+    } else if base.status == "not_git" || base.status == "git_error" {
+        if event_ts > 0 && base.mtime > event_ts {
+            stale = true;
+            reason = "file modification after event";
+        }
+    } else if base.status == "missing" {
+        stale = true;
+        reason = "file is missing";
+    }
+    return FileStaleInfo {
+        file: sleep_copy(base.file),
+        full_path: sleep_copy(base.full_path),
+        exists: base.exists,
+        status: sleep_copy(base.status),
+        changed_at: base.changed_at,
+        commit_time: base.commit_time,
+        mtime: base.mtime,
+        stale: stale,
+        reason: reason,
+    };
+}
+
+pub fn shallow_sleep(events: &Vec[Event], project_root: &string) -> Vec[StaleMark] {
+    var marks: Vec[StaleMark] = Vec[];
+    var cache = SleepProbeCache {
+        keys: Vec[],
+        files: Vec[],
+    };
+    for ev in events {
+        var repo = sleep_effective_repo(project_root);
+        if len(project_root) == 0 && len(ev.project_root) > 0 {
+            repo = sleep_effective_repo(ev.project_root);
+        }
+        let raw_files = split(ev.touched_files, ",");
+        var infos: Vec[FileStaleInfo] = Vec[];
+        var seen_files: Vec[string] = Vec[];
+        var event_stale = false;
+        var event_reason = "unchanged since event";
+        var max_changed = 0;
+        var file_index = 0;
+        while file_index < len(raw_files) {
+            let cleaned = sleep_clean_file_text(raw_files[file_index]);
+            if len(cleaned) == 0 {
+                file_index += 1;
+                continue;
+            }
+            var duplicate = false;
+            var seen_index = 0;
+            while seen_index < len(seen_files) {
+                if seen_files[seen_index] == cleaned {
+                    duplicate = true;
+                    break;
+                }
+                seen_index += 1;
+            }
+            if duplicate {
+                file_index += 1;
+                continue;
+            }
+            push(seen_files, sleep_copy(cleaned));
+            let cache_key = sleep_copy(repo) + "|" + sleep_copy(cleaned);
+            let base = sleep_cache_probe(&mut cache, cache_key, repo, cleaned);
+            let info = sleep_evaluate_file(&base, ev.timestamp);
+            if info.changed_at > max_changed {
+                max_changed = info.changed_at;
+            }
+            if info.stale && !event_stale {
+                event_stale = true;
+                event_reason = sleep_copy(info.reason);
+            }
+            push(infos, info);
+            file_index += 1;
+        }
+        if len(infos) == 0 {
+            event_reason = "no touched files";
+        }
+        push(marks, StaleMark {
+            event_id: sleep_copy(ev.id),
+            session_id: sleep_copy(ev.session_id),
+            project_root: sleep_copy(repo),
+            stale: event_stale,
+            changed_at: max_changed,
+            reason: event_reason,
+            files: infos,
+        });
+    }
+    return marks;
+}
+
+pub fn shallow_sleep_report(events: &Vec[Event], project_root: &string) -> ShallowSleepReport {
+    let marks = shallow_sleep(events, project_root);
+    var stale_count = 0;
+    var file_count = 0;
+    var i = 0;
+    while i < len(marks) {
+        if marks[i].stale {
+            stale_count += 1;
+        }
+        file_count += len(marks[i].files);
+        i += 1;
+    }
+    return ShallowSleepReport {
+        event_count: len(events),
+        file_count: file_count,
+        stale_count: stale_count,
+        clean_count: len(events) - stale_count,
+        marks: marks,
+    };
+}
+
+pub fn shallow_sleep_run(events: &Vec[Event], project_root: &string) -> ShallowSleepReport {
+    return shallow_sleep_report(events, project_root);
+}
+
+pub fn stale_mark_table(marks: &Vec[StaleMark]) -> Map[string, i64] {
+    var table: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(marks) {
+        if marks[i].stale {
+            table[marks[i].event_id] = 1;
+        } else {
+            table[marks[i].event_id] = 0;
+        }
+        i += 1;
+    }
+    return table;
+}
+
+pub fn stale_mark_lookup(table: &Map[string, i64], event_id: &string) -> bool {
+    match map_get(table, event_id) {
+        IntResult::Ok(value) => { return value != 0; }
+        IntResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+fn sleep_hex_digit(value: i64) -> string {
+    return slice("0123456789abcdef", value, value + 1);
+}
+
+fn sleep_json_escape(text: &string) -> string {
+    let raw = bytes(text);
+    let n = len(raw);
+    var out = "";
+    var i = 0;
+    while i < n {
+        let b = raw[i];
+        if b == 34 {
+            out += "\\\"";
+            i += 1;
+        } else if b == 92 {
+            out += "\\\\";
+            i += 1;
+        } else if b == 10 {
+            out += "\\n";
+            i += 1;
+        } else if b == 13 {
+            out += "\\r";
+            i += 1;
+        } else if b == 9 {
+            out += "\\t";
+            i += 1;
+        } else if b < 32 {
+            out += "\\u00" + sleep_hex_digit((b >> 4) &15) + sleep_hex_digit(b &15);
+            i += 1;
+        } else if b < 127 {
+            out += to_string(b as u32 as char);
+            i += 1;
+        } else {
+            let end = utf8_next_boundary(&raw, i);
+            out += slice(text, i, end);
+            i = end;
+        }
+    }
+    return out;
+}
+
+fn sleep_json_quote(text: &string) -> string {
+    return "\"" + sleep_json_escape(text) + "\"";
+}
+
+fn sleep_json_bool(value: bool) -> string {
+    if value {
+        return "true";
+    }
+    return "false";
+}
+
+pub fn stale_marks_to_json(marks: &Vec[StaleMark]) -> string {
+    var out = "[";
+    var i = 0;
+    while i < len(marks) {
+        if i > 0 {
+            out += ",";
+        }
+        var item = "{\"event_id\":" + sleep_json_quote(marks[i].event_id)
+        + ",\"session_id\":" + sleep_json_quote(marks[i].session_id)
+        + ",\"project_root\":" + sleep_json_quote(marks[i].project_root)
+        + ",\"stale\":" + sleep_json_bool(marks[i].stale)
+        + ",\"changed_at\":" + to_string(marks[i].changed_at)
+        + ",\"reason\":" + sleep_json_quote(marks[i].reason)
+        + ",\"files\":[";
+        var fi = 0;
+        while fi < len(marks[i].files) {
+            if fi > 0 {
+                item += ",";
+            }
+            item += "{\"file\":" + sleep_json_quote(marks[i].files[fi].file)
+            + ",\"full_path\":" + sleep_json_quote(marks[i].files[fi].full_path)
+            + ",\"exists\":" + sleep_json_bool(marks[i].files[fi].exists)
+            + ",\"status\":" + sleep_json_quote(marks[i].files[fi].status)
+            + ",\"changed_at\":" + to_string(marks[i].files[fi].changed_at)
+            + ",\"commit_time\":" + to_string(marks[i].files[fi].commit_time)
+            + ",\"mtime\":" + to_string(marks[i].files[fi].mtime)
+            + ",\"stale\":" + sleep_json_bool(marks[i].files[fi].stale)
+            + ",\"reason\":" + sleep_json_quote(marks[i].files[fi].reason)
+            + "}";
+            fi += 1;
+        }
+        item += "]}";
+        out += item;
+        i += 1;
+    }
+    out += "]";
+    return out;
+}
+
+pub fn stale_marks_json(marks: &Vec[StaleMark]) -> string {
+    return stale_marks_to_json(marks);
+}
+
+fn sleep_strip_blockquote(line: &string) -> string {
+    var text = trim(line);
+    while starts_with(text, "> ") {
+        text = trim(slice(text, 2, len(text)));
+    }
+    return text;
+}
+
+fn sleep_strip_list_marker(line: &string) -> string {
+    var text = sleep_copy(line);
+    if starts_with(text, "- ") || starts_with(text, "* ") || starts_with(text, "+ ") {
+        text = trim(slice(text, 2, len(text)));
+    } else {
+        let raw = bytes(text);
+        var i = 0;
+        while i < len(raw) && sleep_is_ascii_digit(raw[i]) {
+            i += 1;
+        }
+        if i > 0 && i + 1 < len(raw) && (raw[i] == 46 || raw[i] == 41) && raw[i + 1] == 32 {
+            text = trim(slice(text, i + 2, len(text)));
+        }
+    }
+    if starts_with(text, "[ ] ") || starts_with(text, "[x] ") || starts_with(text, "[X] ") {
+        text = trim(slice(text, 4, len(text)));
+    }
+    return text;
+}
+
+fn sleep_rule_key(line: &string) -> string {
+    let unquoted = sleep_strip_blockquote(line);
+    let unmarked = sleep_strip_list_marker(unquoted);
+    return collapse_whitespace(unmarked);
+}
+
+fn sleep_is_rule_candidate(line: &string) -> bool {
+    let text = trim(line);
+    if len(text) == 0 {
+        return false;
+    }
+    if starts_with(text, "#") {
+        return false;
+    }
+    if text == "---" || text == "***" || text == "___" {
+        return false;
+    }
+    if starts_with(text, "<!--") {
+        return false;
+    }
+    return true;
+}
+
+fn sleep_find_duplicate_rules(markdown: &string, source: &string) -> Vec[DuplicateRule] {
+    let rows = lines(markdown);
+    var seen: Map[string, i64] = map_new();
+    var group_rule: Vec[string] = Vec[];
+    var group_first: Vec[i64] = Vec[];
+    var group_second: Vec[i64] = Vec[];
+    var group_last: Vec[i64] = Vec[];
+    var group_count: Vec[i64] = Vec[];
+    var in_code = false;
+    var i = 0;
+    while i < len(rows) {
+        let trimmed = trim(rows[i]);
+        let fence = starts_with(trimmed, "```") || starts_with(trimmed, "~~~");
+        if fence {
+            if in_code {
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            i += 1;
+            continue;
+        }
+        if in_code || !sleep_is_rule_candidate(trimmed) {
+            i += 1;
+            continue;
+        }
+        let rule = sleep_rule_key(trimmed);
+        if len(rule) == 0 {
+            i += 1;
+            continue;
+        }
+        let line_no = i + 1;
+        match map_get(seen, rule) {
+            IntResult::Ok(group) => {
+                group_count[group] = group_count[group] + 1;
+                group_last[group] = line_no;
+                if group_second[group] == 0 {
+                    group_second[group] = line_no;
+                }
+            }
+            IntResult::Err(_) => {
+                let group = len(group_rule);
+                seen[sleep_copy(rule)] = group;
+                push(group_rule, rule);
+                push(group_first, line_no);
+                push(group_second, 0);
+                push(group_last, line_no);
+                push(group_count, 1);
+            }
+        }
+        i += 1;
+    }
+    var out: Vec[DuplicateRule] = Vec[];
+    var g = 0;
+    while g < len(group_rule) {
+        if group_count[g] > 1 {
+            push(out, DuplicateRule {
+                source: sleep_copy(source),
+                rule: sleep_copy(group_rule[g]),
+                first_line: group_first[g],
+                line: group_second[g],
+                last_line: group_last[g],
+                count: group_count[g],
+            });
+        }
+        g += 1;
+    }
+    return out;
+}
+
+fn sleep_is_path_byte(b: i64) -> bool {
+    if b >= 128 {
+        return true;
+    }
+    return sleep_is_ascii_alnum(b)
+    || b == 95
+    || b == 45
+    || b == 46
+    || b == 47
+    || b == 92
+    || b == 58
+    || b == 126;
+}
+
+fn sleep_trim_token_edges(text: &string) -> string {
+    var out = sleep_copy(text);
+    while len(out) > 0 {
+        let last = slice(out, len(out) - 1, len(out));
+        if last == "." || last == ":" {
+            out = slice(out, 0, len(out) - 1);
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+fn sleep_extract_path_tokens(line: &string) -> Vec[string] {
+    var tokens: Vec[string] = Vec[];
+    let raw = bytes(line);
+    let n = len(raw);
+    var i = 0;
+    while i < n {
+        while i < n && !sleep_is_path_byte(raw[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && sleep_is_path_byte(raw[i]) {
+            i += 1;
+        }
+        if i > start {
+            let token = sleep_trim_token_edges(slice(line, start, i));
+            if len(token) > 0 {
+                push(tokens, token);
+            }
+        }
+    }
+    return tokens;
+}
+
+fn sleep_strip_line_suffix(path: &string) -> string {
+    var out = sleep_copy(path);
+    while len(out) > 2 {
+        let raw = bytes(out);
+        var end = len(raw);
+        var at = end;
+        while at > 0 && sleep_is_ascii_digit(raw[at - 1]) {
+            at -= 1;
+        }
+        if at < end && at > 2 && raw[at - 1] == 58 {
+            out = slice(out, 0, at - 1);
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+fn sleep_basename(path: &string) -> string {
+    let raw = bytes(path);
+    var at = -1;
+    var i = 0;
+    while i < len(raw) {
+        if raw[i] == 47 || raw[i] == 92 {
+            at = i;
+        }
+        i += 1;
+    }
+    if at < 0 {
+        return sleep_copy(path);
+    }
+    return slice(path, at + 1, len(path));
+}
+
+fn sleep_extension(name: &string) -> string {
+    let raw = bytes(name);
+    var dot = -1;
+    var i = 0;
+    while i < len(raw) {
+        if raw[i] == 46 {
+            dot = i;
+        }
+        i += 1;
+    }
+    if dot <= 0 || dot + 1 >= len(raw) {
+        return "";
+    }
+    return to_lower_ascii(slice(name, dot + 1, len(name)));
+}
+
+fn sleep_known_filename(lower_name: &string) -> bool {
+    let known = " makefile dockerfile containerfile license readme changelog agents .gitignore .gitattributes .env ";
+    let padded = " " + sleep_copy(lower_name) + " ";
+    return contains(known, padded);
+}
+
+fn sleep_known_extension(ext: &string) -> bool {
+    let known = " ae md markdown txt json jsonl toml yaml yml ini cfg conf env lock dat log csv tsv xml html htm css scss js jsx ts tsx mjs cjs py pyi rs go java kt kts scala c h cc cpp cxx hpp hh cs fs rb php pl lua swift m mm dart ex exs zig nim sh bash zsh ps1 bat cmd sql proto graphql gql vue svelte astro tf hcl gradle properties ipynb ";
+    let padded = " " + sleep_copy(ext) + " ";
+    return contains(known, padded);
+}
+
+fn sleep_extension_plausible(ext: &string) -> bool {
+    let size = len(ext);
+    if size == 0 || size > 12 {
+        return false;
+    }
+    let raw = bytes(ext);
+    var has_alpha = false;
+    var i = 0;
+    while i < size {
+        let b = raw[i];
+        if !sleep_is_ascii_alnum(b) {
+            return false;
+        }
+        if sleep_is_ascii_alpha(b) {
+            has_alpha = true;
+        }
+        i += 1;
+    }
+    return has_alpha;
+}
+
+fn sleep_looks_like_path(token: &string) -> bool {
+    if len(token) == 0 || len(token) > 512 {
+        return false;
+    }
+    if token == "." || token == ".." {
+        return false;
+    }
+    if starts_with(token, "~") || starts_with(token, "--") {
+        return false;
+    }
+    if contains(token, "://") {
+        return false;
+    }
+    if ends_with(token, "/") || ends_with(token, "\\") {
+        return false;
+    }
+    let posix = replace(token, "\\", "/");
+    let base = sleep_basename(posix);
+    if len(base) == 0 {
+        return false;
+    }
+    let lower_base = to_lower_ascii(base);
+    if sleep_known_filename(lower_base) {
+        return true;
+    }
+    if starts_with(base, ".") && len(base) > 1 && !starts_with(base, "..") {
+        return true;
+    }
+    let ext = sleep_extension(base);
+    if len(ext) == 0 {
+        return false;
+    }
+    if contains(token, "/") || contains(token, "\\") {
+        return sleep_extension_plausible(ext);
+    }
+    return sleep_known_extension(ext);
+}
+
+fn sleep_resolve_markdown_path(root: &string, reference: &string) -> string {
+    let posix = replace(reference, "\\", "/");
+    if is_absolute(posix) {
+        return normalize(posix);
+    }
+    if len(root) > 0 {
+        return normalize(child(root, posix));
+    }
+    return normalize(posix);
+}
+
+fn sleep_git_head_has(root: &string, relative_path: &string) -> bool {
+    if len(root) == 0 || len(relative_path) == 0 {
+        return false;
+    }
+    var arguments: Vec[string] = strvec_new();
+    push(arguments, "cat-file");
+    push(arguments, "-e");
+    push(arguments, "HEAD:" + sleep_copy(relative_path));
+    match sleep_git_run(root, &arguments) {
+        CommandResult::Ok(finished) => {
+            return finished.status == 0;
+        }
+        CommandResult::Err(_) => {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn sleep_missing_reference_reason(root: &string, resolved: &string) -> string {
+    if len(root) == 0 || len(resolved) == 0 {
+        return "missing";
+    }
+    let normalized_root = normalize(root);
+    if sleep_path_has_prefix(resolved, normalized_root) {
+        let relative = sleep_relative_to_root(normalized_root, resolved);
+        if sleep_git_head_has(normalized_root, relative) {
+            return "deleted";
+        }
+    }
+    return "missing";
+}
+
+fn sleep_find_broken_references(
+markdown: &string,
+project_root: &string,
+source: &string
+) -> Vec[BrokenReference] {
+    let root = sleep_effective_repo(project_root);
+    let rows = lines(markdown);
+    var out: Vec[BrokenReference] = Vec[];
+    var i = 0;
+    while i < len(rows) {
+        let tokens = sleep_extract_path_tokens(rows[i]);
+        var seen_line: Vec[string] = Vec[];
+        var ti = 0;
+        while ti < len(tokens) {
+            let cleaned = sleep_strip_line_suffix(tokens[ti]);
+            if !sleep_looks_like_path(cleaned) {
+                ti += 1;
+                continue;
+            }
+            var duplicate = false;
+            var si = 0;
+            while si < len(seen_line) {
+                if seen_line[si] == cleaned {
+                    duplicate = true;
+                    break;
+                }
+                si += 1;
+            }
+            if duplicate {
+                ti += 1;
+                continue;
+            }
+            push(seen_line, sleep_copy(cleaned));
+            let resolved = sleep_resolve_markdown_path(root, cleaned);
+            if !exists(resolved) {
+                let reason = sleep_missing_reference_reason(root, resolved);
+                push(out, BrokenReference {
+                    source: sleep_copy(source),
+                    line: i + 1,
+                    reference: sleep_copy(cleaned),
+                    resolved_path: resolved,
+                    reason: reason,
+                });
+            }
+            ti += 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn sleep_deep_check(markdown: &string, project_root: &string, source: &string) -> DeepSleepReport {
+    let rows = lines(markdown);
+    let duplicates = sleep_find_duplicate_rules(markdown, source);
+    let broken = sleep_find_broken_references(markdown, project_root, source);
+    var duplicate_extra = 0;
+    var di = 0;
+    while di < len(duplicates) {
+        duplicate_extra += duplicates[di].count - 1;
+        di += 1;
+    }
+    let issues = duplicate_extra + len(broken);
+    return DeepSleepReport {
+        healthy: issues == 0,
+        checked_lines: len(rows),
+        files_checked: 1,
+        duplicate_count: len(duplicates),
+        duplicate_line_count: duplicate_extra,
+        broken_reference_count: len(broken),
+        issues: issues,
+        duplicate_rules: duplicates,
+        broken_references: broken,
+    };
+}
+
+pub fn deep_sleep(markdown: &string, project_root: &string) -> DeepSleepReport {
+    return sleep_deep_check(markdown, project_root, "");
+}
+
+pub fn deep_sleep_check(markdown: &string, project_root: &string) -> DeepSleepReport {
+    return sleep_deep_check(markdown, project_root, "");
+}
+
+pub fn deep_sleep_text(markdown: &string, project_root: &string) -> DeepSleepReport {
+    return sleep_deep_check(markdown, project_root, "");
+}
+
+fn sleep_merge_duplicate(target: &mut DeepSleepReport, item: &DuplicateRule) -> () {
+    push(target.duplicate_rules, DuplicateRule {
+        source: sleep_copy(item.source),
+        rule: sleep_copy(item.rule),
+        first_line: item.first_line,
+        line: item.line,
+        last_line: item.last_line,
+        count: item.count,
+    });
+}
+
+fn sleep_merge_broken(target: &mut DeepSleepReport, item: &BrokenReference) -> () {
+    push(target.broken_references, BrokenReference {
+        source: sleep_copy(item.source),
+        line: item.line,
+        reference: sleep_copy(item.reference),
+        resolved_path: sleep_copy(item.resolved_path),
+        reason: sleep_copy(item.reason),
+    });
+}
+
+fn sleep_merge_deep(target: &mut DeepSleepReport, part: &DeepSleepReport) -> () {
+    target.checked_lines += part.checked_lines;
+    target.files_checked += part.files_checked;
+    var di = 0;
+    while di < len(part.duplicate_rules) {
+        sleep_merge_duplicate(target, &part.duplicate_rules[di]);
+        di += 1;
+    }
+    var bi = 0;
+    while bi < len(part.broken_references) {
+        sleep_merge_broken(target, &part.broken_references[bi]);
+        bi += 1;
+    }
+    var duplicate_extra = 0;
+    var i = 0;
+    while i < len(target.duplicate_rules) {
+        duplicate_extra += target.duplicate_rules[i].count - 1;
+        i += 1;
+    }
+    target.duplicate_count = len(target.duplicate_rules);
+    target.duplicate_line_count = duplicate_extra;
+    target.broken_reference_count = len(target.broken_references);
+    target.issues = duplicate_extra + target.broken_reference_count;
+    target.healthy = target.issues == 0;
+}
+
+pub fn deep_sleep_scan(data_dir: &string, project_root: &string) -> DeepSleepReport {
+    var combined = DeepSleepReport {
+        healthy: true,
+        checked_lines: 0,
+        files_checked: 0,
+        duplicate_count: 0,
+        duplicate_line_count: 0,
+        broken_reference_count: 0,
+        issues: 0,
+        duplicate_rules: Vec[],
+        broken_references: Vec[],
+    };
+    let files = profile_l0_files(data_dir);
+    var i = 0;
+    while i < len(files) {
+        let path = files[i];
+        match read_text(path) {
+            ReadResult::Ok(text) => {
+                let part = sleep_deep_check(text, project_root, path);
+                sleep_merge_deep(&mut combined, &part);
+            }
+            ReadResult::Err(_) => {}
+        }
+        i += 1;
+    }
+    combined.healthy = combined.issues == 0;
+    return combined;
+}
+
+pub fn deep_sleep_report_to_json(report: &DeepSleepReport) -> string {
+    var out = "{\"healthy\":" + sleep_json_bool(report.healthy)
+    + ",\"checked_lines\":" + to_string(report.checked_lines)
+    + ",\"files_checked\":" + to_string(report.files_checked)
+    + ",\"duplicate_count\":" + to_string(report.duplicate_count)
+    + ",\"duplicate_line_count\":" + to_string(report.duplicate_line_count)
+    + ",\"broken_reference_count\":" + to_string(report.broken_reference_count)
+    + ",\"issues\":" + to_string(report.issues)
+    + ",\"duplicate_rules\":[";
+    var di = 0;
+    while di < len(report.duplicate_rules) {
+        if di > 0 {
+            out += ",";
+        }
+        out += "{\"source\":" + sleep_json_quote(report.duplicate_rules[di].source)
+        + ",\"rule\":" + sleep_json_quote(report.duplicate_rules[di].rule)
+        + ",\"first_line\":" + to_string(report.duplicate_rules[di].first_line)
+        + ",\"line\":" + to_string(report.duplicate_rules[di].line)
+        + ",\"last_line\":" + to_string(report.duplicate_rules[di].last_line)
+        + ",\"count\":" + to_string(report.duplicate_rules[di].count)
+        + "}";
+        di += 1;
+    }
+    out += "],\"broken_references\":[";
+    var bi = 0;
+    while bi < len(report.broken_references) {
+        if bi > 0 {
+            out += ",";
+        }
+        out += "{\"source\":" + sleep_json_quote(report.broken_references[bi].source)
+        + ",\"line\":" + to_string(report.broken_references[bi].line)
+        + ",\"reference\":" + sleep_json_quote(report.broken_references[bi].reference)
+        + ",\"resolved_path\":" + sleep_json_quote(report.broken_references[bi].resolved_path)
+        + ",\"reason\":" + sleep_json_quote(report.broken_references[bi].reason)
+        + "}";
+        bi += 1;
+    }
+    out += "]}";
+    return out;
+}
+
+pub fn deep_sleep_report_json(report: &DeepSleepReport) -> string {
+    return deep_sleep_report_to_json(report);
+}
+
+fn deep_cursor_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "dream_cursor.txt");
+}
+
+fn deep_read_events_text(events_path: &string) -> string {
+    var text = "";
+    match read_text(events_path) {
+        ReadResult::Ok(value) => { text = slice(value, 0, len(value)); }
+        ReadResult::Err(_) => {}
+    }
+    return text;
+}
+
+fn deep_cursor_read(text: &string) -> DeepSleepCursor {
+    var cursor = DeepSleepCursor {
+        cursor: 0,
+        processed_events: 0,
+        skipped_lines: 0,
+        events: Vec[],
+    };
+    let doc = json_parse(trim(text));
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return cursor;
+    }
+    let kind = json_member(&doc, doc.root, "kind");
+    if kind >= 0 && json_kind(&doc, kind) == 3 && json_text(&doc, kind) == "deep_sleep" {
+        cursor.cursor = deep_cursor_optional_i64(&doc, doc.root, "cursor");
+        cursor.processed_events = deep_cursor_optional_i64(&doc, doc.root, "processed_events");
+        cursor.skipped_lines = deep_cursor_optional_i64(&doc, doc.root, "skipped_lines");
+        let events_node = json_member(&doc, doc.root, "events");
+        if events_node >= 0 && json_kind(&doc, events_node) == 4 {
+            let count = json_count(&doc, events_node);
+            var i = 0;
+            while i < count {
+                let item = json_child(&doc, events_node, i);
+                if json_kind(&doc, item) == 5 {
+                    push(cursor.events, deep_cursor_event_from_doc(&doc, item));
+                }
+                i += 1;
+            }
+        }
+    }
+    return cursor;
+}
+
+fn deep_cursor_optional_i64(doc: &JsonDoc, root: i64, key: &string) -> i64 {
+    let node = json_member(doc, root, key);
+    if node < 0 || json_kind(doc, node) != 2 {
+        return 0;
+    }
+    match parse_int(json_number_text(doc, node)) {
+        IntResult::Ok(value) => { return value; }
+        IntResult::Err(_) => { return 0; }
+    }
+    return 0;
+}
+
+fn deep_cursor_event_from_doc(doc: &JsonDoc, node: i64) -> Event {
+    let text_value = |key: &string| -> string {
+        let field = json_member(doc, node, key);
+        if field < 0 || json_kind(doc, field) != 3 {
+            return "";
+        }
+        return json_text(doc, field);
+    };
+    var timestamp = 0;
+    let ts_node = json_member(doc, node, "timestamp");
+    if ts_node >= 0 && json_kind(doc, ts_node) == 2 {
+        match parse_int(json_number_text(doc, ts_node)) {
+            IntResult::Ok(value) => { timestamp = value; }
+            IntResult::Err(_) => { timestamp = 0; }
+        }
+    }
+    var weight = 1.0;
+    let weight_node = json_member(doc, node, "weight");
+    if weight_node >= 0 && json_kind(doc, weight_node) == 2 {
+        weight = json_number(doc, weight_node);
+    }
+    return Event {
+        id: text_value("id"),
+        session_id: text_value("session_id"),
+        project_root: text_value("project_root"),
+        timestamp: timestamp,
+        role: text_value("role"),
+        content: text_value("content"),
+        tool_name: text_value("tool_name"),
+        touched_files: text_value("touched_files"),
+        weight: weight,
+    };
+}
+
+fn deep_cursor_event_json(ev: &Event) -> string {
+    var out = "{";
+    out += json_quote("id") + ":" + json_quote(ev.id);
+    out += "," + json_quote("session_id") + ":" + json_quote(ev.session_id);
+    out += "," + json_quote("project_root") + ":" + json_quote(ev.project_root);
+    out += "," + json_quote("timestamp") + ":" + to_string(ev.timestamp);
+    out += "," + json_quote("role") + ":" + json_quote(ev.role);
+    out += "," + json_quote("content") + ":" + json_quote(ev.content);
+    out += "," + json_quote("tool_name") + ":" + json_quote(ev.tool_name);
+    out += "," + json_quote("touched_files") + ":" + json_quote(ev.touched_files);
+    out += "," + json_quote("weight") + ":" + to_string(ev.weight);
+    out += "}";
+    return out;
+}
+
+fn deep_cursor_write(path: string, cursor: &DeepSleepCursor) -> StatusResult {
+    var out = "{";
+    out += json_quote("kind") + ":\"deep_sleep\"";
+    out += "," + json_quote("cursor") + ":" + to_string(cursor.cursor);
+    out += "," + json_quote("processed_events") + ":" + to_string(cursor.processed_events);
+    out += "," + json_quote("skipped_lines") + ":" + to_string(cursor.skipped_lines);
+    out += "," + json_quote("events") + ":[";
+    var i = 0;
+    while i < len(cursor.events) {
+        if i > 0 {
+            out += ",";
+        }
+        out += deep_cursor_event_json(&cursor.events[i]);
+        i += 1;
+    }
+    out += "]}";
+    var dir = parent(path);
+    if len(dir) > 0 && !is_dir(dir) {
+        let _made = mkdir(dir);
+    }
+    return write_atomic(path, out);
+}
+
+fn deep_sleep_pending_events(cursor: &DeepSleepCursor, events_path: string) -> Vec[Event] {
+    var text = deep_read_events_text(events_path);
+    var events: Vec[Event] = Vec[];
+    var start = cursor.cursor;
+    var scanned = 0;
+    var i = 0;
+    while i < len(text) {
+        if i < start {
+            i += 1;
+            continue;
+        }
+        var line_end = i;
+        while line_end < len(text) && slice(text, line_end, line_end + 1) != "\n" {
+            line_end += 1;
+        }
+        if line_end < len(text) && slice(text, line_end - 1, line_end) == "\r" {
+            line_end = line_end - 1;
+        }
+        let line = trim(slice(text, i, line_end));
+        if len(line) > 0 {
+            scanned += 1;
+            let doc = json_parse(line);
+            if doc.ok && json_kind(&doc, doc.root) == 5 {
+                push(events, deep_cursor_event_from_doc(&doc, doc.root));
+            }
+        }
+        i = line_end + 1;
+    }
+    return events;
+}
+
+fn deep_events_stale(events: &Vec[Event], new_events: &Vec[Event]) -> Vec[i64] {
+    var flags: Vec[i64] = Vec[];
+    var i = 0;
+    while i < len(events) {
+        push(flags, 0);
+        i += 1;
+    }
+    var j = 0;
+    while j < len(new_events) {
+        var k = 0;
+        while k < len(events) {
+            if events[k].project_root == new_events[j].project_root
+                && new_events[j].timestamp > events[k].timestamp
+                && len(events[k].touched_files) > 0
+                && len(new_events[j].touched_files) > 0
+                && deep_events_files_overlap(events[k].touched_files, new_events[j].touched_files) {
+                flags[k] = 1;
+            }
+            k += 1;
+        }
+        j += 1;
+    }
+    return flags;
+}
+
+fn deep_events_files_overlap(left: &string, right: &string) -> bool {
+    let left_files = deep_split_files(left);
+    let right_files = deep_split_files(right);
+    var i = 0;
+    while i < len(left_files) {
+        var j = 0;
+        while j < len(right_files) {
+            if left_files[i] == right_files[j] {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn deep_split_files(text: &string) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    let parts = split(text, ",");
+    var i = 0;
+    while i < len(parts) {
+        let part = trim(parts[i]);
+        if len(part) > 0 {
+            push(out, part);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn deep_sleep_index_new() -> MemoryIndex {
+    return MemoryIndex {
+        docs: Vec[],
+        doc_freq: map_new(),
+        postings: map_new(),
+        total_len: 0,
+    };
+}
+
+fn deep_sleep_build_index(idx: &mut MemoryIndex, events: &Vec[Event], stale_flags: &Vec[i64]) -> () {
+    var i = 0;
+    while i < len(events) {
+        let stale = i < len(stale_flags) && stale_flags[i] != 0;
+        let _added = index_add_event(idx, &events[i], stale);
+        i += 1;
+    }
+}
+
+fn deep_clone_event(e: &Event) -> Event {
+    return Event {
+        id: slice(e.id, 0, len(e.id)),
+        session_id: slice(e.session_id, 0, len(e.session_id)),
+        project_root: slice(e.project_root, 0, len(e.project_root)),
+        timestamp: e.timestamp,
+        role: slice(e.role, 0, len(e.role)),
+        content: slice(e.content, 0, len(e.content)),
+        tool_name: slice(e.tool_name, 0, len(e.tool_name)),
+        touched_files: slice(e.touched_files, 0, len(e.touched_files)),
+        weight: e.weight,
+    };
+}
+
+fn deep_sleep_top_hits(idx: &MemoryIndex, query: string, project_root: string, now_ts: i64) -> Vec[string] {
+    var hits = index_search(idx, query, project_root, "", now_ts, 3);
+    var ids: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(hits) {
+        push(ids, slice(hits[i].event_id, 0, len(hits[i].event_id)));
+        i += 1;
+    }
+    return ids;
+}
+
+fn deep_sleep_top1_stale(idx: &MemoryIndex, events: &Vec[Event], query: string, project_root: string, now_ts: i64) -> bool {
+    var hits = index_search(idx, query, project_root, "", now_ts, 1);
+    if len(hits) == 0 {
+        return false;
+    }
+    return hits[0].stale;
+}
+
+pub fn deep_sleep_run(data_dir: &string, project_root: &string) -> DeepSleepResult {
+    let events_path = l2_events_path(data_dir);
+    let cursor_path = deep_cursor_path(data_dir);
+    var cursor = DeepSleepCursor {
+        cursor: 0,
+        processed_events: 0,
+        skipped_lines: 0,
+        events: Vec[],
+    };
+    match read_text(cursor_path) {
+        ReadResult::Ok(text) => {
+            cursor = deep_cursor_read(text);
+        }
+        ReadResult::Err(_) => {}
+    }
+
+    var new_events = deep_sleep_pending_events(&cursor, events_path);
+    if cursor.cursor > 0 && len(new_events) == 0 {
+        return DeepSleepResult {
+            report: deep_sleep_scan(data_dir, project_root),
+            cursor: cursor,
+        };
+    }
+
+    var all_events: Vec[Event] = Vec[];
+    var i = 0;
+    while i < len(cursor.events) {
+        push(all_events, deep_clone_event(&cursor.events[i]));
+        i += 1;
+    }
+    i = 0;
+    while i < len(new_events) {
+        push(all_events, deep_clone_event(&new_events[i]));
+        i += 1;
+    }
+
+    var stale_flags = deep_events_stale(&cursor.events, &new_events);
+    var idx = deep_sleep_index_new();
+    deep_sleep_build_index(&mut idx, &new_events, &stale_flags);
+    var now_ts = 0;
+    i = 0;
+    while i < len(new_events) {
+        if new_events[i].timestamp > now_ts {
+            now_ts = new_events[i].timestamp;
+        }
+        i += 1;
+    }
+
+    var report = DeepSleepReport {
+        healthy: true,
+        checked_lines: 0,
+        files_checked: 0,
+        duplicate_count: 0,
+        duplicate_line_count: 0,
+        broken_reference_count: 0,
+        issues: 0,
+        duplicate_rules: Vec[],
+        broken_references: Vec[],
+    };
+
+    var queries = deep_sleep_queries();
+    var qi = 0;
+    while qi < len(queries) {
+        let query = queries[qi];
+        let top = deep_sleep_top_hits(&idx, slice(query, 0, len(query)), slice(project_root, 0, len(project_root)), now_ts);
+        var di = 0;
+        while di < len(top) {
+            if deep_looks_like_path(top[di]) {
+                let resolved = sleep_resolve_markdown_path(project_root, top[di]);
+                if !exists(resolved) {
+                    let reason = sleep_missing_reference_reason(project_root, resolved);
+                    push(report.broken_references, BrokenReference {
+                        source: "deep_sleep",
+                        line: 0,
+                        reference: slice(top[di], 0, len(top[di])),
+                        resolved_path: resolved,
+                        reason: reason,
+                    });
+                }
+            }
+            di += 1;
+        }
+        let stale_top1 = deep_sleep_top1_stale(&idx, &new_events, query, slice(project_root, 0, len(project_root)), now_ts);
+        if stale_top1 {
+            report.issues += 1;
+        }
+        qi += 1;
+    }
+
+    var l0_files = profile_l0_files(data_dir);
+    var fi = 0;
+    while fi < len(l0_files) {
+        let path = l0_files[fi];
+        match read_text(path) {
+            ReadResult::Ok(text) => {
+                let part = sleep_deep_check(text, project_root, path);
+                sleep_merge_deep(&mut report, &part);
+                report.checked_lines += part.checked_lines;
+                report.files_checked += part.files_checked;
+            }
+            ReadResult::Err(_) => {}
+        }
+        fi += 1;
+    }
+    report.healthy = report.issues == 0;
+
+    var next_cursor = DeepSleepCursor {
+        cursor: cursor.cursor + len(new_events),
+        processed_events: cursor.processed_events + len(new_events),
+        skipped_lines: cursor.skipped_lines,
+        events: all_events,
+    };
+    let _cw = deep_cursor_write(cursor_path, &next_cursor);
+
+    return DeepSleepResult {
+        report: report,
+        cursor: next_cursor,
+    };
+}
+
+fn deep_sleep_queries() -> Vec[string] {
+    var queries: Vec[string] = Vec[];
+    push(queries, "L2 只追加 L1 重建");
+    push(queries, "中文查询 模糊匹配 BM25");
+    push(queries, "index_search project_root file_filter");
+    push(queries, "Atlas TypeScript Postgres 分词器");
+    push(queries, "legacy_tokenizer 废弃");
+    return queries;
+}
+
+fn deep_looks_like_path(token: &string) -> bool {
+    if len(token) == 0 || len(token) > 512 {
+        return false;
+    }
+    if token == "." || token == ".." {
+        return false;
+    }
+    if starts_with(token, "~") || starts_with(token, "--") {
+        return false;
+    }
+    if contains(token, "://") {
+        return false;
+    }
+    if ends_with(token, "/") || ends_with(token, "\\") {
+        return false;
+    }
+    let posix = replace(token, "\\", "/");
+    let base = sleep_basename(posix);
+    if len(base) == 0 {
+        return false;
+    }
+    let lower_base = to_lower_ascii(base);
+    if sleep_known_filename(lower_base) {
+        return true;
+    }
+    if starts_with(base, ".") && len(base) > 1 && !starts_with(base, "..") {
+        return true;
+    }
+    let ext = sleep_extension(base);
+    if len(ext) == 0 {
+        return false;
+    }
+    if contains(token, "/") || contains(token, "\\") {
+        return sleep_extension_plausible(ext);
+    }
+    return sleep_known_extension(ext);
+}
+
+pub fn deep_sleep_run_with_cursor(data_dir: &string, project_root: &string) -> DeepSleepResult {
+    return deep_sleep_run(data_dir, project_root);
+}

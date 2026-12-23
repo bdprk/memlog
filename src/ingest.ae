@@ -1,0 +1,1824 @@
+// Incremental Pi JSONL session importer.
+//
+// The source transcript is append-only.  Each successful pass persists the
+// number of bytes already consumed for that exact source path, so incomplete
+// trailing lines can safely wait for the next append.  Imported messages are
+// converted to the standard Event and appended to L2.
+
+use "./types.ae";
+use "./store.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/std/env.ae";
+use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/alloc/bytes.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+pub struct PiSessionMeta {
+    session_id: string,
+    project_root: string,
+}
+
+pub struct PiReadResult {
+    events: Vec[Event],
+    next_offset: i64,
+    bytes_consumed: i64,
+    skipped_lines: i64,
+}
+
+struct PiToolCallInfo {
+    id: string,
+    name: string,
+    args_json: string,
+    paths: Vec[string],
+}
+
+struct PiStringBag {
+    items: Vec[string],
+}
+
+struct PiContentBag {
+    texts: Vec[string],
+    thoughts: Vec[string],
+    calls: Vec[PiToolCallInfo],
+}
+
+struct PiReadState {
+    events: Vec[Event],
+    call_paths: Map[string, string],
+    call_names: Map[string, string],
+    skipped_lines: i64,
+}
+
+fn ingest_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn ingest_note_error(scope: &string, message: &string) -> () {
+    let _written = write_stderr("[memlog " + scope + "] " + message + "\n");
+}
+
+// ---------------------------------------------------------------------------
+// Offset persistence
+// ---------------------------------------------------------------------------
+
+fn ingest_resolve_offsets_path(path: &string) -> string {
+    if ends_with(path, ".json") {
+        return ingest_copy(path);
+    }
+    return l2_offsets_path(path);
+}
+
+/// Serialize a source-path -> byte-offset map as compact deterministic JSON.
+pub fn offsets_to_json(offsets: &Map[string, i64]) -> string {
+    var sorted = keys(offsets);
+    sort(sorted);
+    var out = "{";
+    var i = 0;
+    while i < len(sorted) {
+        if i > 0 {
+            out += ",";
+        }
+        let key = sorted[i];
+        out += json_quote(key);
+        out += ":";
+        out += to_string(offset_get(offsets, key));
+        i += 1;
+    }
+    return out + "}";
+}
+
+/// Parse offsets.json.  Invalid entries are ignored.  For compatibility, a
+/// nested {"offsets":{...}} object is accepted in addition to the compact flat
+/// object written by offsets_to_json.
+pub fn offsets_from_json(text: &string) -> Map[string, i64] {
+    var offsets: Map[string, i64] = map_new();
+    let doc = json_parse(text);
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return offsets;
+    }
+    var root = doc.root;
+    let nested = json_member(&doc, root, "offsets");
+    if nested >= 0 && json_kind(&doc, nested) == 5 {
+        root = nested;
+    }
+    let count = json_count(&doc, root);
+    var i = 0;
+    while i < count {
+        let item = json_child(&doc, root, i);
+        let key = json_key(&doc, item);
+        if len(key) > 0 && json_kind(&doc, item) == 2 {
+            let lexeme = json_number_text(&doc, item);
+            match parse_int(lexeme) {
+                IntResult::Ok(value) => {
+                    let owned_key = ingest_copy(key);
+                    offsets[owned_key] = value;
+                }
+                IntResult::Err(_) => {}
+            }
+        }
+        i += 1;
+    }
+    return offsets;
+}
+
+/// Load offsets from an explicit .json file or from <data_dir>/l2/offsets.json.
+pub fn offsets_load(path: &string) -> Map[string, i64] {
+    let resolved = ingest_resolve_offsets_path(path);
+    match read_text(resolved) {
+        ReadResult::Ok(text) => {
+            return offsets_from_json(text);
+        }
+        ReadResult::Err(_) => {}
+    }
+    var empty: Map[string, i64] = map_new();
+    return empty;
+}
+
+/// Persist offsets atomically, creating the parent directory when necessary.
+pub fn offsets_save(
+    path: &string,
+    offsets: &Map[string, i64]
+) -> StatusResult {
+    let resolved = ingest_resolve_offsets_path(path);
+    let dir = parent(resolved);
+    if len(dir) > 0 && !is_dir(dir) {
+        let _made = mkdir(dir);
+    }
+    return write_atomic(resolved, offsets_to_json(offsets));
+}
+
+pub fn offset_get(offsets: &Map[string, i64], source: &string) -> i64 {
+    match map_get(offsets, source) {
+        IntResult::Ok(value) => {
+            if value < 0 {
+                return 0;
+            }
+            return value;
+        }
+        IntResult::Err(_) => { return 0; }
+    }
+    return 0;
+}
+
+pub fn offset_put(
+    offsets: Map[string, i64],
+    source: &string,
+    value: i64
+) -> Map[string, i64] {
+    var next = offsets;
+    let key = ingest_copy(source);
+    if value < 0 {
+        next[key] = 0;
+    } else {
+        next[key] = value;
+    }
+    return next;
+}
+
+pub fn load_offsets(path: &string) -> Map[string, i64] {
+    return offsets_load(path);
+}
+
+pub fn save_offsets(
+    path: &string,
+    offsets: &Map[string, i64]
+) -> StatusResult {
+    return offsets_save(path, offsets);
+}
+
+// ---------------------------------------------------------------------------
+// JSON and byte helpers
+// ---------------------------------------------------------------------------
+
+fn ingest_doc_string(doc: &JsonDoc, node: i64, key: &string) -> string {
+    if node < 0 {
+        return "";
+    }
+    let field = json_member(doc, node, key);
+    if field < 0 || json_kind(doc, field) != 3 {
+        return "";
+    }
+    return json_text(doc, field);
+}
+
+fn ingest_decode_bytes(
+    raw: &Vec[i64],
+    start: i64,
+    end: i64
+) -> Result[string, string] {
+    if start < 0 || end < start || end > len(raw) {
+        return Result[string, string]::Err("invalid byte range");
+    }
+    var copied: Vec[i64] = Vec[];
+    var i = start;
+    while i < end {
+        push(copied, raw[i]);
+        i += 1;
+    }
+    let packed = bytes_from_i64_vec(&copied);
+    if !bytes_is_utf8(&packed) {
+        return Result[string, string]::Err("invalid UTF-8");
+    }
+    return Result[string, string]::Ok(bytes_as_text(&packed));
+}
+
+fn ingest_json_node_text(doc: &JsonDoc, node: i64) -> string {
+    let kind = json_kind(doc, node);
+    if kind == 0 {
+        return "null";
+    }
+    if kind == 1 {
+        if json_boolean(doc, node) {
+            return "true";
+        }
+        return "false";
+    }
+    if kind == 2 {
+        return json_number_text(doc, node);
+    }
+    if kind == 3 {
+        return json_quote(json_text(doc, node));
+    }
+    if kind == 4 {
+        var out = "[";
+        let count = json_count(doc, node);
+        var i = 0;
+        while i < count {
+            if i > 0 { out += ","; }
+            out += ingest_json_node_text(doc, json_child(doc, node, i));
+            i += 1;
+        }
+        return out + "]";
+    }
+    if kind == 5 {
+        var out = "{";
+        let count = json_count(doc, node);
+        var i = 0;
+        while i < count {
+            if i > 0 { out += ","; }
+            let child = json_child(doc, node, i);
+            out += json_quote(json_key(doc, child));
+            out += ":";
+            out += ingest_json_node_text(doc, child);
+            i += 1;
+        }
+        return out + "}";
+    }
+    return "null";
+}
+
+fn ingest_bag_contains(items: &Vec[string], value: &string) -> bool {
+    var i = 0;
+    while i < len(items) {
+        if items[i] == value {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn ingest_bag_add(bag: &mut PiStringBag, raw: &string) -> () {
+    let value = trim(raw);
+    if len(value) == 0 || ingest_bag_contains(&bag.items, value) {
+        return;
+    }
+    push(bag.items, ingest_copy(value));
+}
+
+fn ingest_bag_add_commas(bag: &mut PiStringBag, text: &string) -> () {
+    let parts = split(text, ",");
+    var i = 0;
+    while i < len(parts) {
+        ingest_bag_add(bag, parts[i]);
+        i += 1;
+    }
+}
+
+fn ingest_join(items: &Vec[string], separator: &string) -> string {
+    var out = "";
+    var i = 0;
+    while i < len(items) {
+        if len(items[i]) > 0 {
+            if len(out) > 0 {
+                out += separator;
+            }
+            out += items[i];
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn ingest_path_key(key: &string) -> bool {
+    return key == "path"
+        || key == "paths"
+        || key == "file"
+        || key == "files"
+        || key == "file_path"
+        || key == "filePath"
+        || key == "filename"
+        || key == "target"
+        || key == "target_file"
+        || key == "targetFile"
+        || key == "touched_files";
+}
+
+fn ingest_add_path_node(
+    doc: &JsonDoc,
+    node: i64,
+    out: &mut PiStringBag
+) -> () {
+    let kind = json_kind(doc, node);
+    if kind == 3 {
+        ingest_bag_add_commas(out, json_text(doc, node));
+        return;
+    }
+    if kind == 4 {
+        let count = json_count(doc, node);
+        var i = 0;
+        while i < count {
+            ingest_add_path_node(doc, json_child(doc, node, i), out);
+            i += 1;
+        }
+        return;
+    }
+    if kind == 5 {
+        let count = json_count(doc, node);
+        var i = 0;
+        while i < count {
+            let child = json_child(doc, node, i);
+            let key = json_key(doc, child);
+            let child_kind = json_kind(doc, child);
+            if ingest_path_key(key) || child_kind == 4 || child_kind == 5 {
+                ingest_add_path_node(doc, child, out);
+            }
+            i += 1;
+        }
+    }
+}
+
+fn ingest_extract_paths_json(
+    doc: &JsonDoc,
+    root: i64,
+    out: &mut PiStringBag
+) -> () {
+    let kind = json_kind(doc, root);
+    if kind == 4 {
+        let count = json_count(doc, root);
+        var i = 0;
+        while i < count {
+            ingest_extract_paths_json(doc, json_child(doc, root, i), out);
+            i += 1;
+        }
+    } else if kind == 5 {
+        let count = json_count(doc, root);
+        var i = 0;
+        while i < count {
+            let child = json_child(doc, root, i);
+            let key = json_key(doc, child);
+            if ingest_path_key(key) {
+                ingest_add_path_node(doc, child, out);
+            } else {
+                let child_kind = json_kind(doc, child);
+                if child_kind == 4 || child_kind == 5 {
+                    ingest_extract_paths_json(doc, child, out);
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+fn ingest_extract_paths_from_args(
+    doc: &JsonDoc,
+    node: i64,
+    out: &mut PiStringBag
+) -> () {
+    if node < 0 {
+        return;
+    }
+    if json_kind(doc, node) == 3 {
+        let text = json_text(doc, node);
+        let parsed = json_parse(text);
+        if parsed.ok {
+            let kind = json_kind(&parsed, parsed.root);
+            if kind == 4 || kind == 5 {
+                ingest_extract_paths_json(&parsed, parsed.root, out);
+            }
+        }
+        return;
+    }
+    ingest_extract_paths_json(doc, node, out);
+}
+
+fn ingest_content_empty(bag: &mut PiContentBag) -> bool {
+    return len(bag.texts) == 0
+        && len(bag.thoughts) == 0
+        && len(bag.calls) == 0;
+}
+
+fn ingest_collect_content(
+    doc: &JsonDoc,
+    root: i64,
+    bag: &mut PiContentBag
+) -> () {
+    if root < 0 {
+        return;
+    }
+    let kind = json_kind(doc, root);
+    if kind == 3 {
+        let text = json_text(doc, root);
+        if len(text) > 0 {
+            push(bag.texts, text);
+        }
+        return;
+    }
+    if kind == 4 {
+        let count = json_count(doc, root);
+        var i = 0;
+        while i < count {
+            ingest_collect_content(doc, json_child(doc, root, i), bag);
+            i += 1;
+        }
+        return;
+    }
+    if kind != 5 {
+        return;
+    }
+
+    let block_type = ingest_doc_string(doc, root, "type");
+    if block_type == "thinking" || block_type == "reasoning" {
+        var text_node = json_member(doc, root, "thinking");
+        if text_node < 0 {
+            text_node = json_member(doc, root, "text");
+        }
+        if text_node >= 0 && json_kind(doc, text_node) == 3 {
+            let thought = json_text(doc, text_node);
+            if len(thought) > 0 {
+                push(bag.thoughts, thought);
+            }
+        }
+        return;
+    }
+
+    if block_type == "toolCall"
+        || block_type == "tool_call"
+        || block_type == "toolUse" {
+        var call_id = ingest_doc_string(doc, root, "id");
+        if len(call_id) == 0 {
+            call_id = ingest_doc_string(doc, root, "toolCallId");
+        }
+        if len(call_id) == 0 {
+            call_id = ingest_doc_string(doc, root, "tool_call_id");
+        }
+        if len(call_id) == 0 {
+            call_id = ingest_doc_string(doc, root, "call_id");
+        }
+        var call_name = ingest_doc_string(doc, root, "name");
+        if len(call_name) == 0 {
+            call_name = ingest_doc_string(doc, root, "toolName");
+        }
+        if len(call_name) == 0 {
+            call_name = ingest_doc_string(doc, root, "tool_name");
+        }
+        var args_node = json_member(doc, root, "arguments");
+        if args_node < 0 {
+            args_node = json_member(doc, root, "args");
+        }
+        if args_node < 0 {
+            args_node = json_member(doc, root, "input");
+        }
+        var args_json = "{}";
+        if args_node >= 0 {
+            if json_kind(doc, args_node) == 3 {
+                args_json = json_text(doc, args_node);
+                if len(args_json) == 0 {
+                    args_json = "{}";
+                }
+            } else {
+                args_json = ingest_json_node_text(doc, args_node);
+            }
+        }
+        var paths = PiStringBag { items: Vec[] };
+        ingest_extract_paths_from_args(doc, args_node, &mut paths);
+        var call_paths: Vec[string] = Vec[];
+        var path_index = 0;
+        while path_index < len(paths.items) {
+            push(call_paths, ingest_copy(paths.items[path_index]));
+            path_index += 1;
+        }
+        push(bag.calls, PiToolCallInfo {
+            id: call_id,
+            name: call_name,
+            args_json: args_json,
+            paths: call_paths,
+        });
+        return;
+    }
+
+    var text_node = json_member(doc, root, "text");
+    if text_node >= 0 {
+        ingest_collect_content(doc, text_node, bag);
+    } else {
+        let content_node = json_member(doc, root, "content");
+        if content_node >= 0 {
+            ingest_collect_content(doc, content_node, bag);
+        }
+    }
+}
+
+fn ingest_join_calls(calls: &Vec[PiToolCallInfo]) -> string {
+    var out = "";
+    var i = 0;
+    while i < len(calls) {
+        if len(out) > 0 {
+            out += "\n";
+        }
+        if len(calls[i].name) == 0 {
+            out += "toolCall(" + calls[i].args_json + ")";
+        } else {
+            out += calls[i].name + "(" + calls[i].args_json + ")";
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn ingest_render_content(bag: &PiContentBag) -> string {
+    let texts = ingest_join(&bag.texts, "\n");
+    if len(texts) > 0 {
+        return texts;
+    }
+    let calls = ingest_join_calls(&bag.calls);
+    if len(calls) > 0 {
+        return calls;
+    }
+    return ingest_join(&bag.thoughts, "\n");
+}
+
+// ---------------------------------------------------------------------------
+// Time helpers
+// ---------------------------------------------------------------------------
+
+fn ingest_is_digit_byte(value: i64) -> bool {
+    return value >= 48 && value <= 57;
+}
+
+fn ingest_iso_part(
+    text: &string,
+    start: i64,
+    count: i64
+) -> Result[i64, string] {
+    if start < 0 || count <= 0 || start + count > len(text) {
+        return Result[i64, string]::Err("ISO-8601 timestamp is too short");
+    }
+    let raw = bytes(text);
+    var i = 0;
+    while i < count {
+        if !ingest_is_digit_byte(raw[start + i]) {
+            return Result[i64, string]::Err(
+                "timestamp contains a non-digit field"
+            );
+        }
+        i += 1;
+    }
+    let part = slice(text, start, start + count);
+    match parse_int(part) {
+        IntResult::Ok(value) => { return Result[i64, string]::Ok(value); }
+        IntResult::Err(_) => {
+            return Result[i64, string]::Err("invalid timestamp number");
+        }
+    }
+    return Result[i64, string]::Err("invalid timestamp number");
+}
+
+fn ingest_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    var y = year;
+    if month <= 2 {
+        y -= 1;
+    }
+    var era = y / 400;
+    if y < 0 && y - era * 400 < 0 {
+        era -= 1;
+    }
+    let yoe = y - era * 400;
+    var mp = month - 3;
+    if month <= 2 {
+        mp = month + 9;
+    }
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// Parse an ISO-8601 timestamp such as 2024-12-03T14:00:00.000Z into Unix
+/// seconds.  Fractional seconds are accepted and truncated to seconds.
+pub fn pi_parse_iso_seconds(
+    input: &string
+) -> Result[i64, string] {
+    let text = trim(input);
+    if len(text) < 19 {
+        return Result[i64, string]::Err("ISO-8601 timestamp is too short");
+    }
+    let raw = bytes(text);
+    if raw[4] != 45 || raw[7] != 45 {
+        return Result[i64, string]::Err("invalid ISO-8601 date separator");
+    }
+    if raw[10] != 84 && raw[10] != 116 && raw[10] != 32 {
+        return Result[i64, string]::Err("invalid ISO-8601 date/time separator");
+    }
+    if raw[13] != 58 || raw[16] != 58 {
+        return Result[i64, string]::Err("invalid ISO-8601 time separator");
+    }
+
+    var year = 0;
+    match ingest_iso_part(text, 0, 4) {
+        Result::Ok(value) => { year = value; }
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(ingest_copy(reason));
+        }
+    }
+    var month = 0;
+    match ingest_iso_part(text, 5, 2) {
+        Result::Ok(value) => { month = value; }
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(ingest_copy(reason));
+        }
+    }
+    var day = 0;
+    match ingest_iso_part(text, 8, 2) {
+        Result::Ok(value) => { day = value; }
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(ingest_copy(reason));
+        }
+    }
+    var hour = 0;
+    match ingest_iso_part(text, 11, 2) {
+        Result::Ok(value) => { hour = value; }
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(ingest_copy(reason));
+        }
+    }
+    var minute = 0;
+    match ingest_iso_part(text, 14, 2) {
+        Result::Ok(value) => { minute = value; }
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(ingest_copy(reason));
+        }
+    }
+    var second = 0;
+    match ingest_iso_part(text, 17, 2) {
+        Result::Ok(value) => { second = value; }
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(ingest_copy(reason));
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return Result[i64, string]::Err("ISO-8601 date is out of range");
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return Result[i64, string]::Err("ISO-8601 time is out of range");
+    }
+
+    var at = 19;
+    if at < len(text) && raw[at] == 46 {
+        at += 1;
+        let fraction_start = at;
+        while at < len(text) && ingest_is_digit_byte(raw[at]) {
+            at += 1;
+        }
+        if at == fraction_start {
+            return Result[i64, string]::Err(
+                "ISO-8601 fractional seconds are malformed"
+            );
+        }
+    }
+
+    var offset_seconds = 0;
+    if at < len(text) {
+        let marker = raw[at];
+        if marker == 90 || marker == 122 {
+            at += 1;
+            if at != len(text) {
+                return Result[i64, string]::Err(
+                    "ISO-8601 timestamp has trailing characters"
+                );
+            }
+        } else if marker == 43 || marker == 45 {
+            let zone_start = at + 1;
+            var zone_hour = 0;
+            var zone_minute = 0;
+            if len(text) - zone_start == 4 {
+                match ingest_iso_part(text, zone_start, 2) {
+                    Result::Ok(value) => { zone_hour = value; }
+                    Result::Err(_) => {
+                        return Result[i64, string]::Err(
+                            "invalid ISO-8601 timezone"
+                        );
+                    }
+                }
+                match ingest_iso_part(text, zone_start + 2, 2) {
+                    Result::Ok(value) => { zone_minute = value; }
+                    Result::Err(_) => {
+                        return Result[i64, string]::Err(
+                            "invalid ISO-8601 timezone"
+                        );
+                    }
+                }
+                at = len(text);
+            } else if len(text) - zone_start == 5
+                && raw[zone_start + 2] == 58 {
+                match ingest_iso_part(text, zone_start, 2) {
+                    Result::Ok(value) => { zone_hour = value; }
+                    Result::Err(_) => {
+                        return Result[i64, string]::Err(
+                            "invalid ISO-8601 timezone"
+                        );
+                    }
+                }
+                match ingest_iso_part(text, zone_start + 3, 2) {
+                    Result::Ok(value) => { zone_minute = value; }
+                    Result::Err(_) => {
+                        return Result[i64, string]::Err(
+                            "invalid ISO-8601 timezone"
+                        );
+                    }
+                }
+                at = len(text);
+            } else {
+                return Result[i64, string]::Err(
+                    "invalid ISO-8601 timezone"
+                );
+            }
+            if zone_hour > 23 || zone_minute > 59 {
+                return Result[i64, string]::Err(
+                    "ISO-8601 timezone is out of range"
+                );
+            }
+            offset_seconds = zone_hour * 3600 + zone_minute * 60;
+            if marker == 45 {
+                offset_seconds = -offset_seconds;
+            }
+        } else {
+            return Result[i64, string]::Err(
+                "invalid ISO-8601 timezone marker"
+            );
+        }
+    }
+
+    let days = ingest_days_from_civil(year, month, day);
+    let local_seconds = days * 86400
+        + hour * 3600
+        + minute * 60
+        + second;
+    return Result[i64, string]::Ok(local_seconds - offset_seconds);
+}
+
+fn ingest_timestamp_node(
+    doc: &JsonDoc,
+    node: i64
+) -> Option[i64] {
+    if node < 0 {
+        return Option[i64]::None();
+    }
+    let kind = json_kind(doc, node);
+    if kind == 3 {
+        match pi_parse_iso_seconds(json_text(doc, node)) {
+            Result::Ok(value) => { return Option[i64]::Some(value); }
+            Result::Err(_) => { return Option[i64]::None(); }
+        }
+    }
+    if kind == 2 {
+        var value = 0;
+        var found = false;
+        match parse_int(json_number_text(doc, node)) {
+            IntResult::Ok(parsed) => {
+                value = parsed;
+                found = true;
+            }
+            IntResult::Err(_) => {}
+        }
+        if !found {
+            let numeric = json_number(doc, node);
+            if numeric == numeric {
+                value = numeric as i64;
+                found = true;
+            }
+        }
+        if found && value >= 0 {
+            if value > 100000000000 {
+                value = value / 1000;
+            }
+            return Option[i64]::Some(value);
+        }
+    }
+    return Option[i64]::None();
+}
+
+fn ingest_line_timestamp(doc: &JsonDoc, root: i64, message: i64) -> i64 {
+    if message >= 0 {
+        let nested = json_member(doc, message, "timestamp");
+        match ingest_timestamp_node(doc, nested) {
+            Option::Some(value) => { return value; }
+            Option::None => {}
+        }
+    }
+    let direct = json_member(doc, root, "timestamp");
+    match ingest_timestamp_node(doc, direct) {
+        Option::Some(value) => { return value; }
+        Option::None => {}
+    }
+    return now_seconds();
+}
+
+// ---------------------------------------------------------------------------
+// Pi session headers
+// ---------------------------------------------------------------------------
+
+fn ingest_pi_failure_meta(source_path: &string) -> PiSessionMeta {
+    var session_id = stem(source_path);
+    if len(session_id) == 0 {
+        session_id = "pi_session";
+    }
+    return PiSessionMeta {
+        session_id: ingest_copy(session_id),
+        project_root: "",
+    };
+}
+
+/// Parse a Pi "session" header line.
+pub fn pi_session_meta_from_line(
+    line: &string
+) -> Result[PiSessionMeta, string] {
+    let doc = json_parse(trim(line));
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return Result[PiSessionMeta, string]::Err(
+            "session header is not a JSON object"
+        );
+    }
+    if ingest_doc_string(&doc, doc.root, "type") != "session" {
+        return Result[PiSessionMeta, string]::Err(
+            "line is not a pi session header"
+        );
+    }
+    var session_id = ingest_doc_string(&doc, doc.root, "id");
+    if len(session_id) == 0 {
+        session_id = ingest_doc_string(&doc, doc.root, "session_id");
+    }
+    if len(session_id) == 0 {
+        return Result[PiSessionMeta, string]::Err(
+            "pi session header has no id"
+        );
+    }
+    var project_root = ingest_doc_string(&doc, doc.root, "cwd");
+    if len(project_root) == 0 {
+        project_root = ingest_doc_string(&doc, doc.root, "project_root");
+    }
+    return Result[PiSessionMeta, string]::Ok(PiSessionMeta {
+        session_id: session_id,
+        project_root: project_root,
+    });
+}
+
+/// Read the leading session header, falling back to the source filename.
+pub fn read_pi_session_meta(source_path: &string) -> PiSessionMeta {
+    match try_read_file_bytes(source_path, 0, 65536) {
+        BytesResult::Ok(raw) => {
+            if len(raw) > 0 {
+                var end = len(raw);
+                var i = 0;
+                while i < len(raw) {
+                    if raw[i] == 10 {
+                        end = i;
+                        break;
+                    }
+                    i += 1;
+                }
+                match ingest_decode_bytes(&raw, 0, end) {
+                    Result::Ok(line) => {
+                        match pi_session_meta_from_line(line) {
+                            Result::Ok(meta) => {
+                                return PiSessionMeta {
+                                    session_id: ingest_copy(meta.session_id),
+                                    project_root: ingest_copy(meta.project_root),
+                                };
+                            }
+                            Result::Err(_) => {}
+                        }
+                    }
+                    Result::Err(_) => {}
+                }
+            }
+        }
+        BytesResult::Err(_) => {}
+    }
+    return ingest_pi_failure_meta(source_path);
+}
+
+fn ingest_path_session_fallback(source_path: &string) -> string {
+    let value = stem(source_path);
+    if len(value) == 0 {
+        return "pi_session";
+    }
+    return ingest_copy(value);
+}
+
+// ---------------------------------------------------------------------------
+// Pi message conversion
+// ---------------------------------------------------------------------------
+
+fn ingest_message_node(doc: &JsonDoc, root: i64) -> i64 {
+    let node = json_member(doc, root, "message");
+    if node >= 0 && json_kind(doc, node) == 5 {
+        return node;
+    }
+    return -1;
+}
+
+fn ingest_raw_role(doc: &JsonDoc, root: i64, message: i64) -> string {
+    var role = ingest_doc_string(doc, root, "role");
+    if len(role) == 0 && message >= 0 {
+        role = ingest_doc_string(doc, message, "role");
+    }
+    if len(role) == 0 {
+        let kind = ingest_doc_string(doc, root, "type");
+        if kind == "user" || kind == "assistant" || kind == "decision"
+            || kind == "tool" || kind == "toolResult"
+            || kind == "tool_result" {
+            role = kind;
+        }
+    }
+    return role;
+}
+
+fn ingest_map_role(raw: &string) -> string {
+    if raw == "user" || raw == "assistant" || raw == "decision" {
+        return ingest_copy(raw);
+    }
+    if raw == "tool" || raw == "toolResult"
+        || raw == "tool_result" || raw == "tool-result" {
+        return "tool";
+    }
+    if raw == "system" {
+        return "system";
+    }
+    return "";
+}
+
+fn ingest_is_message_candidate(
+    doc: &JsonDoc,
+    root: i64,
+    message: i64
+) -> bool {
+    let kind = ingest_doc_string(doc, root, "type");
+    if kind == "session" {
+        return false;
+    }
+    if kind == "message" {
+        return true;
+    }
+    if message >= 0 {
+        return true;
+    }
+    if kind == "user" || kind == "assistant" || kind == "decision"
+        || kind == "tool" || kind == "toolResult"
+        || kind == "tool_result" {
+        return true;
+    }
+    let role = ingest_doc_string(doc, root, "role");
+    if len(role) > 0 {
+        return json_member(doc, root, "content") >= 0
+            || json_member(doc, root, "text") >= 0;
+    }
+    return false;
+}
+
+fn ingest_line_session(
+    doc: &JsonDoc,
+    root: i64,
+    message: i64,
+    hint: &string,
+    source_path: &string
+) -> string {
+    var value = ingest_doc_string(doc, root, "session_id");
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "sessionId");
+    }
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "session");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "session_id");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "sessionId");
+    }
+    if len(value) == 0 {
+        value = ingest_copy(hint);
+    }
+    if len(value) == 0 {
+        value = ingest_path_session_fallback(source_path);
+    }
+    return value;
+}
+
+fn ingest_line_project(
+    doc: &JsonDoc,
+    root: i64,
+    message: i64,
+    hint: &string
+) -> string {
+    var value = ingest_doc_string(doc, root, "project_root");
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "cwd");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "project_root");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "cwd");
+    }
+    if len(value) == 0 {
+        value = ingest_copy(hint);
+    }
+    return value;
+}
+
+fn ingest_line_id(
+    doc: &JsonDoc,
+    root: i64,
+    session_id: &string,
+    timestamp: i64,
+    fallback_id: &string
+) -> string {
+    var value = ingest_doc_string(doc, root, "id");
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "event_id");
+    }
+    if len(value) == 0 {
+        value = ingest_copy(fallback_id);
+    }
+    if len(value) == 0 {
+        value = "pi_" + session_id + "_" + to_string(timestamp);
+    }
+    return value;
+}
+
+fn ingest_collect_doc_fields(
+    doc: &JsonDoc,
+    node: i64,
+    bag: &mut PiStringBag
+) -> () {
+    if node < 0 {
+        return;
+    }
+    let touched = json_member(doc, node, "touched_files");
+    if touched >= 0 {
+        ingest_add_path_node(doc, touched, bag);
+    }
+    let files = json_member(doc, node, "files");
+    if files >= 0 {
+        ingest_add_path_node(doc, files, bag);
+    }
+    let paths = json_member(doc, node, "paths");
+    if paths >= 0 {
+        ingest_add_path_node(doc, paths, bag);
+    }
+}
+
+fn ingest_call_reference(
+    doc: &JsonDoc,
+    root: i64,
+    message: i64
+) -> string {
+    var value = ingest_doc_string(doc, root, "toolCallId");
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "tool_call_id");
+    }
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "call_id");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "toolCallId");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "tool_call_id");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "call_id");
+    }
+    return value;
+}
+
+fn ingest_remember_calls(
+    calls: &Vec[PiToolCallInfo],
+    state: &mut PiReadState
+) -> () {
+    var i = 0;
+    while i < len(calls) {
+        if len(calls[i].id) > 0 {
+            let key = ingest_copy(calls[i].id);
+            state.call_names[key] = calls[i].name;
+            var joined = "";
+            var path_index = 0;
+            while path_index < len(calls[i].paths) {
+                if len(joined) > 0 {
+                    joined += ",";
+                }
+                joined += calls[i].paths[path_index];
+                path_index += 1;
+            }
+            let path_key = ingest_copy(calls[i].id);
+            state.call_paths[path_key] = joined;
+        }
+        i += 1;
+    }
+}
+
+fn ingest_lookup_name(
+    state: &mut PiReadState,
+    key: &string
+) -> string {
+    if len(key) == 0 {
+        return "";
+    }
+    match map_get(state.call_names, key) {
+        ReadResult::Ok(value) => { return ingest_copy(value); }
+        ReadResult::Err(_) => {}
+    }
+    return "";
+}
+
+fn ingest_lookup_paths(
+    state: &mut PiReadState,
+    key: &string
+) -> string {
+    if len(key) == 0 {
+        return "";
+    }
+    match map_get(state.call_paths, key) {
+        ReadResult::Ok(value) => { return ingest_copy(value); }
+        ReadResult::Err(_) => {}
+    }
+    return "";
+}
+
+fn ingest_explicit_tool_name(
+    doc: &JsonDoc,
+    root: i64,
+    message: i64
+) -> string {
+    var value = ingest_doc_string(doc, root, "tool_name");
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "toolName");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "tool_name");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "toolName");
+    }
+    return value;
+}
+
+fn ingest_line_weight(doc: &JsonDoc, root: i64, role: &string) -> f64 {
+    let node = json_member(doc, root, "weight");
+    if node >= 0 && json_kind(doc, node) == 2 {
+        return json_number(doc, node);
+    }
+    if role == "decision" {
+        return 1.5;
+    }
+    return 1.0;
+}
+
+fn ingest_content_nodes(
+    doc: &JsonDoc,
+    root: i64,
+    message: i64,
+    bag: &mut PiContentBag
+) -> () {
+    let root_content = json_member(doc, root, "content");
+    if root_content >= 0 {
+        ingest_collect_content(doc, root_content, bag);
+    }
+    if message >= 0 && ingest_content_empty(bag) {
+        let nested_content = json_member(doc, message, "content");
+        if nested_content >= 0 {
+            ingest_collect_content(doc, nested_content, bag);
+        }
+    }
+    if ingest_content_empty(bag) {
+        let root_text = json_member(doc, root, "text");
+        if root_text >= 0 {
+            ingest_collect_content(doc, root_text, bag);
+        }
+    }
+    if message >= 0 && ingest_content_empty(bag) {
+        let nested_text = json_member(doc, message, "text");
+        if nested_text >= 0 {
+            ingest_collect_content(doc, nested_text, bag);
+        }
+    }
+}
+
+fn ingest_event_from_doc(
+    doc: &JsonDoc,
+    source_path: &string,
+    session_hint: &string,
+    project_hint: &string,
+    fallback_id: &string,
+    state: &mut PiReadState
+) -> Result[i64, string] {
+    let root = doc.root;
+    if json_kind(doc, root) != 5 {
+        return Result[i64, string]::Ok(2);
+    }
+    let message = ingest_message_node(doc, root);
+    if !ingest_is_message_candidate(doc, root, message) {
+        return Result[i64, string]::Ok(0);
+    }
+
+    let raw_role = ingest_raw_role(doc, root, message);
+    let role = ingest_map_role(raw_role);
+    if len(role) == 0 || role == "system" {
+        return Result[i64, string]::Ok(2);
+    }
+
+    var content_bag = PiContentBag {
+        texts: Vec[],
+        thoughts: Vec[],
+        calls: Vec[],
+    };
+    ingest_content_nodes(doc, root, message, &mut content_bag);
+    let content = ingest_render_content(&content_bag);
+    if len(content) == 0 {
+        return Result[i64, string]::Ok(2);
+    }
+
+    ingest_remember_calls(&content_bag.calls, state);
+
+    let call_ref = ingest_call_reference(doc, root, message);
+    var touched = PiStringBag { items: Vec[] };
+    ingest_collect_doc_fields(doc, root, &mut touched);
+    ingest_collect_doc_fields(doc, message, &mut touched);
+    var ci = 0;
+    while ci < len(content_bag.calls) {
+        var pi = 0;
+        while pi < len(content_bag.calls[ci].paths) {
+            ingest_bag_add(&mut touched, content_bag.calls[ci].paths[pi]);
+            pi += 1;
+        }
+        ci += 1;
+    }
+    let remembered_paths = ingest_lookup_paths(state, call_ref);
+    if len(remembered_paths) > 0 {
+        ingest_bag_add_commas(&mut touched, remembered_paths);
+    }
+
+    var tool_name = "";
+    if role == "tool" {
+        tool_name = ingest_explicit_tool_name(doc, root, message);
+        if len(tool_name) == 0 {
+            tool_name = ingest_lookup_name(state, call_ref);
+        }
+    }
+
+    let timestamp = ingest_line_timestamp(doc, root, message);
+    let session_id = ingest_line_session(
+        doc,
+        root,
+        message,
+        session_hint,
+        source_path
+    );
+    let project_root = ingest_line_project(
+        doc,
+        root,
+        message,
+        project_hint
+    );
+    let event_id = ingest_line_id(
+        doc,
+        root,
+        session_id,
+        timestamp,
+        fallback_id
+    );
+    let weight = ingest_line_weight(doc, root, role);
+
+    push(state.events, Event {
+        id: event_id,
+        session_id: session_id,
+        project_root: project_root,
+        timestamp: timestamp,
+        role: role,
+        content: content,
+        tool_name: tool_name,
+        touched_files: ingest_join(&touched.items, ","),
+        weight: weight,
+    });
+    return Result[i64, string]::Ok(1);
+}
+
+/// Convert one Pi/flat message line directly to a standard Event.
+pub fn pi_line_to_event(
+    line: &string,
+    session_id: &string,
+    project_root: &string,
+    fallback_id: &string
+) -> Result[Event, string] {
+    let doc = json_parse(trim(line));
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return Result[Event, string]::Err("line is not a JSON object");
+    }
+    var call_paths: Map[string, string] = strmap_new();
+    var call_names: Map[string, string] = strmap_new();
+    var state = PiReadState {
+        events: Vec[],
+        call_paths: call_paths,
+        call_names: call_names,
+        skipped_lines: 0,
+    };
+    match ingest_event_from_doc(
+        &doc,
+        "",
+        session_id,
+        project_root,
+        fallback_id,
+        &mut state
+    ) {
+        Result::Ok(code) => {
+            if code == 1 && len(state.events) > 0 {
+                return Result[Event, string]::Ok(
+                    copy_event(&state.events[0])
+                );
+            }
+            return Result[Event, string]::Err(
+                "line is not a supported pi message"
+            );
+        }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(ingest_copy(reason));
+        }
+    }
+    return Result[Event, string]::Err("line conversion failed");
+}
+
+// ---------------------------------------------------------------------------
+// Incremental byte scanner
+// ---------------------------------------------------------------------------
+
+fn ingest_handle_text_line(
+    line: &string,
+    absolute_offset: i64,
+    source_path: &string,
+    session_hint: &string,
+    project_hint: &string,
+    state: &mut PiReadState
+) -> () {
+    let text = trim(line);
+    if len(text) == 0 {
+        return;
+    }
+    let doc = json_parse(text);
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        state.skipped_lines += 1;
+        return;
+    }
+    let fallback = session_hint + ":" + to_string(absolute_offset);
+    match ingest_event_from_doc(
+        &doc,
+        source_path,
+        session_hint,
+        project_hint,
+        fallback,
+        state
+    ) {
+        Result::Ok(code) => {
+            if code == 2 {
+                state.skipped_lines += 1;
+            }
+        }
+        Result::Err(_) => {
+            state.skipped_lines += 1;
+        }
+    }
+}
+
+fn ingest_scan_chunk(
+    raw: &Vec[i64],
+    start_offset: i64,
+    source_path: &string,
+    session_hint: &string,
+    project_hint: &string,
+    state: &mut PiReadState
+) -> i64 {
+    let size = len(raw);
+    var pos = 0;
+    var consumed = 0;
+    while pos < size {
+        var scan = pos;
+        while scan < size && raw[scan] != 10 {
+            scan += 1;
+        }
+        if scan < size {
+            var end = scan;
+            if end > pos && raw[end - 1] == 13 {
+                end -= 1;
+            }
+            match ingest_decode_bytes(raw, pos, end) {
+                Result::Ok(line) => {
+                    ingest_handle_text_line(
+                        line,
+                        start_offset + pos,
+                        source_path,
+                        session_hint,
+                        project_hint,
+                        state
+                    );
+                }
+                Result::Err(_) => {
+                    state.skipped_lines += 1;
+                }
+            }
+            pos = scan + 1;
+            consumed = pos;
+        } else {
+            // Never consume a partial CRLF pair, incomplete UTF-8 sequence,
+            // or incomplete JSON value.
+            if size > pos && raw[size - 1] != 13 {
+                match ingest_decode_bytes(raw, pos, size) {
+                    Result::Ok(line) => {
+                        let trimmed = trim(line);
+                        if len(trimmed) == 0 {
+                            ingest_handle_text_line(
+                                line,
+                                start_offset + pos,
+                                source_path,
+                                session_hint,
+                                project_hint,
+                                state
+                            );
+                            pos = size;
+                            consumed = size;
+                        } else {
+                            let probe = json_parse(trimmed);
+                            if probe.ok {
+                                ingest_handle_text_line(
+                                    line,
+                                    start_offset + pos,
+                                    source_path,
+                                    session_hint,
+                                    project_hint,
+                                    state
+                                );
+                                pos = size;
+                                consumed = size;
+                            }
+                        }
+                    }
+                    Result::Err(_) => {}
+                }
+            }
+            break;
+        }
+    }
+    return consumed;
+}
+
+fn ingest_prime_call_state(
+    source_path: &string,
+    end_offset: i64,
+    state: &mut PiReadState
+) -> () {
+    if end_offset <= 0 {
+        return;
+    }
+    match try_read_file_bytes(source_path, 0, end_offset) {
+        BytesResult::Ok(raw) => {
+            var pos = 0;
+            while pos < len(raw) {
+                var scan = pos;
+                while scan < len(raw) && raw[scan] != 10 {
+                    scan += 1;
+                }
+                if scan >= len(raw) {
+                    break;
+                }
+                var end = scan;
+                if end > pos && raw[end - 1] == 13 {
+                    end -= 1;
+                }
+                match ingest_decode_bytes(&raw, pos, end) {
+                    Result::Ok(line) => {
+                        let text = trim(line);
+                        if len(text) > 0 {
+                            let doc = json_parse(text);
+                            if doc.ok && json_kind(&doc, doc.root) == 5 {
+                                let message = ingest_message_node(
+                                    &doc,
+                                    doc.root
+                                );
+                                if ingest_is_message_candidate(
+                                    &doc,
+                                    doc.root,
+                                    message
+                                ) {
+                                    var bag = PiContentBag {
+                                        texts: Vec[],
+                                        thoughts: Vec[],
+                                        calls: Vec[],
+                                    };
+                                    ingest_content_nodes(
+                                        &doc,
+                                        doc.root,
+                                        message,
+                                        &mut bag
+                                    );
+                                    ingest_remember_calls(&bag.calls, state);
+                                }
+                            }
+                        }
+                    }
+                    Result::Err(_) => {}
+                }
+                pos = scan + 1;
+            }
+        }
+        BytesResult::Err(_) => {}
+    }
+}
+
+/// Read and convert only complete new lines beginning at start_offset.
+pub fn pi_read_new_events(
+    source_path: &string,
+    start_offset: i64,
+    session_id: &string,
+    project_root: &string
+) -> Result[PiReadResult, string] {
+    let info = try_file_info(source_path);
+    match info {
+        FileResult::Ok(meta) => {
+            if meta.is_dir {
+                return Result[PiReadResult, string]::Err(
+                    "pi source path is a directory"
+                );
+            }
+            let size = meta.size;
+            var start = start_offset;
+            if start < 0 || start > size {
+                start = 0;
+            }
+
+            let meta_header = read_pi_session_meta(source_path);
+            var sid = ingest_copy(session_id);
+            if len(sid) == 0 {
+                sid = ingest_copy(meta_header.session_id);
+            }
+            if len(sid) == 0 {
+                sid = ingest_path_session_fallback(source_path);
+            }
+            var project = ingest_copy(project_root);
+            if len(project) == 0 {
+                project = ingest_copy(meta_header.project_root);
+            }
+
+            if start == size {
+                var empty_events: Vec[Event] = Vec[];
+                return Result[PiReadResult, string]::Ok(PiReadResult {
+                    events: empty_events,
+                    next_offset: start,
+                    bytes_consumed: 0,
+                    skipped_lines: 0,
+                });
+            }
+
+            match try_read_file_bytes(source_path, start, size - start) {
+                BytesResult::Ok(raw) => {
+                    var call_paths: Map[string, string] = strmap_new();
+                    var call_names: Map[string, string] = strmap_new();
+                    var state = PiReadState {
+                        events: Vec[],
+                        call_paths: call_paths,
+                        call_names: call_names,
+                        skipped_lines: 0,
+                    };
+                    ingest_prime_call_state(source_path, start, &mut state);
+                    let consumed = ingest_scan_chunk(
+                        &raw,
+                        start,
+                        source_path,
+                        sid,
+                        project,
+                        &mut state
+                    );
+                    var events: Vec[Event] = Vec[];
+                    var i = 0;
+                    while i < len(state.events) {
+                        push(events, copy_event(&state.events[i]));
+                        i += 1;
+                    }
+                    return Result[PiReadResult, string]::Ok(PiReadResult {
+                        events: events,
+                        next_offset: start + consumed,
+                        bytes_consumed: consumed,
+                        skipped_lines: state.skipped_lines,
+                    });
+                }
+                BytesResult::Err(reason) => {
+                    ingest_note_error("ingest", reason);
+                    return Result[PiReadResult, string]::Err(
+                        "cannot read pi source: " + ingest_copy(reason)
+                    );
+                }
+            }
+        }
+        FileResult::Err(reason) => {
+            ingest_note_error("ingest", reason);
+            return Result[PiReadResult, string]::Err(
+                "cannot inspect pi source: " + ingest_copy(reason)
+            );
+        }
+    }
+    return Result[PiReadResult, string]::Err("cannot read pi source");
+}
+
+// ---------------------------------------------------------------------------
+// High-level ingestion API
+// ---------------------------------------------------------------------------
+
+/// Incrementally ingest one Pi JSONL file using explicit L2 file paths.
+pub fn ingest_pi_file_with_paths(
+    source_path: &string,
+    events_path: &string,
+    offsets_path: &string
+) -> Result[i64, string] {
+    var offsets = offsets_load(offsets_path);
+    let start = offset_get(&offsets, source_path);
+    let meta = read_pi_session_meta(source_path);
+
+    match pi_read_new_events(
+        source_path,
+        start,
+        meta.session_id,
+        meta.project_root
+    ) {
+        Result::Ok(read) => {
+            if len(read.events) > 0 {
+                match try_append_events(events_path, &read.events) {
+                    WriteResult::Ok(_) => {}
+                    WriteResult::Err(reason) => {
+                        ingest_note_error("ingest", reason);
+                        return Result[i64, string]::Err(
+                            "cannot append L2 events: " + ingest_copy(reason)
+                        );
+                    }
+                }
+            }
+
+            let key = ingest_copy(source_path);
+            offsets[key] = read.next_offset;
+            match offsets_save(offsets_path, &offsets) {
+                StatusResult::Ok => {}
+                StatusResult::Err(reason) => {
+                    ingest_note_error("ingest", reason);
+                    return Result[i64, string]::Err(
+                        "cannot save offsets: " + ingest_copy(reason)
+                    );
+                }
+            }
+            return Result[i64, string]::Ok(len(read.events));
+        }
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(ingest_copy(reason));
+        }
+    }
+    return Result[i64, string]::Err("pi ingestion failed");
+}
+
+/// Incrementally ingest one Pi JSONL file into <data_dir>/l2.
+pub fn ingest_pi_file(
+    source_path: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    return ingest_pi_file_with_paths(
+        source_path,
+        l2_events_path(data_dir),
+        l2_offsets_path(data_dir)
+    );
+}
+
+pub fn ingest_pi(
+    source_path: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    return ingest_pi_file(source_path, data_dir);
+}
+
+pub fn ingest_pi_session(
+    source_path: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    return ingest_pi_file(source_path, data_dir);
+}
+
+pub fn ingest_pi_session_file(
+    source_path: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    return ingest_pi_file(source_path, data_dir);
+}
+
+pub fn ingest_pi_jsonl(
+    source_path: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    return ingest_pi_file(source_path, data_dir);
+}
+
+pub fn ingest_pi_file_into(
+    data_dir: &string,
+    source_path: &string
+) -> Result[i64, string] {
+    return ingest_pi_file(source_path, data_dir);
+}
+
+/// Ingest a single Pi JSONL file or every .jsonl file below a sessions tree.
+pub fn ingest_pi_sessions(
+    sessions_root: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    if !exists(sessions_root) {
+        return Result[i64, string]::Err(
+            "pi sessions path does not exist: " + ingest_copy(sessions_root)
+        );
+    }
+    if !is_dir(sessions_root) {
+        return ingest_pi_file(sessions_root, data_dir);
+    }
+
+    let files = walk_files(sessions_root, 64);
+    var total = 0;
+    var i = 0;
+    while i < len(files) {
+        let output_path = normalize(files[i]);
+        let output_root = normalize(data_dir);
+        var in_output_dir = false;
+        if output_path == output_root
+            || starts_with(output_path, output_root + "/") {
+            in_output_dir = true;
+        }
+        if ends_with(files[i], ".jsonl") && !in_output_dir {
+            match ingest_pi_file(files[i], data_dir) {
+                Result::Ok(count) => {
+                    total += count;
+                }
+                Result::Err(reason) => {
+                    return Result[i64, string]::Err(ingest_copy(reason));
+                }
+            }
+        }
+        i += 1;
+    }
+    return Result[i64, string]::Ok(total);
+}
+
+pub fn ingest_pi_dir(
+    sessions_root: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    return ingest_pi_sessions(sessions_root, data_dir);
+}
+
+pub fn ingest_pi_directory(
+    sessions_root: &string,
+    data_dir: &string
+) -> Result[i64, string] {
+    return ingest_pi_sessions(sessions_root, data_dir);
+}
+
+/// Resolve the conventional Pi session directory from the environment.
+pub fn default_pi_sessions_dir() -> string {
+    let direct = env_or("PI_CODING_AGENT_SESSION_DIR", "");
+    if len(trim(direct)) > 0 {
+        return ingest_copy(trim(direct));
+    }
+    let agent_dir = env_or("PI_CODING_AGENT_DIR", "");
+    if len(trim(agent_dir)) > 0 {
+        return child(ingest_copy(trim(agent_dir)), "sessions");
+    }
+    var home = env_or("USERPROFILE", "");
+    if len(trim(home)) == 0 {
+        home = env_or("HOME", "");
+    }
+    if len(trim(home)) == 0 {
+        return ".pi/agent/sessions";
+    }
+    let pi_dir = child(ingest_copy(trim(home)), ".pi");
+    let agent = child(pi_dir, "agent");
+    return child(agent, "sessions");
+}

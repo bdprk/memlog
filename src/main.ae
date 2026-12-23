@@ -1,0 +1,525 @@
+// src/main.ae
+// memlog command-line entry point.
+//
+// Subcommands:
+//   init      create the L0/L1/L2 directory layout
+//   record    append an explicit decision event to L2
+//   ingest    incrementally import a pi-style JSONL transcript
+//   search    BM25 search over L2 with project/file filters
+//   read      print a budgeted context window around an event
+//   profile   get or update the L0 global/project profile
+//   sleep     shallow (index + stale) or deep (L0 health + rebuild) sleep
+//   eval      run the offline golden-set benchmark
+//   mcp-serve MCP JSON-RPC 2.0 server over stdio
+
+use "../../ae/ae/std/std/cli_flags.ae";
+use "../../ae/ae/std/std/env.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/time.ae";
+use "./mcp.ae";
+use "./types.ae";
+use "./store.ae";
+use "./profile.ae";
+use "./ingest.ae";
+
+fn main_usage() {
+    print("memlog - local-first long-term memory engine (AE 1.0.2)");
+    print("");
+    print("usage: memlog <command> [options]");
+    print("");
+    print("  init      [--data-dir DIR]");
+    print("  record    [--content TEXT] [--project-root DIR] [--session ID]");
+    print("            [--touched-files a,b] [--role decision] [--weight 1.5]");
+    print("  ingest    --source FILE [--project-root DIR]");
+    print("  search    QUERY [--query TEXT] [--project-root DIR]");
+    print("            [--file-filter PATH] [--limit N] [--json]");
+    print("  read      --event ID [--session ID] [--before N] [--after N] [--max-bytes N]");
+    print("  profile   get|update [--project-root DIR] [--content TEXT]");
+    print("  sleep     [--deep]");
+    print("  eval      [--golden FILE] [--events FILE]");
+    print("  mcp-serve");
+    print("");
+    print("global: --data-dir DIR (default: MEMLOG_DATA_DIR or .memlog)");
+}
+
+fn main_owned(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn main_option(argv: &Vec[string], name: &string, fallback: &string) -> string {
+    return flag_value_or(argv, name, fallback);
+}
+
+fn main_i64_option(argv: &Vec[string], name: &string, fallback: i64) -> i64 {
+    let text = flag_value_or(argv, name, "");
+    if len(text) == 0 {
+        return fallback;
+    }
+    match parse_int(text) {
+        IntResult::Ok(value) => { return value; }
+        IntResult::Err(_) => { return fallback; }
+    }
+    return fallback;
+}
+
+fn main_f64_option(argv: &Vec[string], name: &string, fallback: f64) -> f64 {
+    let text = flag_value_or(argv, name, "");
+    if len(text) == 0 {
+        return fallback;
+    }
+    match parse_float(text) {
+        FloatResult::Ok(value) => { return value; }
+        FloatResult::Err(_) => { return fallback; }
+    }
+    return fallback;
+}
+
+fn main_option_takes_value(name: &string) -> bool {
+    if name == "--data-dir" { return true; }
+    if name == "--project-root" { return true; }
+    if name == "--session" { return true; }
+    if name == "--touched-files" { return true; }
+    if name == "--touched" { return true; }
+    if name == "--content" { return true; }
+    if name == "--query" { return true; }
+    if name == "--file-filter" { return true; }
+    if name == "--limit" { return true; }
+    if name == "--before" { return true; }
+    if name == "--after" { return true; }
+    if name == "--max-bytes" { return true; }
+    if name == "--golden" { return true; }
+    if name == "--events" { return true; }
+    if name == "--source" { return true; }
+    if name == "--action" { return true; }
+    if name == "--role" { return true; }
+    if name == "--weight" { return true; }
+    return false;
+}
+
+fn main_collect_positionals(argv: &Vec[string], start: i64) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    var i = start;
+    while i < len(argv) {
+        let arg = argv[i];
+        if len(arg) == 0 {
+            i = i + 1;
+            continue;
+        }
+        if starts_with(arg, "--") {
+            let eq = find(arg, "=");
+            match eq {
+                IntResult::Ok(_) => {}
+                IntResult::Err(_) => {
+                    if main_option_takes_value(arg) && i + 1 < len(argv) {
+                        i = i + 1;
+                    }
+                }
+            }
+            i = i + 1;
+            continue;
+        }
+        if starts_with(arg, "-") {
+            i = i + 1;
+            continue;
+        }
+        push(out, main_owned(arg));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main_join_from(items: &Vec[string], start: i64) -> string {
+    var parts: Vec[string] = Vec[];
+    var i = start;
+    while i < len(items) {
+        push(parts, main_owned(items[i]));
+        i = i + 1;
+    }
+    return join(parts, " ");
+}
+
+fn main_command_index(argv: &Vec[string]) -> i64 {
+    var i = 0;
+    while i < len(argv) {
+        let arg = argv[i];
+        if arg == "--help" || arg == "-h" {
+            return i;
+        }
+        if arg == "--data-dir" && i + 1 < len(argv) {
+            i = i + 2;
+            continue;
+        }
+        if starts_with(arg, "--data-dir=") {
+            i = i + 1;
+            continue;
+        }
+        if starts_with(arg, "-") {
+            i = i + 1;
+            continue;
+        }
+        return i;
+    }
+    return -1;
+}
+
+fn main_data_dir(argv: &Vec[string]) -> string {
+    let value = flag_value_or(argv, "--data-dir", "");
+    if len(value) > 0 {
+        return value;
+    }
+    return memlog_default_data_dir();
+}
+
+fn main_init_data_dir(data_dir: &string) -> bool {
+    let d0 = mkdir(data_dir);
+    let d1 = mkdir(profile_l0_dir(data_dir));
+    let d2 = mkdir(profile_projects_dir(data_dir));
+    let d3 = mkdir(child(data_dir, "l1"));
+    let d4 = mkdir(l2_dir(data_dir));
+
+    let global_path = profile_global_path(data_dir);
+    if !exists(global_path) {
+        match write_text(global_path, "# Global Memory\n\n") {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(_) => { return false; }
+        }
+    }
+    let events_path = l2_events_path(data_dir);
+    if !exists(events_path) {
+        match write_text(events_path, "") {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(_) => { return false; }
+        }
+    }
+    let offsets_path = l2_offsets_path(data_dir);
+    if !exists(offsets_path) {
+        match write_text(offsets_path, "{}") {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(_) => { return false; }
+        }
+    }
+    return true;
+}
+
+fn main_record_event(
+data_dir: &string,
+project_root: &string,
+content: &string,
+touched: &string,
+session_id: &string,
+role: &string,
+weight: f64,
+gen: &mut MemIdGen
+) -> string {
+    let event_id = memlog_new_id(gen, "evt_");
+    let event = Event {
+        id: main_owned(event_id),
+        session_id: main_owned(session_id),
+        project_root: main_owned(project_root),
+        timestamp: now_seconds(),
+        role: main_owned(role),
+        content: main_owned(content),
+        tool_name: "",
+        touched_files: main_owned(touched),
+        weight: weight,
+    };
+    if !append_event_to_data_dir(data_dir, &event) {
+        return "";
+    }
+    return event_id;
+}
+
+fn main_project_root(argv: &Vec[string]) -> string {
+    let value = flag_value_or(argv, "--project-root", "");
+    if len(value) > 0 {
+        return value;
+    }
+    match current_dir() {
+        ReadResult::Ok(here) => { return main_owned(here); }
+        ReadResult::Err(_) => { return "."; }
+    }
+    return ".";
+}
+
+fn main_print_hits(hits: &Vec[MemHit]) -> () {
+    print("hits: " + to_string(len(hits)));
+    var i = 0;
+    while i < len(hits) {
+        var stale = "";
+        if hits[i].stale {
+            stale = " [stale]";
+        }
+        let line = to_string(i + 1) + ". " + hits[i].event_id
+        + " score=" + to_string(hits[i].score) + stale + " | " + hits[i].snippet;
+        print(line);
+        i = i + 1;
+    }
+}
+
+fn main_cmd_init(argv: &Vec[string], data_dir: &string) -> () {
+    if main_init_data_dir(data_dir) {
+        print("memlog initialized: " + data_dir);
+    } else {
+        let _err = write_stderr("memlog: init failed\n");
+        exit(1);
+    }
+}
+
+fn main_cmd_record(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    var content = flag_value_or(argv, "--content", "");
+    if len(content) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        content = main_join_from(&pos, 0);
+    }
+    if len(content) == 0 {
+        let _err = write_stderr("memlog record: content is required\n");
+        exit(2);
+    }
+    let project_root = main_project_root(argv);
+    let session_id = flag_value_or(argv, "--session", "cli");
+    var touched = flag_value_or(argv, "--touched-files", "");
+    if len(touched) == 0 {
+        touched = flag_value_or(argv, "--touched", "");
+    }
+    let role = flag_value_or(argv, "--role", "decision");
+    var weight = 1.0;
+    if role == "decision" {
+        weight = 1.5;
+    }
+    weight = main_f64_option(argv, "--weight", weight);
+    var gen = memlog_idgen_new();
+    let event_id = main_record_event(data_dir, project_root, content, touched, session_id, role, weight, &mut gen);
+    if len(event_id) == 0 {
+        let _err = write_stderr("memlog record: append failed\n");
+        exit(1);
+    }
+    print(event_id);
+}
+
+fn main_cmd_ingest(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    var source = flag_value_or(argv, "--source", "");
+    if len(source) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        if len(pos) > 0 {
+            source = main_owned(pos[0]);
+        }
+    }
+    if len(source) == 0 {
+        let _err = write_stderr("memlog ingest: --source is required\n");
+        exit(2);
+    }
+    match ingest_pi_sessions(source, data_dir) {
+        Result::Ok(count) => {
+            print("ingested " + to_string(count) + " event(s)");
+        }
+        Result::Err(reason) => {
+            let message = "memlog ingest: " + reason + "\n";
+            let _err = write_stderr(message);
+            exit(1);
+        }
+    }
+}
+
+fn main_cmd_search(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    var query = flag_value_or(argv, "--query", "");
+    if len(query) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        query = main_join_from(&pos, 0);
+    }
+    if len(query) == 0 {
+        let _err = write_stderr("memlog search: query is required\n");
+        exit(2);
+    }
+    let project_root = flag_value_or(argv, "--project-root", "");
+    let file_filter = flag_value_or(argv, "--file-filter", "");
+    let limit = main_i64_option(argv, "--limit", 10);
+    let hits = memlog_search(data_dir, query, project_root, file_filter, limit);
+    if has_flag(argv, "--json") {
+        print(memlog_hits_json(&hits));
+        return;
+    }
+    main_print_hits(&hits);
+}
+
+fn main_cmd_read(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    var event_id = flag_value_or(argv, "--event", "");
+    if len(event_id) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        if len(pos) > 0 {
+            event_id = main_owned(pos[0]);
+        }
+    }
+    if len(event_id) == 0 {
+        let _err = write_stderr("memlog read: --event is required\n");
+        exit(2);
+    }
+    let session_id = flag_value_or(argv, "--session", "");
+    let before = main_i64_option(argv, "--before", 3);
+    let after = main_i64_option(argv, "--after", 3);
+    let max_bytes = main_i64_option(argv, "--max-bytes", 8192);
+    let context = memlog_read_context(data_dir, session_id, event_id, before, after, max_bytes);
+    if len(context) == 0 {
+        print("(event not found)");
+    } else {
+        let _written = write_stdout(context);
+    }
+}
+
+fn main_cmd_profile(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    let pos = main_collect_positionals(argv, ci + 1);
+    var action = flag_value_or(argv, "--action", "get");
+    var content_start = 0;
+    if len(pos) > 0 {
+        if pos[0] == "get" || pos[0] == "update" || pos[0] == "set" {
+            action = main_owned(pos[0]);
+            content_start = 1;
+        }
+    }
+    let project_root = main_project_root(argv);
+    if action == "update" || action == "set" {
+        var content = flag_value_or(argv, "--content", "");
+        if len(content) == 0 {
+            content = main_join_from(&pos, content_start);
+        }
+        if len(content) == 0 {
+            let _err = write_stderr("memlog profile update: content is required\n");
+            exit(2);
+        }
+        if !profile_update(data_dir, project_root, content) {
+            let _err = write_stderr("memlog profile update: write failed\n");
+            exit(1);
+        }
+        print("profile updated");
+        return;
+    }
+    let content = profile_get(data_dir, project_root);
+    if len(content) == 0 {
+        print("(empty profile)");
+    } else {
+        let _written = write_stdout(content);
+        if !ends_with(content, "\n") {
+            print("");
+        }
+    }
+}
+
+fn main_cmd_sleep(argv: &Vec[string], data_dir: &string) -> () {
+    var report = MemSleepReport { indexed: 0, stale: 0, issues: 0 };
+    if has_flag(argv, "--deep") {
+        report = memlog_sleep_deep(data_dir);
+        print("deep sleep: indexed=" + to_string(report.indexed)
+        + " stale=" + to_string(report.stale)
+        + " issues=" + to_string(report.issues));
+    } else {
+        report = memlog_sleep_shallow(data_dir);
+        print("shallow sleep: indexed=" + to_string(report.indexed)
+        + " stale=" + to_string(report.stale));
+    }
+}
+
+fn main_cmd_eval(argv: &Vec[string], data_dir: &string) -> () {
+    var golden = flag_value_or(argv, "--golden", "");
+    if len(golden) == 0 {
+        var base = ".";
+        match current_dir() {
+            ReadResult::Ok(here) => { base = main_owned(here); }
+            ReadResult::Err(_) => {}
+        }
+        golden = child(child(base, "eval"), "golden.jsonl");
+    }
+    if !exists(golden) {
+        let message = "memlog eval: golden file not found: " + main_owned(golden) + "\n";
+        let _err = write_stderr(message);
+        exit(2);
+    }
+    var events_path = flag_value_or(argv, "--events", "");
+    if len(events_path) == 0 {
+        let existing = load_events_from_data_dir(data_dir);
+        if len(existing) == 0 {
+            var base = ".";
+            match current_dir() {
+                ReadResult::Ok(here) => { base = main_owned(here); }
+                ReadResult::Err(_) => {}
+            }
+            let sample = child(child(child(base, "eval"), "sessions"), "sample_cn_code.jsonl");
+            if exists(sample) {
+                events_path = sample;
+            }
+        }
+    }
+    var report = memlog_eval(data_dir, golden);
+    if len(events_path) > 0 {
+        report = memlog_eval_file(events_path, golden);
+    }
+    print("cases=" + to_string(report.total_cases)
+    + " recall@5=" + to_string(report.recall_at_5)
+    + " recall@10=" + to_string(report.recall_at_10)
+    + " mrr=" + to_string(report.mrr)
+    + " ndcg@10=" + to_string(report.ndcg_at_10)
+    + " stale_acc=" + to_string(report.stale_accuracy));
+}
+
+fn main() {
+    let raw = program_args();
+    var argv: Vec[string] = Vec[];
+    var i = 1;
+    while i < len(raw) {
+        push(argv, main_owned(raw[i]));
+        i = i + 1;
+    }
+    if len(argv) == 0 {
+        main_usage();
+        return;
+    }
+    let ci = main_command_index(&argv);
+    if ci < 0 {
+        main_usage();
+        return;
+    }
+    let cmd = argv[ci];
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        main_usage();
+        return;
+    }
+    let data_dir = main_data_dir(&argv);
+    if cmd == "init" {
+        main_cmd_init(&argv, data_dir);
+        return;
+    }
+    if cmd == "record" {
+        main_cmd_record(&argv, ci, data_dir);
+        return;
+    }
+    if cmd == "ingest" {
+        main_cmd_ingest(&argv, ci, data_dir);
+        return;
+    }
+    if cmd == "search" {
+        main_cmd_search(&argv, ci, data_dir);
+        return;
+    }
+    if cmd == "read" {
+        main_cmd_read(&argv, ci, data_dir);
+        return;
+    }
+    if cmd == "profile" {
+        main_cmd_profile(&argv, ci, data_dir);
+        return;
+    }
+    if cmd == "sleep" {
+        main_cmd_sleep(&argv, data_dir);
+        return;
+    }
+    if cmd == "eval" {
+        main_cmd_eval(&argv, data_dir);
+        return;
+    }
+    if cmd == "mcp-serve" || cmd == "mcp" {
+        let _code = memlog_mcp_serve(data_dir);
+        return;
+    }
+    let _err = write_stderr("memlog: unknown command '" + cmd + "'\n");
+    main_usage();
+    exit(2);
+}

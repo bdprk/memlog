@@ -1,0 +1,594 @@
+// L0 global/project profile paths, project-key normalization and text I/O.
+
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/std/checksum.ae";
+
+pub struct ProfilePaths {
+    data_dir: string,
+    l0_dir: string,
+    projects_dir: string,
+    global_path: string,
+    project_path: string,
+    project_key: string,
+}
+
+fn profile_strip_quotes(text: &string) -> string {
+    var value = trim(text);
+    let size = len(value);
+    if size >= 2 {
+        let first = slice(value, 0, 1);
+        let last = slice(value, size - 1, size);
+        if (first == "\"" && last == "\"") || (first == "'" && last == "'") {
+            value = trim(slice(value, 1, size - 1));
+        }
+    }
+    return value;
+}
+
+fn profile_sanitize_key_stem(text: &string) -> string {
+    let raw = bytes(text);
+    var out = "";
+    var i = 0;
+    while i < len(raw) {
+        let b = raw[i];
+        let keep = (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 95
+        || b == 45;
+        if keep {
+            out += to_string(b as u32 as char);
+        } else {
+            out += "_";
+        }
+        i += 1;
+    }
+    if len(out) == 0 {
+        out = "project";
+    }
+    if len(out) > 64 {
+        out = slice(out, 0, 64);
+    }
+    return out;
+}
+
+pub fn normalize_project_key(project_root: &string) -> string {
+    let cleaned = profile_strip_quotes(project_root);
+    let normalized = normalize(cleaned);
+    var base = path_name(normalized);
+    if len(base) == 0 {
+        base = slice(normalized, 0, len(normalized));
+    }
+    let stem = profile_sanitize_key_stem(base);
+    return stem + "-" + to_string(fnv1a32(normalized));
+}
+
+pub fn project_key(project_root: &string) -> string {
+    return normalize_project_key(project_root);
+}
+
+pub fn profile_normalize_project_key(project_root: &string) -> string {
+    return normalize_project_key(project_root);
+}
+
+pub fn profile_l0_dir(data_dir: &string) -> string {
+    return child(data_dir, "l0");
+}
+
+pub fn profile_projects_dir(data_dir: &string) -> string {
+    return child(profile_l0_dir(data_dir), "projects");
+}
+
+pub fn profile_global_path(data_dir: &string) -> string {
+    return child(profile_l0_dir(data_dir), "global.md");
+}
+
+pub fn global_profile_path(data_dir: &string) -> string {
+    return profile_global_path(data_dir);
+}
+
+pub fn profile_project_path(data_dir: &string, project_root: &string) -> string {
+    let key = normalize_project_key(project_root);
+    let file_name = key + ".md";
+    return child(profile_projects_dir(data_dir), file_name);
+}
+
+pub fn project_profile_path(data_dir: &string, project_root: &string) -> string {
+    return profile_project_path(data_dir, project_root);
+}
+
+pub fn profile_paths(data_dir: &string, project_root: &string) -> ProfilePaths {
+    let l0 = profile_l0_dir(data_dir);
+    let projects = profile_projects_dir(data_dir);
+    let global_path = child(l0, "global.md");
+    let key = normalize_project_key(project_root);
+    let project_file = slice(key, 0, len(key)) + ".md";
+    let project_path = child(projects, project_file);
+    return ProfilePaths {
+        data_dir: slice(data_dir, 0, len(data_dir)),
+        l0_dir: l0,
+        projects_dir: projects,
+        global_path: global_path,
+        project_path: project_path,
+        project_key: key,
+    };
+}
+
+pub fn profile_read(path: &string) -> ReadResult {
+    return read_text(path);
+}
+
+pub fn profile_write(path: &string, content: &string) -> StatusResult {
+    let dir = parent(path);
+    if len(dir) > 0 {
+        let _made = mkdir(dir);
+    }
+    return write_atomic(path, content);
+}
+
+pub fn profile_read_global(data_dir: &string) -> ReadResult {
+    return read_text(profile_global_path(data_dir));
+}
+
+pub fn profile_read_project(data_dir: &string, project_root: &string) -> ReadResult {
+    return read_text(profile_project_path(data_dir, project_root));
+}
+
+pub fn profile_get_global(data_dir: &string) -> string {
+    match profile_read_global(data_dir) {
+        ReadResult::Ok(text) => { return slice(text, 0, len(text)); }
+        ReadResult::Err(_) => { return ""; }
+    }
+    return "";
+}
+
+pub fn profile_get_project(data_dir: &string, project_root: &string) -> string {
+    match profile_read_project(data_dir, project_root) {
+        ReadResult::Ok(text) => { return slice(text, 0, len(text)); }
+        ReadResult::Err(_) => { return ""; }
+    }
+    return "";
+}
+
+pub fn profile_get(data_dir: &string, project_root: &string) -> string {
+    var out = profile_get_global(data_dir);
+    if len(project_root) > 0 {
+        let project = profile_get_project(data_dir, project_root);
+        if len(project) > 0 {
+            if len(out) > 0 {
+                out += "\n\n";
+            }
+            out += project;
+        }
+    }
+    return out;
+}
+
+pub fn profile_write_global(data_dir: &string, content: &string) -> bool {
+    let path = profile_global_path(data_dir);
+    match profile_write(path, content) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn profile_write_project(data_dir: &string, project_root: &string, content: &string) -> bool {
+    let path = profile_project_path(data_dir, project_root);
+    match profile_write(path, content) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn profile_update(data_dir: &string, project_root: &string, content: &string) -> bool {
+    if len(project_root) > 0 {
+        return profile_write_project(data_dir, project_root, content);
+    }
+    return profile_write_global(data_dir, content);
+}
+
+pub fn profile_ensure(data_dir: &string) -> bool {
+    let made_l0 = mkdir(profile_l0_dir(data_dir));
+    match made_l0 {
+        StatusResult::Ok => {}
+        StatusResult::Err(_) => { return false; }
+    }
+    let made_projects = mkdir(profile_projects_dir(data_dir));
+    match made_projects {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn profile_init(data_dir: &string) -> bool {
+    if !profile_ensure(data_dir) {
+        return false;
+    }
+    let path = profile_global_path(data_dir);
+    if exists(path) {
+        return true;
+    }
+    match write_text(path, "# Global Memory\n\n") {
+        WriteResult::Ok(_) => { return true; }
+        WriteResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn profile_project_files(data_dir: &string) -> Vec[string] {
+    var files: Vec[string] = Vec[];
+    let dir = profile_projects_dir(data_dir);
+    match list(dir) {
+        DirResult::Ok(names) => {
+            var i = 0;
+            while i < len(names) {
+                let file_name = names[i];
+                if ends_with(file_name, ".md") {
+                    push(files, child(dir, file_name));
+                }
+                i += 1;
+            }
+        }
+        DirResult::Err(_) => {}
+    }
+    return files;
+}
+
+pub fn profile_l0_files(data_dir: &string) -> Vec[string] {
+    var files: Vec[string] = Vec[];
+    let global_path = profile_global_path(data_dir);
+    if exists(global_path) {
+        push(files, global_path);
+    }
+    let project_files = profile_project_files(data_dir);
+    var i = 0;
+    while i < len(project_files) {
+        push(files, project_files[i]);
+        i += 1;
+    }
+    return files;
+}
+
+// ---------------------------------------------------------------------------
+// Layered L0 (Claude Code style): MEMORY.md index + four topic files.
+// ---------------------------------------------------------------------------
+
+pub struct ProfileTopic {
+    kind: string,
+    title: string,
+    description: string,
+}
+
+pub struct ProfileIndexEntry {
+    name: string,
+    path: string,
+    lines: i64,
+    bytes: i64,
+    summary: string,
+}
+
+pub struct ProfileIndexStats {
+    entries: i64,
+    topic_files: i64,
+    project_files: i64,
+    lines: i64,
+    bytes: i64,
+    capped: bool,
+}
+
+fn profile_is_topic(topic: &string) -> bool {
+    if topic == "user" { return true; }
+    if topic == "feedback" { return true; }
+    if topic == "project" { return true; }
+    if topic == "reference" { return true; }
+    return false;
+}
+
+pub fn profile_topic_kinds() -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    push(out, "user");
+    push(out, "feedback");
+    push(out, "project");
+    push(out, "reference");
+    return out;
+}
+
+pub fn profile_topic_title(topic: &string) -> string {
+    if topic == "user" { return slice("User profile and preferences", 0, len("User profile and preferences")); }
+    if topic == "feedback" { return slice("Feedback and lessons learned", 0, len("Feedback and lessons learned")); }
+    if topic == "project" { return slice("Project-specific memory", 0, len("Project-specific memory")); }
+    if topic == "reference" { return slice("Reference material", 0, len("Reference material")); }
+    return slice(topic, 0, len(topic));
+}
+pub fn profile_topic_dir(data_dir: &string) -> string {
+    return child(profile_l0_dir(data_dir), "topics");
+}
+
+pub fn profile_topic_path(data_dir: &string, topic: &string) -> string {
+    let file_name = topic + ".md";
+    return child(profile_topic_dir(data_dir), file_name);
+}
+
+pub fn profile_index_path(data_dir: &string) -> string {
+    return child(profile_l0_dir(data_dir), "MEMORY.md");
+}
+
+fn profile_index_looks_like_path(token: &string) -> bool {
+    if len(token) == 0 || len(token) > 512 {
+        return false;
+    }
+    if token == "." || token == ".." {
+        return false;
+    }
+    if starts_with(token, "~") || starts_with(token, "--") {
+        return false;
+    }
+    if contains(token, "://") {
+        return false;
+    }
+    if ends_with(token, "/") || ends_with(token, "\\") {
+        return false;
+    }
+    let posix = replace(token, "\\", "/");
+    if contains(posix, "/") {
+        return true;
+    }
+    return contains(token, "\\");
+}
+
+fn profile_summary(text: &string) -> string {
+    let rows = lines(text);
+    var i = 0;
+    while i < len(rows) {
+        let t = trim(rows[i]);
+        if len(t) > 0 {
+            var s = t;
+            while len(s) > 0 && slice(s, 0, 1) == "#" {
+                s = trim(slice(s, 1, len(s)));
+            }
+            if starts_with(s, "- ") || starts_with(s, "* ") {
+                s = trim(slice(s, 2, len(s)));
+            }
+            if len(s) > 64 {
+                s = slice(s, 0, 64);
+            }
+            return s;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn profile_count_lines(text: &string) -> i64 {
+    if len(text) == 0 {
+        return 0;
+    }
+    var count = 1;
+    var i = 0;
+    while i < len(text) {
+        if slice(text, i, i + 1) == "\n" {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn profile_read_entry(path: &string) -> ProfileIndexEntry {
+    var entry = ProfileIndexEntry {
+        name: "",
+        path: slice(path, 0, len(path)),
+        lines: 0,
+        bytes: 0,
+        summary: "",
+    };
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            entry.lines = profile_count_lines(text);
+            entry.bytes = len(text);
+            entry.summary = profile_summary(text);
+        }
+        ReadResult::Err(_) => {}
+    }
+    return entry;
+}
+
+pub fn profile_index_entries(data_dir: &string) -> Vec[ProfileIndexEntry] {
+    var entries: Vec[ProfileIndexEntry] = Vec[];
+
+    let topic_dir = profile_topic_dir(data_dir);
+    let kinds = profile_topic_kinds();
+    var k = 0;
+    while k < len(kinds) {
+        let path = profile_topic_path(data_dir, kinds[k]);
+        if exists(path) {
+            push(entries, profile_read_entry(path));
+        }
+        k += 1;
+    }
+    let _ = topic_dir;
+
+    let project_files = profile_project_files(data_dir);
+    var i = 0;
+    while i < len(project_files) {
+        push(entries, profile_read_entry(project_files[i]));
+        i += 1;
+    }
+    return entries;
+}
+
+fn profile_render_index(
+    entries: &Vec[ProfileIndexEntry],
+    include_projects: bool,
+    max_summary: i64
+) -> string {
+    var out = "# MEMORY.md\n\n";
+    out += "Long-term memory index. Four topic files plus per-project profiles.\n\n";
+
+    var topic_written = false;
+    var project_written = false;
+    var i = 0;
+    while i < len(entries) {
+        let is_topic = contains(entries[i].path, "topics");
+        let is_project = contains(entries[i].path, "projects");
+        if is_topic && !topic_written {
+            out += "## Topics\n";
+            topic_written = true;
+        }
+        if is_project && !project_written {
+            if topic_written {
+                out += "\n";
+            }
+            out += "## Projects\n";
+            project_written = true;
+        }
+        if (is_topic && !topic_written) || (is_project && !include_projects) {
+            i += 1;
+            continue;
+        }
+        var summary = slice(entries[i].summary, 0, len(entries[i].summary));
+        if len(summary) > max_summary {
+            summary = slice(summary, 0, max_summary);
+        }
+        var desc = " — " + summary;
+        if len(desc) > max_summary + 3 {
+            desc = slice(desc, 0, max_summary + 3);
+        }
+        out += "- [" + entries[i].name + "](" + entries[i].path + ")" + desc + "\n";
+        i += 1;
+    }
+    if !topic_written {
+        out += "## Topics\n";
+    }
+    if !project_written && include_projects {
+        out += "\n## Projects\n";
+    }
+    return out;
+}
+
+pub fn profile_build_index(data_dir: &string) -> string {
+    let entries = profile_index_entries(data_dir);
+    var text = profile_render_index(&entries, true, 64);
+    if len(lines(text)) > 200 || len(text) > 25000 {
+        text = profile_render_index(&entries, false, 64);
+    }
+    if len(lines(text)) > 200 || len(text) > 25000 {
+        text = profile_render_index(&entries, false, 0);
+    }
+    return text;
+}
+
+pub fn profile_index_stats(data_dir: &string) -> ProfileIndexStats {
+    let entries = profile_index_entries(data_dir);
+    var topic_files = 0;
+    var project_files = 0;
+    var total_lines = 0;
+    var total_bytes = 0;
+    var i = 0;
+    while i < len(entries) {
+        if contains(entries[i].path, "topics") {
+            topic_files += 1;
+        } else if contains(entries[i].path, "projects") {
+            project_files += 1;
+        }
+        total_lines += entries[i].lines;
+        total_bytes += entries[i].bytes;
+        i += 1;
+    }
+    let text = profile_build_index(data_dir);
+    return ProfileIndexStats {
+        entries: len(entries),
+        topic_files: topic_files,
+        project_files: project_files,
+        lines: profile_count_lines(text),
+        bytes: len(text),
+        capped: len(lines(text)) > 200 || len(text) > 25000,
+    };
+}
+
+pub fn profile_write_index(data_dir: &string) -> bool {
+    let text = profile_build_index(data_dir);
+    match profile_write(profile_index_path(data_dir), text) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn profile_update_index(data_dir: &string) -> bool {
+    return profile_write_index(data_dir);
+}
+
+pub fn profile_read_index(data_dir: &string) -> ReadResult {
+    return read_text(profile_index_path(data_dir));
+}
+
+pub fn profile_get_index(data_dir: &string) -> string {
+    match profile_read_index(data_dir) {
+        ReadResult::Ok(text) => { return slice(text, 0, len(text)); }
+        ReadResult::Err(_) => { return ""; }
+    }
+    return "";
+}
+
+pub fn profile_read_topic(data_dir: &string, topic: &string) -> ReadResult {
+    if !profile_is_topic(topic) {
+        return ReadResult::Err("unknown topic: " + topic);
+    }
+    return read_text(profile_topic_path(data_dir, topic));
+}
+
+pub fn profile_get_topic(data_dir: &string, topic: &string) -> string {
+    match profile_read_topic(data_dir, topic) {
+        ReadResult::Ok(text) => { return slice(text, 0, len(text)); }
+        ReadResult::Err(_) => { return ""; }
+    }
+    return "";
+}
+
+pub fn profile_write_topic(data_dir: &string, topic: &string, content: &string) -> bool {
+    if profile_is_topic(topic) == false {
+        return false;
+    }
+    let path = profile_topic_path(data_dir, topic);
+    match profile_write(path, content) {
+        StatusResult::Ok => {}
+        StatusResult::Err(_) => { return false; }
+    }
+    return profile_update_index(data_dir);
+}
+
+pub fn profile_update_topic(data_dir: &string, topic: &string, content: &string) -> bool {
+    return profile_write_topic(data_dir, topic, content);
+}
+
+pub fn profile_ensure_topics(data_dir: &string) -> bool {
+    if !profile_ensure(data_dir) {
+        return false;
+    }
+    let topic_dir = profile_topic_dir(data_dir);
+    match mkdir(topic_dir) {
+        StatusResult::Ok => {}
+        StatusResult::Err(_) => { return false; }
+    }
+    let kinds = profile_topic_kinds();
+    var k = 0;
+    while k < len(kinds) {
+        let path = profile_topic_path(data_dir, kinds[k]);
+        if !exists(path) {
+            let title = profile_topic_title(kinds[k]);
+            let header = "# " + title + "\n\n";
+            match write_text(path, header) {
+                WriteResult::Ok(_) => {}
+                WriteResult::Err(_) => { return false; }
+            }
+        }
+        k += 1;
+    }
+    return profile_update_index(data_dir);
+}

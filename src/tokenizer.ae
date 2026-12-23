@@ -1,0 +1,191 @@
+// Hybrid tokenizer for Chinese (CJK Bigram + Trigram) and English/Code identifiers
+// (camelCase, snake_case, kebab-case, file paths) with zero external dictionary.
+
+use "../../ae/ae/std/alloc/bytes.ae";
+
+fn is_ascii_upper(b: i64) -> bool {
+    return b >= 65 && b <= 90;
+}
+
+fn is_ascii_lower(b: i64) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+fn is_ascii_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn is_ascii_alnum(b: i64) -> bool {
+    return is_ascii_upper(b) || is_ascii_lower(b) || is_ascii_digit(b);
+}
+
+fn to_lower_ascii_text(text: string) -> string {
+    let buf = bytes_from_text(text);
+    let n = bytes_length(&buf);
+    var out: Vec[i64] = Vec[];
+    var i = 0;
+    while i < n {
+        let b = bytes_byte_at(&buf, i);
+        if is_ascii_upper(b) {
+            push(out, b + 32);
+        } else {
+            push(out, b);
+        }
+        i += 1;
+    }
+    let lowered = bytes_from_i64_vec(&out);
+    return bytes_as_text(&lowered);
+}
+
+fn utf8_char_len(b: i64) -> i64 {
+    if b < 128 { return 1; }
+    if b >= 192 && b < 224 { return 2; }
+    if b >= 224 && b < 240 { return 3; }
+    if b >= 240 && b < 248 { return 4; }
+    return 1;
+}
+
+fn is_cjk_3byte(b0: i64, b1: i64, b2: i64) -> bool {
+    let cp = ((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128);
+    if cp >= 19968 && cp <= 40959 { return true; }
+    if cp >= 13312 && cp <= 19903 { return true; }
+    return false;
+}
+
+pub fn tokenize_text(text: string) -> Vec[string] {
+    var tokens: Vec[string] = Vec[];
+    let buf = bytes_from_text(text);
+    let n = bytes_length(&buf);
+
+    var cjk_run: Vec[string] = Vec[];
+    var has_ascii = false;
+    var ascii_start = 0;
+    var i = 0;
+
+    while i < n {
+        let b0 = bytes_byte_at(&buf, i);
+        let clen = utf8_char_len(b0);
+
+        if clen == 1 && is_ascii_alnum(b0) {
+            let cn = len(cjk_run);
+            if cn == 1 {
+                push(tokens, cjk_run[0]);
+            } else {
+                var k = 0;
+                while k + 1 < cn {
+                    push(tokens, cjk_run[k] + cjk_run[k + 1]);
+                    k += 1;
+                }
+                var k3 = 0;
+                while k3 + 2 < cn {
+                    push(tokens, cjk_run[k3] + cjk_run[k3 + 1] + cjk_run[k3 + 2]);
+                    k3 += 1;
+                }
+            }
+            if cn > 0 {
+                var empty1: Vec[string] = Vec[];
+                cjk_run = empty1;
+            }
+            if !has_ascii {
+                has_ascii = true;
+                ascii_start = i;
+            }
+            i += 1;
+        } else {
+            if has_ascii {
+                let ident_buf = bytes_slice(&buf, ascii_start, i);
+                let ident_len = bytes_length(&ident_buf);
+                let full_lower = to_lower_ascii_text(bytes_as_text(&ident_buf));
+                push(tokens, full_lower);
+
+                var seg_start = 0;
+                var si = 1;
+                var split_count = 0;
+                while si < ident_len {
+                    let prev = bytes_byte_at(&ident_buf, si - 1);
+                    let curr = bytes_byte_at(&ident_buf, si);
+                    let boundary = (is_ascii_lower(prev) && is_ascii_upper(curr))
+                        || (is_ascii_digit(prev) && (is_ascii_upper(curr) || is_ascii_lower(curr)))
+                        || ((is_ascii_upper(prev) || is_ascii_lower(prev)) && is_ascii_digit(curr));
+                    if boundary {
+                        let part_buf = bytes_slice(&ident_buf, seg_start, si);
+                        let part = to_lower_ascii_text(bytes_as_text(&part_buf));
+                        if len(part) >= 2 {
+                            push(tokens, part);
+                            split_count += 1;
+                        }
+                        seg_start = si;
+                    }
+                    si += 1;
+                }
+                if split_count > 0 && seg_start < ident_len {
+                    let tail_buf = bytes_slice(&ident_buf, seg_start, ident_len);
+                    let tail = to_lower_ascii_text(bytes_as_text(&tail_buf));
+                    if len(tail) >= 2 {
+                        push(tokens, tail);
+                    }
+                }
+                has_ascii = false;
+            }
+
+            var handled_cjk = false;
+            if clen == 3 && i + 2 < n {
+                let b1 = bytes_byte_at(&buf, i + 1);
+                let b2 = bytes_byte_at(&buf, i + 2);
+                if is_cjk_3byte(b0, b1, b2) {
+                    let ch_buf = bytes_slice(&buf, i, i + 3);
+                    push(cjk_run, bytes_as_text(&ch_buf));
+                    i += 3;
+                    handled_cjk = true;
+                }
+            }
+
+            if !handled_cjk {
+                let cn2 = len(cjk_run);
+                if cn2 == 1 {
+                    push(tokens, cjk_run[0]);
+                } else {
+                    var k2 = 0;
+                    while k2 + 1 < cn2 {
+                        push(tokens, cjk_run[k2] + cjk_run[k2 + 1]);
+                        k2 += 1;
+                    }
+                    var k23 = 0;
+                    while k23 + 2 < cn2 {
+                        push(tokens, cjk_run[k23] + cjk_run[k23 + 1] + cjk_run[k23 + 2]);
+                        k23 += 1;
+                    }
+                }
+                if cn2 > 0 {
+                    var empty2: Vec[string] = Vec[];
+                    cjk_run = empty2;
+                }
+                i += clen;
+            }
+        }
+    }
+
+    if has_ascii {
+        let ident_buf = bytes_slice(&buf, ascii_start, n);
+        let full_lower = to_lower_ascii_text(bytes_as_text(&ident_buf));
+        push(tokens, full_lower);
+    }
+
+    let cn_end = len(cjk_run);
+    if cn_end == 1 {
+        push(tokens, cjk_run[0]);
+    } else {
+        var ke = 0;
+        while ke + 1 < cn_end {
+            push(tokens, cjk_run[ke] + cjk_run[ke + 1]);
+            ke += 1;
+        }
+        var ke3 = 0;
+        while ke3 + 2 < cn_end {
+            push(tokens, cjk_run[ke3] + cjk_run[ke3 + 1] + cjk_run[ke3 + 2]);
+            ke3 += 1;
+        }
+    }
+
+    return tokens;
+}

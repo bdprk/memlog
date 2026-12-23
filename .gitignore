@@ -1,0 +1,7 @@
+memlog.exe
+*.exe
+agent-failure-log/
+l0/
+l1/
+l2/
+*.tmp

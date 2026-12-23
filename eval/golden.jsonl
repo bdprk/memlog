@@ -1,0 +1,17 @@
+{"id":"g_cn_001","category":"中文模糊查询","query":"中文模糊查询 分词组件 不用外部词典","project_root":"/repo/memlog","expected_ids":["evt_cn_002","evt_cn_005"],"forbidden_ids":["evt_code_001","evt_dec_001","evt_atlas_001"]}
+{"id":"g_cn_002","category":"中文模糊查询","query":"中文查询搜不到 怎么模糊匹配","project_root":"/repo/memlog","expected_ids":["evt_cn_003","evt_cn_002"],"forbidden_ids":["evt_code_003","evt_dec_002","evt_atlas_001"]}
+{"id":"g_cn_003","category":"中文模糊查询","query":"2-gram 3-gram 中文切词","project_root":"/repo/memlog","expected_ids":["evt_cn_005","evt_cn_002"],"forbidden_ids":[]}
+{"id":"g_code_001","category":"代码标识符","query":"index_search 签名 project_root file_filter","project_root":"/repo/memlog","expected_ids":["evt_code_001","evt_code_002"],"forbidden_ids":["evt_atlas_002"]}
+{"id":"g_code_002","category":"代码标识符","query":"IndexedDoc term_freqs Map doc_len","project_root":"/repo/memlog","expected_ids":["evt_code_002"],"forbidden_ids":[]}
+{"id":"g_code_003","category":"代码标识符","query":"emit_cjk_ngrams TokenSink 重构","project_root":"/repo/memlog","expected_ids":["evt_code_004","evt_code_005"],"forbidden_ids":[]}
+{"id":"g_code_004","category":"代码标识符","query":"q_len n_docs 空查询 index_search","project_root":"/repo/memlog","expected_ids":["evt_code_005"],"forbidden_ids":[]}
+{"id":"g_dec_001","category":"跨会话决策","query":"L2 权威源 只追加 L1 重建","project_root":"/repo/memlog","expected_ids":["evt_dec_001"],"forbidden_ids":["evt_stale_002"]}
+{"id":"g_dec_002","category":"跨会话决策","query":"跨 Agent 共享 会话记忆 data_dir","project_root":"/repo/memlog","expected_ids":["evt_dec_002"],"forbidden_ids":["evt_atlas_001"]}
+{"id":"g_dec_003","category":"跨会话决策","query":"中文查询 决定 模糊匹配 BM25","project_root":"/repo/memlog","expected_ids":["evt_cn_003"],"forbidden_ids":["evt_stale_001"]}
+{"id":"g_stale_001","category":"文件过时","query":"SQLite FTS5 jieba 方案","project_root":"/repo/memlog","expected_ids":["evt_stale_003"],"forbidden_ids":[]}
+{"id":"g_stale_002","category":"文件过时","query":"old_fts_plan 文档 还能参考吗","project_root":"/repo/memlog","expected_ids":["evt_stale_003"],"forbidden_ids":[]}
+{"id":"g_stale_003","category":"文件过时","query":"legacy_tokenizer 废弃 还能用吗","project_root":"/repo/atlas","expected_ids":["evt_atlas_005"],"forbidden_ids":[]}
+{"id":"g_iso_001","category":"多项目隔离","query":"搜索索引方案 pg_trgm","project_root":"/repo/atlas","expected_ids":["evt_atlas_002","evt_atlas_003"],"forbidden_ids":["evt_cn_003","evt_code_003","evt_dec_001","evt_stale_003"]}
+{"id":"g_iso_002","category":"多项目隔离","query":"搜索索引方案 BM25 index_search","project_root":"/repo/memlog","expected_ids":["evt_code_002","evt_code_003","evt_cn_003"],"forbidden_ids":["evt_atlas_002","evt_atlas_003","evt_atlas_005"]}
+{"id":"g_iso_003","category":"多项目隔离","query":"Atlas TypeScript Postgres 分词器","project_root":"/repo/atlas","expected_ids":["evt_atlas_001","evt_atlas_002","evt_atlas_003"],"forbidden_ids":["evt_cn_002","evt_cn_005","evt_code_004"]}
+{"id":"g_iso_004","category":"多项目隔离","query":"memlog AE 分词器 tokenizer.ae","project_root":"/repo/memlog","expected_ids":["evt_code_004","evt_cn_005","evt_code_005"],"forbidden_ids":["evt_atlas_003","evt_atlas_005"]}

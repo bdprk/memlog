@@ -1,0 +1,238 @@
+// L1 rebuildable inverted index with BM25 scoring, time decay, and Git stale penalty.
+
+use "./types.ae";
+use "./tokenizer.ae";
+
+pub struct IndexedDoc {
+    event_id: string,
+    session_id: string,
+    project_root: string,
+    timestamp: i64,
+    touched_files: string,
+    snippet: string,
+    weight: f64,
+    stale: bool,
+    doc_len: i64,
+}
+
+pub struct MemoryIndex {
+    docs: Vec[IndexedDoc],
+    doc_freq: Map[string, i64],
+    postings: Map[string, i64],
+    total_len: i64,
+}
+
+pub fn index_new() -> MemoryIndex {
+    return MemoryIndex {
+        docs: Vec[],
+        doc_freq: map_new(),
+        postings: map_new(),
+        total_len: 0,
+    };
+}
+
+fn make_snippet(content: string, max_len: i64) -> string {
+    if len(content) <= max_len {
+        return content;
+    }
+    return slice(content, 0, max_len) + "...";
+}
+
+fn role_weight(role: string) -> f64 {
+    if role == "decision" {
+        return 1.04;
+    }
+    if role == "user" {
+        return 1.03;
+    }
+    return 1.0;
+}
+
+fn tool_output_weight(role: string, content_len: i64) -> f64 {
+    if role != "tool" || content_len <= 1200 {
+        return 1.0;
+    }
+    let excess = to_f64(content_len - 1200);
+    var penalty = 1.0 / (1.0 + (excess / 6000.0));
+    if penalty < 0.60 {
+        penalty = 0.60;
+    }
+    return penalty;
+}
+
+fn effective_doc_weight(ev: &Event) -> f64 {
+    return ev.weight
+    * role_weight(ev.role)
+    * tool_output_weight(ev.role, len(ev.content));
+}
+
+// Approximate natural log for BM25 IDF without external math dependency.
+fn approx_ln(x: f64) -> f64 {
+    if x <= 1.0 { return 0.0; }
+    var v = x;
+    var k = 0.0;
+    while v >= 2.0 {
+        v = v / 2.0;
+        k = k + 0.69314718056;
+    }
+    let y = (v - 1.0) / (v + 1.0);
+    let y2 = y * y;
+    return k + 2.0 * y * (1.0 + (y2 / 3.0) + ((y2 * y2) / 5.0));
+}
+
+pub fn index_add_event(idx: &mut MemoryIndex, ev: &Event, stale: bool) -> i64 {
+    let doc_id = len(idx.docs);
+    let combined = ev.content + " " + ev.tool_name + " " + ev.touched_files;
+    let tokens = tokenize_text(combined);
+    let doc_len = len(tokens);
+
+    var i = 0;
+    while i < doc_len {
+        let pkey = to_string(doc_id) + "|" + tokens[i];
+        let next_tf = map_inc(idx.postings, pkey, 1);
+        if next_tf == 1 {
+            let _r = map_inc(idx.doc_freq, tokens[i], 1);
+        }
+        i += 1;
+    }
+
+    let doc = IndexedDoc {
+        event_id: ev.id,
+        session_id: ev.session_id,
+        project_root: ev.project_root,
+        timestamp: ev.timestamp,
+        touched_files: ev.touched_files,
+        snippet: make_snippet(ev.content, 240),
+        weight: effective_doc_weight(ev),
+        stale: stale,
+        doc_len: doc_len,
+    };
+    push(idx.docs, doc);
+    idx.total_len = idx.total_len + doc_len;
+    return 1;
+}
+
+// Compute BM25 score with project/file filters, stale penalty, and recency decay.
+pub fn index_search(
+idx: &MemoryIndex,
+query: string,
+project_root: string,
+file_filter: string,
+now_ts: i64,
+limit: i64
+) -> Vec[SearchHit] {
+    let q_tokens = tokenize_text(query);
+    let q_len = len(q_tokens);
+    let n_docs = len(idx.docs);
+    var results: Vec[SearchHit] = Vec[];
+    if q_len == 0 || n_docs == 0 || limit <= 0 {
+        return results;
+    }
+
+    let avgdl = to_f64(idx.total_len) / to_f64(n_docs);
+    var safe_avgdl = avgdl;
+    if safe_avgdl <= 0.0 { safe_avgdl = 1.0; }
+    let k1 = 1.5;
+    let b = 0.75;
+
+    var di = 0;
+    while di < n_docs {
+        var skip = false;
+        if len(project_root) > 0 && idx.docs[di].project_root != project_root {
+            skip = true;
+        }
+        if !skip && len(file_filter) > 0 && !contains(idx.docs[di].touched_files, file_filter) {
+            skip = true;
+        }
+
+        if !skip {
+            var score = 0.0;
+            var qi = 0;
+            while qi < q_len {
+                let pkey = to_string(di) + "|" + q_tokens[qi];
+                match map_get(idx.postings, pkey) {
+                    IntResult::Ok(tf_i) => {
+                        let tf = to_f64(tf_i);
+                        var df = 1.0;
+                        match map_get(idx.doc_freq, q_tokens[qi]) {
+                            IntResult::Ok(df_i) => { df = to_f64(df_i); }
+                            IntResult::Err(_) => { df = 1.0; }
+                        }
+                        let idf = approx_ln(((to_f64(n_docs) - df + 0.5) / (df + 0.5)) + 1.0);
+                        let denom = tf + k1 * (1.0 - b + b * (to_f64(idx.docs[di].doc_len) / safe_avgdl));
+                        score = score + (idf * ((tf * (k1 + 1.0)) / denom));
+                    }
+                    IntResult::Err(_) => {}
+                }
+                qi += 1;
+            }
+
+            if score > 0.0 {
+                var final_score = score * idx.docs[di].weight;
+                if idx.docs[di].stale {
+                    final_score = final_score * 0.45;
+                }
+                if now_ts > idx.docs[di].timestamp {
+                    let age_days = to_f64(now_ts - idx.docs[di].timestamp) / 86400.0;
+                    let decay = 1.0 / (1.0 + (age_days * 0.005));
+                    final_score = final_score * decay;
+                }
+
+                push(results, SearchHit {
+                    event_id: idx.docs[di].event_id,
+                    session_id: idx.docs[di].session_id,
+                    project_root: idx.docs[di].project_root,
+                    timestamp: idx.docs[di].timestamp,
+                    score: final_score,
+                    stale: idx.docs[di].stale,
+                    snippet: idx.docs[di].snippet,
+                    touched_files: idx.docs[di].touched_files,
+                });
+            }
+        }
+        di += 1;
+    }
+
+    // Selection top-K descending by score without in-place struct swap.
+    let rn = len(results);
+    var used: Vec[bool] = Vec[];
+    var ui = 0;
+    while ui < rn {
+        push(used, false);
+        ui += 1;
+    }
+
+    var sorted: Vec[SearchHit] = Vec[];
+    var take = limit;
+    if rn < take { take = rn; }
+    var picked = 0;
+    while picked < take {
+        var best_idx = 0;
+        var has_best = false;
+        var ri = 0;
+        while ri < rn {
+            if !used[ri] {
+                if !has_best || results[ri].score > results[best_idx].score {
+                    best_idx = ri;
+                    has_best = true;
+                }
+            }
+            ri += 1;
+        }
+        if has_best {
+            used[best_idx] = true;
+            push(sorted, SearchHit {
+                event_id: results[best_idx].event_id,
+                session_id: results[best_idx].session_id,
+                project_root: results[best_idx].project_root,
+                timestamp: results[best_idx].timestamp,
+                score: results[best_idx].score,
+                stale: results[best_idx].stale,
+                snippet: results[best_idx].snippet,
+                touched_files: results[best_idx].touched_files,
+            });
+        }
+        picked += 1;
+    }
+    return sorted;
+}

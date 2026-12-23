@@ -1,0 +1,1805 @@
+// src/mcp.ae
+// memlog memory service + MCP JSON-RPC 2.0 over stdio.
+//
+// The MCP server exposes five tools:
+//   memory_profile_get(project_root)
+//   memory_profile_update(project_root, content)
+//   memory_search(query, project_root, file_filter, limit)
+//   memory_read_context(session_id, event_id, window_before, window_after, max_bytes)
+//   memory_record(project_root, content, touched_files)
+//
+// Transport: one compact JSON object per line on stdin/stdout (MCP stdio).
+// All persistence is local and append-only at L2; L1 is rebuildable.
+
+use "../../ae/ae/std/std/json_rpc.ae";
+use "../../ae/ae/std/std/mcp_server.ae";
+use "../../ae/ae/std/std/jsonl.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/std/env.ae";
+use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/std/checksum.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
+use "../../ae/ae/std/core/json_value.ae";
+use "./types.ae";
+use "./store.ae";
+use "./profile.ae";
+use "./sleep.ae";
+
+// ---------------------------------------------------------------------------
+// Core data structures
+// ---------------------------------------------------------------------------
+
+pub struct MemEvent {
+    id: string,
+    session_id: string,
+    project_root: string,
+    timestamp: i64,
+    role: string,
+    content: string,
+    tool_name: string,
+    touched_files: string,
+    weight: f64,
+}
+
+pub struct MemHit {
+    event_id: string,
+    session_id: string,
+    project_root: string,
+    timestamp: i64,
+    score: f64,
+    stale: bool,
+    snippet: string,
+    touched_files: string,
+}
+
+pub struct MemSleepReport {
+    indexed: i64,
+    stale: i64,
+    issues: i64,
+}
+
+pub struct MemEvalCase {
+    id: string,
+    category: string,
+    query: string,
+    project_root: string,
+    expected_ids: Vec[string],
+    forbidden_ids: Vec[string],
+}
+
+pub struct MemEvalReport {
+    total_cases: i64,
+    recall_at_5: f64,
+    recall_at_10: f64,
+    mrr: f64,
+    ndcg_at_10: f64,
+    stale_accuracy: f64,
+}
+
+pub struct MemIdGen {
+    counter: i64,
+}
+
+struct MemTokenBag {
+    items: Vec[string],
+}
+
+struct MemDoc {
+    event_id: string,
+    session_id: string,
+    project_root: string,
+    timestamp: i64,
+    touched_files: string,
+    snippet: string,
+    weight: f64,
+    stale: bool,
+    doc_len: i64,
+    tokens: Vec[string],
+}
+
+struct MemIndex {
+    docs: Vec[MemDoc],
+    doc_freq: Map[string, i64],
+    total_len: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+pub fn memlog_idgen_new() -> MemIdGen {
+    return MemIdGen { counter: 0 };
+}
+
+pub fn memlog_new_id(gen: &mut MemIdGen, prefix: &string) -> string {
+    gen.counter = gen.counter + 1;
+    return prefix + to_string(now_millis()) + "_" + to_string(gen.counter);
+}
+
+pub fn memlog_default_data_dir() -> string {
+    return env_or("MEMLOG_DATA_DIR", ".memlog");
+}
+
+fn mem_owned(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn mem_note_error(scope: &string, message: &string) -> () {
+    let _written = write_stderr("[memlog " + scope + "] " + message + "\n");
+}
+
+fn mem_parse_i64_or(text: &string, fallback: i64) -> i64 {
+    match parse_int(text) {
+        IntResult::Ok(value) => { return value; }
+        IntResult::Err(_) => { return fallback; }
+    }
+    return fallback;
+}
+
+fn mem_json_kv_str(key: &string, value: &string) -> string {
+    return json_quote(key) + ":" + json_quote(value);
+}
+
+fn mem_json_kv_i64(key: &string, value: i64) -> string {
+    return json_quote(key) + ":" + to_string(value);
+}
+
+fn mem_json_kv_f64(key: &string, value: f64) -> string {
+    return json_quote(key) + ":" + to_string(value);
+}
+
+fn mem_json_kv_bool(key: &string, value: bool) -> string {
+    if value {
+        return json_quote(key) + ":true";
+    }
+    return json_quote(key) + ":false";
+}
+
+fn mem_json_object(entries: &Vec[string]) -> string {
+    var out = "{";
+    var i = 0;
+    while i < len(entries) {
+        if i > 0 {
+            out += ",";
+        }
+        out += entries[i];
+        i = i + 1;
+    }
+    return out + "}";
+}
+
+fn mem_json_array(items: &Vec[string]) -> string {
+    var out = "[";
+    var i = 0;
+    while i < len(items) {
+        if i > 0 {
+            out += ",";
+        }
+        out += items[i];
+        i = i + 1;
+    }
+    return out + "]";
+}
+
+fn mem_doc_string(doc: &JsonDoc, node: i64, key: &string) -> string {
+    let field = json_member(doc, node, key);
+    if field < 0 || json_kind(doc, field) != 3 {
+        return "";
+    }
+    return json_text(doc, field);
+}
+
+fn mem_doc_i64(doc: &JsonDoc, node: i64, key: &string, fallback: i64) -> i64 {
+    let field = json_member(doc, node, key);
+    if field < 0 || json_kind(doc, field) != 2 {
+        return fallback;
+    }
+    return mem_parse_i64_or(json_number_text(doc, field), fallback);
+}
+
+fn mem_doc_f64(doc: &JsonDoc, node: i64, key: &string, fallback: f64) -> f64 {
+    let field = json_member(doc, node, key);
+    if field < 0 || json_kind(doc, field) != 2 {
+        return fallback;
+    }
+    return json_number(doc, field);
+}
+
+fn mem_doc_bool(doc: &JsonDoc, node: i64, key: &string, fallback: bool) -> bool {
+    let field = json_member(doc, node, key);
+    if field < 0 || json_kind(doc, field) != 1 {
+        return fallback;
+    }
+    return json_boolean(doc, field);
+}
+
+fn mem_string_in_list(items: &Vec[string], value: &string) -> bool {
+    var i = 0;
+    while i < len(items) {
+        if items[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Paths, offsets and L0 profile files
+// ---------------------------------------------------------------------------
+
+pub fn memlog_global_dir(data_dir: &string) -> string {
+    return child(data_dir, "l0");
+}
+
+pub fn memlog_projects_dir(data_dir: &string) -> string {
+    return child(memlog_global_dir(data_dir), "projects");
+}
+
+pub fn memlog_global_profile_path(data_dir: &string) -> string {
+    return child(memlog_global_dir(data_dir), "global.md");
+}
+
+pub fn memlog_events_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l2"), "events.jsonl");
+}
+
+pub fn memlog_offsets_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l2"), "offsets.json");
+}
+
+pub fn memlog_index_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "index.dat");
+}
+
+fn mem_sanitize_key(text: &string) -> string {
+    var out = "";
+    let raw = bytes(text);
+    var i = 0;
+    while i < len(raw) {
+        let b = raw[i];
+        let keep = (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 95
+        || b == 45;
+        if keep {
+            out += to_string(b as u32 as char);
+        } else {
+            out += "_";
+        }
+        i = i + 1;
+    }
+    if len(out) == 0 {
+        out = "project";
+    }
+    return out;
+}
+
+pub fn memlog_project_key(project_root: &string) -> string {
+    let normalized = normalize(project_root);
+    let base = name(normalized);
+    let stem = mem_sanitize_key(base);
+    return stem + "-" + to_string(fnv1a32(normalized));
+}
+
+pub fn memlog_project_profile_path(data_dir: &string, project_root: &string) -> string {
+    return child(memlog_projects_dir(data_dir), memlog_project_key(project_root) + ".md");
+}
+
+pub fn memlog_profile_get(data_dir: &string, project_root: &string) -> string {
+    return profile_get(data_dir, project_root);
+}
+
+pub fn memlog_profile_update(data_dir: &string, project_root: &string, content: &string) -> bool {
+    return profile_update(data_dir, project_root, content);
+}
+
+pub fn memlog_init(data_dir: &string) -> bool {
+    let d0 = mkdir(data_dir);
+    let d1 = mkdir(profile_l0_dir(data_dir));
+    let d2 = mkdir(profile_projects_dir(data_dir));
+    let d3 = mkdir(child(data_dir, "l1"));
+    let d4 = mkdir(l2_dir(data_dir));
+
+    let global_path = profile_global_path(data_dir);
+    if !exists(global_path) {
+        match write_text(global_path, "# Global Memory\n\n") {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(reason) => {
+                mem_note_error("init", reason);
+                return false;
+            }
+        }
+    }
+
+    let events_path = l2_events_path(data_dir);
+    if !exists(events_path) {
+        match write_text(events_path, "") {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(reason) => {
+                mem_note_error("init", reason);
+                return false;
+            }
+        }
+    }
+
+    let offsets_path = l2_offsets_path(data_dir);
+    if !exists(offsets_path) {
+        match write_text(offsets_path, "{}") {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(reason) => {
+                mem_note_error("init", reason);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// L2 event JSONL codec and append-only store
+// ---------------------------------------------------------------------------
+
+pub fn memlog_event_to_json(ev: &MemEvent) -> string {
+    var parts: Vec[string] = Vec[];
+    push(parts, mem_json_kv_str("id", ev.id));
+    push(parts, mem_json_kv_str("session_id", ev.session_id));
+    push(parts, mem_json_kv_str("project_root", ev.project_root));
+    push(parts, mem_json_kv_i64("timestamp", ev.timestamp));
+    push(parts, mem_json_kv_str("role", ev.role));
+    push(parts, mem_json_kv_str("content", ev.content));
+    push(parts, mem_json_kv_str("tool_name", ev.tool_name));
+    push(parts, mem_json_kv_str("touched_files", ev.touched_files));
+    push(parts, mem_json_kv_f64("weight", ev.weight));
+    return mem_json_object(&parts);
+}
+
+pub fn memlog_event_from_doc(doc: &JsonDoc) -> MemEvent {
+    let ts = mem_doc_i64(doc, doc.root, "timestamp", 0);
+    return MemEvent {
+        id: mem_doc_string(doc, doc.root, "id"),
+        session_id: mem_doc_string(doc, doc.root, "session_id"),
+        project_root: mem_doc_string(doc, doc.root, "project_root"),
+        timestamp: ts,
+        role: mem_doc_string(doc, doc.root, "role"),
+        content: mem_doc_string(doc, doc.root, "content"),
+        tool_name: mem_doc_string(doc, doc.root, "tool_name"),
+        touched_files: mem_doc_string(doc, doc.root, "touched_files"),
+        weight: mem_doc_f64(doc, doc.root, "weight", 1.0),
+    };
+}
+
+fn mem_event_from_store(ev: &Event) -> MemEvent {
+    return MemEvent {
+        id: mem_owned(ev.id),
+        session_id: mem_owned(ev.session_id),
+        project_root: mem_owned(ev.project_root),
+        timestamp: ev.timestamp,
+        role: mem_owned(ev.role),
+        content: mem_owned(ev.content),
+        tool_name: mem_owned(ev.tool_name),
+        touched_files: mem_owned(ev.touched_files),
+        weight: ev.weight,
+    };
+}
+
+fn mem_event_to_store(ev: &MemEvent) -> Event {
+    return Event {
+        id: mem_owned(ev.id),
+        session_id: mem_owned(ev.session_id),
+        project_root: mem_owned(ev.project_root),
+        timestamp: ev.timestamp,
+        role: mem_owned(ev.role),
+        content: mem_owned(ev.content),
+        tool_name: mem_owned(ev.tool_name),
+        touched_files: mem_owned(ev.touched_files),
+        weight: ev.weight,
+    };
+}
+
+pub fn memlog_load_events(data_dir: &string) -> Vec[MemEvent] {
+    var events: Vec[MemEvent] = Vec[];
+    let stored = load_events_from_data_dir(data_dir);
+    var i = 0;
+    while i < len(stored) {
+        push(events, mem_event_from_store(&stored[i]));
+        i = i + 1;
+    }
+    return events;
+}
+
+pub fn memlog_append_event(data_dir: &string, ev: &MemEvent) -> bool {
+    let event = mem_event_to_store(ev);
+    return append_event_to_data_dir(data_dir, &event);
+}
+
+pub fn memlog_record(
+data_dir: &string,
+project_root: &string,
+content: &string,
+touched_files: &string,
+session_id: &string,
+role: &string,
+weight: f64,
+gen: &mut MemIdGen
+) -> string {
+    if len(content) == 0 {
+        return "";
+    }
+    let event_id = memlog_new_id(gen, "evt_");
+    let event = MemEvent {
+        id: event_id,
+        session_id: mem_owned(session_id),
+        project_root: mem_owned(project_root),
+        timestamp: now_seconds(),
+        role: mem_owned(role),
+        content: mem_owned(content),
+        tool_name: "",
+        touched_files: mem_owned(touched_files),
+        weight: weight,
+    };
+    if !memlog_append_event(data_dir, &event) {
+        return "";
+    }
+    return mem_owned(event.id);
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid tokenizer: CJK bigram/trigram + ASCII identifier segments
+// ---------------------------------------------------------------------------
+
+fn mem_is_ascii_upper(b: i64) -> bool {
+    return b >= 65 && b <= 90;
+}
+
+fn mem_is_ascii_lower(b: i64) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+fn mem_is_ascii_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn mem_is_ascii_alnum(b: i64) -> bool {
+    return mem_is_ascii_upper(b) || mem_is_ascii_lower(b) || mem_is_ascii_digit(b);
+}
+
+fn mem_utf8_len(b: i64) -> i64 {
+    if b < 128 { return 1; }
+    if b >= 192 && b < 224 { return 2; }
+    if b >= 224 && b < 240 { return 3; }
+    if b >= 240 && b < 248 { return 4; }
+    return 1;
+}
+
+fn mem_is_cjk3(b0: i64, b1: i64, b2: i64) -> bool {
+    let cp = ((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128);
+    if cp >= 19968 && cp <= 40959 { return true; }
+    if cp >= 13312 && cp <= 19903 { return true; }
+    return false;
+}
+
+fn mem_bag_push(bag: &mut MemTokenBag, token: &string) -> () {
+    if len(token) == 0 {
+        return;
+    }
+    push(bag.items, mem_owned(token));
+}
+
+fn mem_lower_range(text: &string, start: i64, end: i64) -> string {
+    let part = slice(text, start, end);
+    let raw = bytes(part);
+    var out = "";
+    var i = 0;
+    while i < len(raw) {
+        let b = raw[i];
+        if mem_is_ascii_upper(b) {
+            out += to_string((b + 32) as u32 as char);
+        } else {
+            out += to_string(b as u32 as char);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mem_emit_ascii(text: &string, start: i64, end: i64, bag: &mut MemTokenBag) -> () {
+    if end <= start {
+        return;
+    }
+    mem_bag_push(bag, mem_lower_range(text, start, end));
+    let part = slice(text, start, end);
+    let raw = bytes(part);
+    var seg_start = 0;
+    var i = 1;
+    var split_count = 0;
+    while i < len(raw) {
+        let prev = raw[i - 1];
+        let curr = raw[i];
+        let boundary = (mem_is_ascii_lower(prev) && mem_is_ascii_upper(curr))
+        || (mem_is_ascii_digit(prev) && (mem_is_ascii_upper(curr) || mem_is_ascii_lower(curr)))
+        || ((mem_is_ascii_upper(prev) || mem_is_ascii_lower(prev)) && mem_is_ascii_digit(curr));
+        if boundary {
+            let segment = mem_lower_range(part, seg_start, i);
+            if len(segment) >= 2 {
+                mem_bag_push(bag, segment);
+                split_count += 1;
+            }
+            seg_start = i;
+        }
+        i = i + 1;
+    }
+    if split_count > 0 && seg_start < len(raw) {
+        let tail = mem_lower_range(part, seg_start, len(raw));
+        if len(tail) >= 2 {
+            mem_bag_push(bag, tail);
+        }
+    }
+}
+
+fn mem_emit_cjk(chars: &Vec[string], bag: &mut MemTokenBag) -> () {
+    let n = len(chars);
+    if n == 0 { return; }
+    if n == 1 {
+        mem_bag_push(bag, chars[0]);
+        return;
+    }
+    var i = 0;
+    while i + 1 < n {
+        let gram = chars[i] + chars[i + 1];
+        mem_bag_push(bag, gram);
+        i = i + 1;
+    }
+    var j = 0;
+    while j + 2 < n {
+        let gram = chars[j] + chars[j + 1] + chars[j + 2];
+        mem_bag_push(bag, gram);
+        j = j + 1;
+    }
+}
+
+pub fn memlog_tokenize(text: &string) -> Vec[string] {
+    var bag = MemTokenBag { items: Vec[] };
+    let raw = bytes(text);
+    var i = 0;
+    var ascii_start = -1;
+    var cjk: Vec[string] = Vec[];
+    while i < len(raw) {
+        let b0 = raw[i];
+        if b0 < 128 && mem_is_ascii_alnum(b0) {
+            if len(cjk) > 0 {
+                mem_emit_cjk(&cjk, &mut bag);
+                cjk = Vec[];
+            }
+            if ascii_start < 0 {
+                ascii_start = i;
+            }
+            i = i + 1;
+            continue;
+        }
+        if ascii_start >= 0 {
+            mem_emit_ascii(text, ascii_start, i, &mut bag);
+            ascii_start = -1;
+        }
+        if b0 >= 224 && b0 < 240 && i + 2 < len(raw) {
+            let b1 = raw[i + 1];
+            let b2 = raw[i + 2];
+            if mem_is_cjk3(b0, b1, b2) {
+                push(cjk, slice(text, i, i + 3));
+                i = i + 3;
+                continue;
+            }
+        }
+        if len(cjk) > 0 {
+            mem_emit_cjk(&cjk, &mut bag);
+            cjk = Vec[];
+        }
+        i = i + mem_utf8_len(b0);
+    }
+    if ascii_start >= 0 {
+        mem_emit_ascii(text, ascii_start, len(raw), &mut bag);
+    }
+    if len(cjk) > 0 {
+        mem_emit_cjk(&cjk, &mut bag);
+    }
+    let out = bag.items;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory inverted index and BM25 ranking
+// ---------------------------------------------------------------------------
+
+fn mem_index_new() -> MemIndex {
+    return MemIndex {
+        docs: Vec[],
+        doc_freq: map_new(),
+        total_len: 0,
+    };
+}
+
+fn mem_snippet(content: &string, max_len: i64) -> string {
+    if len(content) <= max_len {
+        return mem_owned(content);
+    }
+    return truncate_utf8(content, max_len) + "...";
+}
+
+fn mem_copy_strings(items: &Vec[string]) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(items) {
+        push(out, mem_owned(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mem_index_add(idx: &mut MemIndex, ev: &MemEvent, stale: bool) -> i64 {
+    let combined = ev.content + " " + ev.tool_name + " " + ev.touched_files;
+    let tokens = memlog_tokenize(combined);
+    let doc_len = len(tokens);
+    var i = 0;
+    while i < len(tokens) {
+        let tok = slice(tokens[i], 0, len(tokens[i]));
+        if map_has(idx.doc_freq, tok) {
+            match map_get(idx.doc_freq, tok) {
+                IntResult::Ok(df) => { idx.doc_freq[tok] = df + 1; }
+                IntResult::Err(_) => { idx.doc_freq[tok] = 1; }
+            }
+        } else {
+            idx.doc_freq[tok] = 1;
+        }
+        i = i + 1;
+    }
+
+    let doc = MemDoc {
+        event_id: mem_owned(ev.id),
+        session_id: mem_owned(ev.session_id),
+        project_root: mem_owned(ev.project_root),
+        timestamp: ev.timestamp,
+        touched_files: mem_owned(ev.touched_files),
+        snippet: mem_snippet(ev.content, 240),
+        weight: ev.weight,
+        stale: stale,
+        doc_len: doc_len,
+        tokens: mem_copy_strings(&tokens),
+    };
+    push(idx.docs, doc);
+    idx.total_len = idx.total_len + doc_len;
+    return 1;
+}
+
+fn mem_approx_ln(x: f64) -> f64 {
+    if x <= 1.0 {
+        return 0.0;
+    }
+    var value = x;
+    var k = 0.0;
+    while value >= 2.0 {
+        value = value / 2.0;
+        k = k + 0.69314718056;
+    }
+    let y = (value - 1.0) / (value + 1.0);
+    let y2 = y * y;
+    return k + 2.0 * y * (1.0 + (y2 / 3.0) + ((y2 * y2) / 5.0));
+}
+
+fn mem_copy_hit(hit: &MemHit) -> MemHit {
+    return MemHit {
+        event_id: mem_owned(hit.event_id),
+        session_id: mem_owned(hit.session_id),
+        project_root: mem_owned(hit.project_root),
+        timestamp: hit.timestamp,
+        score: hit.score,
+        stale: hit.stale,
+        snippet: mem_owned(hit.snippet),
+        touched_files: mem_owned(hit.touched_files),
+    };
+}
+
+fn mem_index_search(
+idx: &MemIndex,
+query: &string,
+project_root: &string,
+file_filter: &string,
+now_ts: i64,
+limit: i64
+) -> Vec[MemHit] {
+    var candidates: Vec[MemHit] = Vec[];
+    let q_tokens = memlog_tokenize(query);
+    let q_len = len(q_tokens);
+    let n_docs = len(idx.docs);
+    if q_len == 0 || n_docs == 0 || limit <= 0 {
+        return candidates;
+    }
+    let avgdl = to_f64(idx.total_len) / to_f64(n_docs);
+    var safe_avgdl = avgdl;
+    if safe_avgdl <= 0.0 {
+        safe_avgdl = 1.0;
+    }
+    let k1 = 1.5;
+    let b = 0.75;
+
+    var di = 0;
+    while di < n_docs {
+        if len(project_root) > 0 && idx.docs[di].project_root != project_root {
+            di = di + 1;
+            continue;
+        }
+        if len(file_filter) > 0 && !contains(idx.docs[di].touched_files, file_filter) {
+            di = di + 1;
+            continue;
+        }
+
+        var score = 0.0;
+        var qi = 0;
+        while qi < q_len {
+            let tok = slice(q_tokens[qi], 0, len(q_tokens[qi]));
+            var tf_count = 0;
+            var ti = 0;
+            while ti < len(idx.docs[di].tokens) {
+                if idx.docs[di].tokens[ti] == tok {
+                    tf_count = tf_count + 1;
+                }
+                ti = ti + 1;
+            }
+            if tf_count > 0 {
+                let tf = to_f64(tf_count);
+                var df = 1.0;
+                if map_has(idx.doc_freq, tok) {
+                    match map_get(idx.doc_freq, tok) {
+                        IntResult::Ok(value) => { df = to_f64(value); }
+                        IntResult::Err(_) => { df = 1.0; }
+                    }
+                }
+                let idf = mem_approx_ln((((to_f64(n_docs) - df + 0.5) / (df + 0.5)) + 1.0));
+                let denom = tf + k1 * (1.0 - b + b * (to_f64(idx.docs[di].doc_len) / safe_avgdl));
+                score = score + (idf * ((tf * (k1 + 1.0)) / denom));
+            }
+            qi = qi + 1;
+        }
+
+        if score > 0.0 {
+            var final_score = score * idx.docs[di].weight;
+            if idx.docs[di].stale {
+                final_score = final_score * 0.45;
+            }
+            if now_ts > idx.docs[di].timestamp {
+                let age_days = to_f64(now_ts - idx.docs[di].timestamp) / 86400.0;
+                let decay = 1.0 / (1.0 + (age_days * 0.005));
+                final_score = final_score * decay;
+            }
+            push(candidates, MemHit {
+                event_id: mem_owned(idx.docs[di].event_id),
+                session_id: mem_owned(idx.docs[di].session_id),
+                project_root: mem_owned(idx.docs[di].project_root),
+                timestamp: idx.docs[di].timestamp,
+                score: final_score,
+                stale: idx.docs[di].stale,
+                snippet: mem_owned(idx.docs[di].snippet),
+                touched_files: mem_owned(idx.docs[di].touched_files),
+            });
+        }
+        di = di + 1;
+    }
+
+    var picked: Vec[MemHit] = Vec[];
+    var used: Vec[i64] = Vec[];
+    var want = limit;
+    if want > len(candidates) {
+        want = len(candidates);
+    }
+    while len(picked) < want {
+        var best = -1;
+        var best_score = -1.0;
+        var ci = 0;
+        while ci < len(candidates) {
+            var taken = false;
+            var ui = 0;
+            while ui < len(used) {
+                if used[ui] == ci {
+                    taken = true;
+                    break;
+                }
+                ui = ui + 1;
+            }
+            if !taken && candidates[ci].score > best_score {
+                best = ci;
+                best_score = candidates[ci].score;
+            }
+            ci = ci + 1;
+        }
+        if best < 0 {
+            break;
+        }
+        push(used, best);
+        push(picked, mem_copy_hit(&candidates[best]));
+    }
+    return picked;
+}
+
+fn mem_load_stale_flags(data_dir: &string) -> Map[string, i64] {
+    var flags: Map[string, i64] = map_new();
+    let index_lines = jsonl_read_valid(memlog_index_path(data_dir));
+    var i = 0;
+    while i < len(index_lines) {
+        let doc = json_parse(index_lines[i]);
+        if doc.ok && json_kind(&doc, doc.root) == 5 {
+            let id = mem_doc_string(&doc, doc.root, "id");
+            if len(id) > 0 {
+                if mem_doc_bool(&doc, doc.root, "stale", false) {
+                    flags[id] = 1;
+                } else {
+                    flags[id] = 0;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return flags;
+}
+
+fn mem_stale_lookup(flags: &Map[string, i64], event_id: &string) -> bool {
+    match map_get(flags, event_id) {
+        IntResult::Ok(value) => { return value != 0; }
+        IntResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn memlog_search(
+data_dir: &string,
+query: &string,
+project_root: &string,
+file_filter: &string,
+limit: i64
+) -> Vec[MemHit] {
+    let events = memlog_load_events(data_dir);
+    let stale_flags = mem_load_stale_flags(data_dir);
+    var idx = mem_index_new();
+    var i = 0;
+    while i < len(events) {
+        let stale = mem_stale_lookup(&stale_flags, events[i].id);
+        let _added = mem_index_add(&mut idx, &events[i], stale);
+        i = i + 1;
+    }
+    return mem_index_search(&idx, query, project_root, file_filter, now_seconds(), limit);
+}
+
+pub fn memlog_hits_json(hits: &Vec[MemHit]) -> string {
+    var items: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(hits) {
+        var parts: Vec[string] = Vec[];
+        push(parts, mem_json_kv_str("event_id", hits[i].event_id));
+        push(parts, mem_json_kv_str("session_id", hits[i].session_id));
+        push(parts, mem_json_kv_str("project_root", hits[i].project_root));
+        push(parts, mem_json_kv_i64("timestamp", hits[i].timestamp));
+        push(parts, mem_json_kv_f64("score", hits[i].score));
+        push(parts, mem_json_kv_bool("stale", hits[i].stale));
+        push(parts, mem_json_kv_str("snippet", hits[i].snippet));
+        push(parts, mem_json_kv_str("touched_files", hits[i].touched_files));
+        push(items, mem_json_object(&parts));
+        i = i + 1;
+    }
+    return mem_json_array(&items);
+}
+
+// ---------------------------------------------------------------------------
+// Context window reading (前后 N 轮 with a byte budget)
+// ---------------------------------------------------------------------------
+
+fn mem_format_event(ev: &MemEvent) -> string {
+    var head = "[" + mem_owned(ev.id) + "] " + mem_owned(ev.role);
+    if len(ev.touched_files) > 0 {
+        let with_files = head + " files=" + mem_owned(ev.touched_files);
+        head = with_files;
+    }
+    let line = head + "\n" + mem_owned(ev.content) + "\n";
+    return line;
+}
+
+pub fn memlog_read_context(
+data_dir: &string,
+session_id: &string,
+event_id: &string,
+window_before: i64,
+window_after: i64,
+max_bytes: i64
+) -> string {
+    var budget = max_bytes;
+    if budget <= 0 {
+        budget = 8192;
+    }
+    let events = load_events_from_data_dir(data_dir);
+    let window = read_context(&events, session_id, event_id, window_before, window_after, budget);
+    var body = "";
+    var i = 0;
+    while i < len(window) {
+        let head = "[" + mem_owned(window[i].id) + "] " + mem_owned(window[i].role);
+        var title = head;
+        if len(window[i].touched_files) > 0 {
+            let with_files = title + " files=" + mem_owned(window[i].touched_files);
+            title = with_files;
+        }
+        let part = title + "\n" + mem_owned(window[i].content) + "\n";
+        body += part;
+        i = i + 1;
+    }
+    if len(body) > budget {
+        body = truncate_utf8(body, budget);
+    }
+    return body;
+}
+
+// ---------------------------------------------------------------------------
+// External log ingestion (pi JSONL adapter + persisted byte offsets)
+// ---------------------------------------------------------------------------
+
+fn mem_offsets_load(data_dir: &string) -> Map[string, i64] {
+    var offsets: Map[string, i64] = map_new();
+    match read_text(memlog_offsets_path(data_dir)) {
+        ReadResult::Ok(text) => {
+            let doc = json_parse(text);
+            if doc.ok && json_kind(&doc, doc.root) == 5 {
+                let count = json_count(&doc, doc.root);
+                var i = 0;
+                while i < count {
+                    let item = json_child(&doc, doc.root, i);
+                    let key = json_key(&doc, item);
+                    var value = 0;
+                    if json_kind(&doc, item) == 2 {
+                        value = mem_parse_i64_or(json_number_text(&doc, item), 0);
+                    }
+                    if len(key) > 0 {
+                        offsets[key] = value;
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return offsets;
+}
+
+fn mem_offsets_save(data_dir: &string, offsets: Map[string, i64]) -> bool {
+    let _made = mkdir(child(data_dir, "l2"));
+    let sorted_keys = keys(offsets);
+    var parts: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(sorted_keys) {
+        let key = sorted_keys[i];
+        var value = 0;
+        match map_get(offsets, key) {
+            IntResult::Ok(current) => { value = current; }
+            IntResult::Err(_) => { value = 0; }
+        }
+        push(parts, mem_json_kv_i64(key, value));
+        i = i + 1;
+    }
+    let body = mem_json_object(&parts);
+    match write_atomic(memlog_offsets_path(data_dir), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(reason) => {
+            mem_note_error("ingest", reason);
+            return false;
+        }
+    }
+    return false;
+}
+
+fn mem_content_node(doc: &JsonDoc, node: i64) -> string {
+    let kind = json_kind(doc, node);
+    if kind == 3 {
+        return json_text(doc, node);
+    }
+    if kind == 4 {
+        var out = "";
+        let count = json_count(doc, node);
+        var i = 0;
+        while i < count {
+            let item = json_child(doc, node, i);
+            let part = mem_content_node(doc, item);
+            if len(part) > 0 {
+                if len(out) > 0 {
+                    let spaced = out + "\n";
+                    out = spaced;
+                }
+                let merged = out + part;
+                out = merged;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+    if kind == 5 {
+        let text = json_member(doc, node, "text");
+        if text >= 0 && json_kind(doc, text) == 3 {
+            return json_text(doc, text);
+        }
+        let content = json_member(doc, node, "content");
+        if content >= 0 {
+            return mem_content_node(doc, content);
+        }
+    }
+    return "";
+}
+
+fn mem_first_string(doc: &JsonDoc, node: i64, first: &string, second: &string) -> string {
+    var value = mem_doc_string(doc, node, first);
+    if len(value) > 0 {
+        return value;
+    }
+    return mem_doc_string(doc, node, second);
+}
+
+fn mem_pi_timestamp(doc: &JsonDoc, node: i64) -> i64 {
+    var field = json_member(doc, node, "timestamp");
+    if field < 0 {
+        field = json_member(doc, node, "ts");
+    }
+    if field < 0 {
+        field = json_member(doc, node, "time");
+    }
+    if field < 0 || json_kind(doc, field) != 2 {
+        return now_seconds();
+    }
+    var value = mem_parse_i64_or(json_number_text(doc, field), 0);
+    if value <= 0 {
+        return now_seconds();
+    }
+    if value > 100000000000 {
+        return value / 1000;
+    }
+    return value;
+}
+
+fn mem_pi_role(doc: &JsonDoc, node: i64) -> string {
+    var role = mem_doc_string(doc, node, "role");
+    if len(role) > 0 {
+        return role;
+    }
+    let message = json_member(doc, node, "message");
+    if message >= 0 && json_kind(doc, message) == 5 {
+        role = mem_doc_string(doc, message, "role");
+        if len(role) > 0 {
+            return role;
+        }
+    }
+    let kind = mem_doc_string(doc, node, "type");
+    if kind == "assistant" || kind == "message_assistant" {
+        return "assistant";
+    }
+    if kind == "tool" || kind == "toolResult" || kind == "tool_result" {
+        return "tool";
+    }
+    if kind == "decision" {
+        return "decision";
+    }
+    return "user";
+}
+
+fn mem_pi_session(doc: &JsonDoc, node: i64, source_path: &string) -> string {
+    var session = mem_doc_string(doc, node, "session_id");
+    if len(session) == 0 {
+        session = mem_doc_string(doc, node, "sessionId");
+    }
+    if len(session) == 0 {
+        session = mem_doc_string(doc, node, "session");
+    }
+    if len(session) == 0 {
+        session = stem(source_path);
+    }
+    return session;
+}
+
+fn mem_pi_touched(doc: &JsonDoc, node: i64) -> string {
+    var touched = mem_doc_string(doc, node, "touched_files");
+    if len(touched) > 0 {
+        return touched;
+    }
+    let files = json_member(doc, node, "files");
+    if files < 0 || json_kind(doc, files) != 4 {
+        return "";
+    }
+    var out = "";
+    let count = json_count(doc, files);
+    var i = 0;
+    while i < count {
+        let item = json_child(doc, files, i);
+        if json_kind(doc, item) == 3 {
+            if len(out) > 0 {
+                let comma = out + ",";
+                out = comma;
+            }
+            let merged = out + json_text(doc, item);
+            out = merged;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mem_pi_content(doc: &JsonDoc, node: i64) -> string {
+    let content = json_member(doc, node, "content");
+    if content >= 0 {
+        let text = mem_content_node(doc, content);
+        if len(text) > 0 {
+            return text;
+        }
+    }
+    let message = json_member(doc, node, "message");
+    if message >= 0 && json_kind(doc, message) == 5 {
+        let inner = json_member(doc, message, "content");
+        if inner >= 0 {
+            let text = mem_content_node(doc, inner);
+            if len(text) > 0 {
+                return text;
+            }
+        }
+    }
+    let direct = json_member(doc, node, "text");
+    if direct >= 0 && json_kind(doc, direct) == 3 {
+        return json_text(doc, direct);
+    }
+    return "";
+}
+
+pub fn memlog_ingest(
+data_dir: &string,
+source_path: &string,
+project_root: &string,
+gen: &mut MemIdGen
+) -> i64 {
+    var text = "";
+    match read_text(source_path) {
+        ReadResult::Ok(value) => { text = mem_owned(value); }
+        ReadResult::Err(reason) => {
+            mem_note_error("ingest", reason);
+            return 0;
+        }
+    }
+    var offsets = mem_offsets_load(data_dir);
+    var start = 0;
+    match map_get(offsets, source_path) {
+        IntResult::Ok(value) => { start = value; }
+        IntResult::Err(_) => { start = 0; }
+    }
+    if start < 0 || start > len(text) {
+        start = 0;
+    }
+    let chunk = slice(text, start, len(text));
+    let source_lines = split(chunk, "\n");
+    var appended = 0;
+    var i = 0;
+    while i < len(source_lines) {
+        let line = trim(source_lines[i]);
+        if len(line) > 0 {
+            let doc = json_parse(line);
+            if doc.ok && json_kind(&doc, doc.root) == 5 {
+                let content = mem_pi_content(&doc, doc.root);
+                if len(content) > 0 {
+                    var event_id = mem_doc_string(&doc, doc.root, "id");
+                    if len(event_id) == 0 {
+                        event_id = memlog_new_id(gen, "evt_");
+                    }
+                    var event_project = mem_doc_string(&doc, doc.root, "project_root");
+                    if len(event_project) == 0 {
+                        event_project = mem_doc_string(&doc, doc.root, "cwd");
+                    }
+                    if len(event_project) == 0 {
+                        event_project = mem_owned(project_root);
+                    }
+                    let role = mem_pi_role(&doc, doc.root);
+                    var weight = 1.0;
+                    if role == "decision" {
+                        weight = 1.5;
+                    }
+                    let event = MemEvent {
+                        id: event_id,
+                        session_id: mem_pi_session(&doc, doc.root, source_path),
+                        project_root: event_project,
+                        timestamp: mem_pi_timestamp(&doc, doc.root),
+                        role: role,
+                        content: content,
+                        tool_name: mem_doc_string(&doc, doc.root, "tool_name"),
+                        touched_files: mem_pi_touched(&doc, doc.root),
+                        weight: weight,
+                    };
+                    if memlog_append_event(data_dir, &event) {
+                        appended = appended + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    offsets[source_path] = len(text);
+    let _saved = mem_offsets_save(data_dir, offsets);
+    return appended;
+}
+
+// ---------------------------------------------------------------------------
+// Sleep maintenance: rebuild L1 and detect stale file references
+// ---------------------------------------------------------------------------
+
+fn mem_file_changed(project_root: &string, raw_file: &string, event_ts: i64) -> bool {
+    let file = trim(raw_file);
+    if len(file) == 0 {
+        return false;
+    }
+    var full = mem_owned(file);
+    if !is_absolute(full) && len(project_root) > 0 {
+        full = child(project_root, full);
+    }
+    let info = try_file_info(full);
+    match info {
+        FileResult::Ok(meta) => {
+            if !meta.is_dir && meta.mtime > event_ts {
+                return true;
+            }
+            return false;
+        }
+        FileResult::Err(_) => {
+            if contains(file, "/") || contains(file, "\\") || contains(file, ".") {
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+fn mem_event_stale(ev: &MemEvent) -> bool {
+    if len(ev.touched_files) == 0 {
+        return false;
+    }
+    let files = split(ev.touched_files, ",");
+    var i = 0;
+    while i < len(files) {
+        if mem_file_changed(ev.project_root, files[i], ev.timestamp) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mem_index_entry_json(ev: &MemEvent, stale: bool) -> string {
+    var parts: Vec[string] = Vec[];
+    push(parts, mem_json_kv_str("id", ev.id));
+    push(parts, mem_json_kv_str("session_id", ev.session_id));
+    push(parts, mem_json_kv_str("project_root", ev.project_root));
+    push(parts, mem_json_kv_i64("timestamp", ev.timestamp));
+    push(parts, mem_json_kv_bool("stale", stale));
+    push(parts, mem_json_kv_str("touched_files", ev.touched_files));
+    push(parts, mem_json_kv_str("snippet", mem_snippet(ev.content, 240)));
+    return mem_json_object(&parts);
+}
+
+pub fn memlog_sleep_shallow(data_dir: &string) -> MemSleepReport {
+    let events = memlog_load_events(data_dir);
+    var stored: Vec[Event] = Vec[];
+    var si = 0;
+    while si < len(events) {
+        push(stored, mem_event_to_store(&events[si]));
+        si = si + 1;
+    }
+    let report = shallow_sleep_report(&stored, "");
+    let stale_table = stale_mark_table(&report.marks);
+    var entries: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(events) {
+        let stale = stale_mark_lookup(&stale_table, events[i].id);
+        push(entries, mem_index_entry_json(&events[i], stale));
+        i = i + 1;
+    }
+    let body = join(entries, "\n");
+    let made_l1 = mkdir(child(data_dir, "l1"));
+    match write_atomic(memlog_index_path(data_dir), body) {
+        StatusResult::Ok => {}
+        StatusResult::Err(reason) => {
+            mem_note_error("sleep", reason);
+        }
+    }
+    return MemSleepReport {
+        indexed: len(events),
+        stale: report.stale_count,
+        issues: 0,
+    };
+}
+
+pub fn memlog_sleep_deep(data_dir: &string) -> MemSleepReport {
+    let report = memlog_sleep_shallow(data_dir);
+    let deep = deep_sleep_scan(data_dir, "");
+    return MemSleepReport {
+        indexed: report.indexed,
+        stale: report.stale,
+        issues: deep.issues,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Offline benchmark evaluation
+// ---------------------------------------------------------------------------
+
+fn mem_doc_string_array(doc: &JsonDoc, node: i64, key: &string) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    let field = json_member(doc, node, key);
+    if field < 0 || json_kind(doc, field) != 4 {
+        return out;
+    }
+    let count = json_count(doc, field);
+    var i = 0;
+    while i < count {
+        let item = json_child(doc, field, i);
+        if json_kind(doc, item) == 3 {
+            push(out, json_text(doc, item));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mem_eval_case_from_doc(doc: &JsonDoc) -> MemEvalCase {
+    return MemEvalCase {
+        id: mem_doc_string(doc, doc.root, "id"),
+        category: mem_doc_string(doc, doc.root, "category"),
+        query: mem_doc_string(doc, doc.root, "query"),
+        project_root: mem_doc_string(doc, doc.root, "project_root"),
+        expected_ids: mem_doc_string_array(doc, doc.root, "expected_ids"),
+        forbidden_ids: mem_doc_string_array(doc, doc.root, "forbidden_ids"),
+    };
+}
+
+fn mem_log2(value: f64) -> f64 {
+    return mem_approx_ln(value) / 0.69314718056;
+}
+
+fn mem_eval_file_list(csv: &string) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    let raw = split(csv, ",");
+    var i = 0;
+    while i < len(raw) {
+        let item = trim(raw[i]);
+        if len(item) > 0 {
+            push(out, mem_owned(item));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mem_eval_file_in(items: &Vec[string], target: &string) -> bool {
+    var i = 0;
+    while i < len(items) {
+        if items[i] == target {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mem_eval_files_overlap(left: &string, right: &string) -> bool {
+    let left_files = mem_eval_file_list(left);
+    let right_files = mem_eval_file_list(right);
+    var i = 0;
+    while i < len(left_files) {
+        if mem_eval_file_in(&right_files, left_files[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mem_eval_compute_stale(events: &Vec[MemEvent]) -> Map[string, i64] {
+    var flags: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(events) {
+        flags[events[i].id] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(events) {
+        let current_stale = mem_eval_stale_of(&flags, events[i].id);
+        if current_stale == 0 && len(events[i].touched_files) > 0 {
+            var j = i + 1;
+            while j < len(events) {
+                if events[i].project_root == events[j].project_root
+                && events[j].timestamp > events[i].timestamp
+                && len(events[j].touched_files) > 0
+                && mem_eval_files_overlap(events[i].touched_files, events[j].touched_files) {
+                    flags[events[i].id] = 1;
+                    j = len(events);
+                } else {
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return flags;
+}
+
+fn mem_eval_stale_of(flags: &Map[string, i64], event_id: &string) -> i64 {
+    match map_get(flags, event_id) {
+        IntResult::Ok(value) => { return value; }
+        IntResult::Err(_) => { return 0; }
+    }
+    return 0;
+}
+
+fn mem_eval_max_timestamp(events: &Vec[MemEvent]) -> i64 {
+    var highest = 0;
+    var i = 0;
+    while i < len(events) {
+        if events[i].timestamp > highest {
+            highest = events[i].timestamp;
+        }
+        i = i + 1;
+    }
+    return highest;
+}
+
+fn mem_eval_report(events: &Vec[MemEvent], golden_path: &string) -> MemEvalReport {
+    let stale_map = mem_eval_compute_stale(&events);
+    var idx = mem_index_new();
+    var ei = 0;
+    while ei < len(events) {
+        let stale = mem_eval_stale_of(&stale_map, events[ei].id) != 0;
+        let _added = mem_index_add(&mut idx, &events[ei], stale);
+        ei = ei + 1;
+    }
+    let now_ts = mem_eval_max_timestamp(&events);
+    let records = jsonl_read_valid(golden_path);
+    var total = 0;
+    var recall5 = 0.0;
+    var recall10 = 0.0;
+    var mrr = 0.0;
+    var ndcg = 0.0;
+    var stale_ok = 0.0;
+    var stale_total = 0.0;
+    var ri = 0;
+    while ri < len(records) {
+        let doc = json_parse(records[ri]);
+        if doc.ok && json_kind(&doc, doc.root) == 5 {
+            let eval_case = mem_eval_case_from_doc(&doc);
+            if len(eval_case.query) > 0 {
+                total = total + 1;
+                let hits = mem_index_search(&idx, eval_case.query, eval_case.project_root, "", now_ts, 10);
+                let expected_n = len(eval_case.expected_ids);
+                var hit5 = 0;
+                var hit10 = 0;
+                var first_rank = 0;
+                var dcg = 0.0;
+                var forbidden_hits = 0;
+                var hi = 0;
+                while hi < len(hits) {
+                    let rank = hi + 1;
+                    if mem_string_in_list(&eval_case.expected_ids, hits[hi].event_id) {
+                        if rank <= 5 {
+                            hit5 = hit5 + 1;
+                        }
+                        if rank <= 10 {
+                            hit10 = hit10 + 1;
+                            dcg = dcg + (1.0 / mem_log2(to_f64(rank) + 1.0));
+                        }
+                        if first_rank == 0 {
+                            first_rank = rank;
+                        }
+                    }
+                    if mem_string_in_list(&eval_case.forbidden_ids, hits[hi].event_id) {
+                        forbidden_hits = forbidden_hits + 1;
+                    }
+                    let truth = mem_eval_stale_of(&stale_map, hits[hi].event_id) != 0;
+                    if (hits[hi].stale && truth) || (!hits[hi].stale && !truth) {
+                        stale_ok = stale_ok + 1.0;
+                    }
+                    stale_total = stale_total + 1.0;
+                    hi = hi + 1;
+                }
+                if expected_n > 0 {
+                    recall5 = recall5 + (to_f64(hit5) / to_f64(expected_n));
+                    recall10 = recall10 + (to_f64(hit10) / to_f64(expected_n));
+                } else {
+                    recall5 = recall5 + 1.0;
+                    recall10 = recall10 + 1.0;
+                }
+                if first_rank > 0 {
+                    mrr = mrr + (1.0 / to_f64(first_rank));
+                }
+                var ideal_n = expected_n;
+                if ideal_n > 10 {
+                    ideal_n = 10;
+                }
+                var idcg = 0.0;
+                var ii = 1;
+                while ii <= ideal_n {
+                    idcg = idcg + (1.0 / mem_log2(to_f64(ii) + 1.0));
+                    ii = ii + 1;
+                }
+                if idcg > 0.0 {
+                    ndcg = ndcg + (dcg / idcg);
+                } else {
+                    ndcg = ndcg + 1.0;
+                }
+            }
+        }
+        ri = ri + 1;
+    }
+    var divisor = to_f64(total);
+    if divisor <= 0.0 {
+        divisor = 1.0;
+    }
+    var stale_accuracy = 1.0;
+    if stale_total > 0.0 {
+        stale_accuracy = stale_ok / stale_total;
+    }
+    return MemEvalReport {
+        total_cases: total,
+        recall_at_5: recall5 / divisor,
+        recall_at_10: recall10 / divisor,
+        mrr: mrr / divisor,
+        ndcg_at_10: ndcg / divisor,
+        stale_accuracy: stale_accuracy,
+    };
+}
+
+pub fn memlog_eval(data_dir: &string, golden_path: &string) -> MemEvalReport {
+    let events = memlog_load_events(data_dir);
+    return mem_eval_report(&events, golden_path);
+}
+
+pub fn memlog_eval_file(events_path: &string, golden_path: &string) -> MemEvalReport {
+    let stored = load_events(events_path);
+    var events: Vec[MemEvent] = Vec[];
+    var i = 0;
+    while i < len(stored) {
+        push(events, mem_event_from_store(&stored[i]));
+        i = i + 1;
+    }
+    return mem_eval_report(&events, golden_path);
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool descriptors
+// ---------------------------------------------------------------------------
+
+fn mem_tool_descriptor(
+name: &string,
+description: &string,
+properties: &string,
+required: &string
+) -> string {
+    return "{\"name\":" + json_quote(name)
+    + ",\"description\":" + json_quote(description)
+    + ",\"inputSchema\":{\"type\":\"object\",\"properties\":" + properties
+    + ",\"required\":" + required + "}}";
+}
+
+pub fn memlog_tools_json() -> string {
+    var tools: Vec[string] = Vec[];
+    push(tools, mem_tool_descriptor(
+    "memory_profile_get",
+    "Read the global and project L0 memory profile.",
+    "{\"project_root\":{\"type\":\"string\",\"description\":\"Absolute project root; empty means global only\"}}",
+    "[\"project_root\"]"
+    ));
+    push(tools, mem_tool_descriptor(
+    "memory_profile_update",
+    "Replace the L0 project profile (or the global profile when project_root is empty).",
+    "{\"project_root\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}",
+    "[\"project_root\",\"content\"]"
+    ));
+    push(tools, mem_tool_descriptor(
+    "memory_search",
+    "Search the L2 event log with BM25 ranking, project/file filters and stale penalty.",
+    "{\"query\":{\"type\":\"string\"},\"project_root\":{\"type\":\"string\"},\"file_filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}}",
+    "[\"query\"]"
+    ));
+    push(tools, mem_tool_descriptor(
+    "memory_read_context",
+    "Read a budgeted context window around one event in a session.",
+    "{\"session_id\":{\"type\":\"string\"},\"event_id\":{\"type\":\"string\"},\"window_before\":{\"type\":\"integer\",\"minimum\":0},\"window_after\":{\"type\":\"integer\",\"minimum\":0},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1}}",
+    "[\"session_id\",\"event_id\"]"
+    ));
+    push(tools, mem_tool_descriptor(
+    "memory_record",
+    "Append an explicit decision event to the L2 log (weight 1.5).",
+    "{\"project_root\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"touched_files\":{\"type\":\"string\",\"description\":\"Comma-separated file paths\"}}",
+    "[\"project_root\",\"content\"]"
+    ));
+    return mem_json_array(&tools);
+}
+
+// ---------------------------------------------------------------------------
+// MCP tools/call dispatch
+// ---------------------------------------------------------------------------
+
+fn mem_args_node(doc: &JsonDoc, params: i64) -> i64 {
+    if params < 0 || json_kind(doc, params) != 5 {
+        return -1;
+    }
+    let arguments = json_member(doc, params, "arguments");
+    if arguments < 0 || json_kind(doc, arguments) != 5 {
+        return -1;
+    }
+    return arguments;
+}
+
+fn mem_arg_string(doc: &JsonDoc, arg_obj: i64, key: &string) -> string {
+    if arg_obj < 0 {
+        return "";
+    }
+    let field = json_member(doc, arg_obj, key);
+    if field < 0 || json_kind(doc, field) != 3 {
+        return "";
+    }
+    return json_text(doc, field);
+}
+
+fn mem_arg_i64(doc: &JsonDoc, arg_obj: i64, key: &string, fallback: i64) -> i64 {
+    if arg_obj < 0 {
+        return fallback;
+    }
+    let field = json_member(doc, arg_obj, key);
+    if field < 0 || json_kind(doc, field) != 2 {
+        return fallback;
+    }
+    return mem_parse_i64_or(json_number_text(doc, field), fallback);
+}
+
+fn memlog_mcp_tool_call(
+doc: &JsonDoc,
+root: i64,
+data_dir: &string,
+gen: &mut MemIdGen
+) -> string {
+    let params = jsonrpc_params_node(doc, root);
+    if params < 0 || json_kind(doc, params) != 5 {
+        return mcp_server_tool_text_reply(doc, root, "invalid params: expected object", true);
+    }
+    let name = json_text(doc, json_member(doc, params, "name"));
+    let arg_obj = mem_args_node(doc, params);
+
+    if name == "memory_profile_get" {
+        let project_root = mem_arg_string(doc, arg_obj, "project_root");
+        let content = memlog_profile_get(data_dir, project_root);
+        return mcp_server_tool_text_reply(doc, root, content, false);
+    }
+    if name == "memory_profile_update" {
+        let project_root = mem_arg_string(doc, arg_obj, "project_root");
+        let content = mem_arg_string(doc, arg_obj, "content");
+        if len(content) == 0 {
+            return mcp_server_tool_text_reply(doc, root, "missing required argument: content", true);
+        }
+        if !memlog_profile_update(data_dir, project_root, content) {
+            return mcp_server_tool_text_reply(doc, root, "profile update failed", true);
+        }
+        var parts: Vec[string] = Vec[];
+        push(parts, mem_json_kv_bool("updated", true));
+        push(parts, mem_json_kv_str("project_root", project_root));
+        return mcp_server_tool_text_reply(doc, root, mem_json_object(&parts), false);
+    }
+    if name == "memory_search" {
+        let query = mem_arg_string(doc, arg_obj, "query");
+        if len(query) == 0 {
+            return mcp_server_tool_text_reply(doc, root, "missing required argument: query", true);
+        }
+        let project_root = mem_arg_string(doc, arg_obj, "project_root");
+        let file_filter = mem_arg_string(doc, arg_obj, "file_filter");
+        let limit = mem_arg_i64(doc, arg_obj, "limit", 10);
+        let hits = memlog_search(data_dir, query, project_root, file_filter, limit);
+        return mcp_server_tool_text_reply(doc, root, memlog_hits_json(&hits), false);
+    }
+    if name == "memory_read_context" {
+        let session_id = mem_arg_string(doc, arg_obj, "session_id");
+        let event_id = mem_arg_string(doc, arg_obj, "event_id");
+        if len(event_id) == 0 {
+            return mcp_server_tool_text_reply(doc, root, "missing required argument: event_id", true);
+        }
+        let before = mem_arg_i64(doc, arg_obj, "window_before", 3);
+        let after = mem_arg_i64(doc, arg_obj, "window_after", 3);
+        let max_bytes = mem_arg_i64(doc, arg_obj, "max_bytes", 8192);
+        let context = memlog_read_context(data_dir, session_id, event_id, before, after, max_bytes);
+        if len(context) == 0 {
+            return mcp_server_tool_text_reply(doc, root, "event not found", true);
+        }
+        return mcp_server_tool_text_reply(doc, root, context, false);
+    }
+    if name == "memory_record" {
+        let project_root = mem_arg_string(doc, arg_obj, "project_root");
+        let content = mem_arg_string(doc, arg_obj, "content");
+        let touched = mem_arg_string(doc, arg_obj, "touched_files");
+        if len(project_root) == 0 {
+            return mcp_server_tool_text_reply(doc, root, "missing required argument: project_root", true);
+        }
+        if len(content) == 0 {
+            return mcp_server_tool_text_reply(doc, root, "missing required argument: content", true);
+        }
+        let event_id = memlog_record(data_dir, project_root, content, touched, "mcp", "decision", 1.5, gen);
+        if len(event_id) == 0 {
+            return mcp_server_tool_text_reply(doc, root, "record failed", true);
+        }
+        return mcp_server_tool_text_reply(doc, root, "{\"event_id\":" + json_quote(event_id) + "}", false);
+    }
+    return mcp_server_tool_text_reply(doc, root, "unknown tool: " + name, true);
+}
+
+// ---------------------------------------------------------------------------
+// MCP JSON-RPC 2.0 line/batch dispatcher and stdio server loop
+// ---------------------------------------------------------------------------
+
+pub fn memlog_mcp_dispatch_line(
+line: &string,
+data_dir: &string,
+gen: &mut MemIdGen
+) -> string {
+    let doc = json_parse(line);
+    if !doc.ok {
+        return jsonrpc_error_response_null(-32700, "parse error");
+    }
+    if json_kind(&doc, doc.root) == 4 {
+        if jsonrpc_batch_validate(&doc, doc.root) != 0 {
+            return jsonrpc_error_response_null(-32600, "invalid request");
+        }
+        var replies: Vec[string] = Vec[];
+        let count = json_count(&doc, doc.root);
+        var i = 0;
+        while i < count {
+            let part = json_write(&doc, json_child(&doc, doc.root, i));
+            let reply = memlog_mcp_dispatch_line(part, data_dir, gen);
+            if len(reply) > 0 {
+                push(replies, reply);
+            }
+            i = i + 1;
+        }
+        if len(replies) == 0 {
+            return "";
+        }
+        return jsonrpc_batch(&replies);
+    }
+    let status = jsonrpc_validate(&doc, doc.root);
+    if status != 0 {
+        return mcp_server_dispatch(line, "memlog", "1.0.2", memlog_tools_json());
+    }
+    if jsonrpc_is_notification(&doc, doc.root) {
+        return "";
+    }
+    if !jsonrpc_is_request(&doc, doc.root) {
+        return mcp_server_dispatch(line, "memlog", "1.0.2", memlog_tools_json());
+    }
+    let method = jsonrpc_method(&doc, doc.root);
+    if method == "tools/call" {
+        return memlog_mcp_tool_call(&doc, doc.root, data_dir, gen);
+    }
+    return mcp_server_dispatch(line, "memlog", "1.0.2", memlog_tools_json());
+}
+
+pub fn memlog_mcp_serve(data_dir: &string) -> i64 {
+    let _ready = memlog_init(data_dir);
+    var gen = memlog_idgen_new();
+    loop {
+        match read_stdin_line() {
+            ReadResult::Ok(line) => {
+                if len(trim(line)) > 0 {
+                    let reply = memlog_mcp_dispatch_line(line, data_dir, &mut gen);
+                    if len(reply) > 0 {
+                        let _written = write_stdout(reply + "\n");
+                    }
+                }
+            }
+            ReadResult::Err(_) => {
+                break;
+            }
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,610 @@
+// Offline evaluation engine for the memlog memory index.
+//
+// It loads the standard L2 Event JSONL, rebuilds an in-memory L1 index with
+// index_add_event, runs every golden query through index_search, and reports
+// Recall@5 / Recall@10 / MRR / nDCG@10 / stale accuracy.
+//
+// Usage:
+//   ae run src/eval.ae
+//   ae run src/eval.ae -- --events eval/sessions/sample_cn_code.jsonl --golden eval/golden.jsonl
+
+use "./types.ae";
+use "./index.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+struct EvalCaseResult {
+    case_id: string,
+    category: string,
+    recall5: f64,
+    recall10: f64,
+    reciprocal_rank: f64,
+    ndcg10: f64,
+    relevant_count: i64,
+    hit_count: i64,
+    forbidden_hits: i64,
+    top1_stale: bool,
+    stale_correct: i64,
+    stale_total: i64,
+}
+
+// Flattened golden case: id lists stay as comma-separated strings so the
+// evaluation loop never moves a vector field out of a borrowed case.
+struct EvalCaseRow {
+    id: string,
+    category: string,
+    query: string,
+    project_root: string,
+    expected_csv: string,
+    forbidden_csv: string,
+}
+
+fn eval_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn eval_json_string(doc: &JsonDoc, key: &string) -> string {
+    let node = json_member(doc, doc.root, key);
+    if node < 0 { return ""; }
+    return json_text(doc, node);
+}
+
+fn eval_json_i64(doc: &JsonDoc, key: &string, fallback: i64) -> i64 {
+    let node = json_member(doc, doc.root, key);
+    if node < 0 { return fallback; }
+    let text = json_number_text(doc, node);
+    if len(text) == 0 { return fallback; }
+    match parse_int(text) {
+        IntResult::Ok(value) => { return value; }
+        IntResult::Err(_) => { return fallback; }
+    }
+    return fallback;
+}
+
+fn eval_json_f64(doc: &JsonDoc, key: &string, fallback: f64) -> f64 {
+    let node = json_member(doc, doc.root, key);
+    if node < 0 { return fallback; }
+    if json_kind(doc, node) != 2 { return fallback; }
+    return json_number(doc, node);
+}
+
+fn eval_json_string_array(doc: &JsonDoc, key: &string) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    let node = json_member(doc, doc.root, key);
+    if node < 0 || json_kind(doc, node) != 4 { return out; }
+    let count = json_count(doc, node);
+    var i = 0;
+    while i < count {
+        let child = json_child(doc, node, i);
+        if child >= 0 && json_kind(doc, child) == 3 {
+            push(out, json_text(doc, child));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn eval_load_events(path: &string) -> Vec[Event] {
+    var events: Vec[Event] = Vec[];
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let raw_lines = lines(text);
+            var line_no = 0;
+            var i = 0;
+            while i < len(raw_lines) {
+                let line = trim(raw_lines[i]);
+                line_no += 1;
+                if len(line) > 0 {
+                    let doc = json_parse(line);
+                    if doc.ok {
+                        push(events, Event {
+                            id: eval_json_string(&doc, "id"),
+                            session_id: eval_json_string(&doc, "session_id"),
+                            project_root: eval_json_string(&doc, "project_root"),
+                            timestamp: eval_json_i64(&doc, "timestamp", 0),
+                            role: eval_json_string(&doc, "role"),
+                            content: eval_json_string(&doc, "content"),
+                            tool_name: eval_json_string(&doc, "tool_name"),
+                            touched_files: eval_json_string(&doc, "touched_files"),
+                            weight: eval_json_f64(&doc, "weight", 1.0),
+                        });
+                    } else {
+                        print("警告: 事件文件第 " + to_string(line_no) + " 行不是合法 JSON，已跳过");
+                    }
+                }
+                i += 1;
+            }
+        }
+        ReadResult::Err(reason) => {
+            print("错误: 无法读取事件文件 " + path + ": " + reason);
+        }
+    }
+    return events;
+}
+
+fn eval_load_cases(path: &string) -> Vec[EvalCaseRow] {
+    var cases: Vec[EvalCaseRow] = Vec[];
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let raw_lines = lines(text);
+            var line_no = 0;
+            var i = 0;
+            while i < len(raw_lines) {
+                let line = trim(raw_lines[i]);
+                line_no += 1;
+                if len(line) > 0 {
+                    let doc = json_parse(line);
+                    if doc.ok {
+                        let expected = eval_json_string_array(&doc, "expected_ids");
+                        let forbidden = eval_json_string_array(&doc, "forbidden_ids");
+                        push(cases, EvalCaseRow {
+                            id: eval_json_string(&doc, "id"),
+                            category: eval_json_string(&doc, "category"),
+                            query: eval_json_string(&doc, "query"),
+                            project_root: eval_json_string(&doc, "project_root"),
+                            expected_csv: join(expected, ","),
+                            forbidden_csv: join(forbidden, ","),
+                        });
+                    } else {
+                        print("警告: 金标文件第 " + to_string(line_no) + " 行不是合法 JSON，已跳过");
+                    }
+                }
+                i += 1;
+            }
+        }
+        ReadResult::Err(reason) => {
+            print("错误: 无法读取金标文件 " + path + ": " + reason);
+        }
+    }
+    return cases;
+}
+
+fn eval_file_list(csv: &string) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    if len(csv) == 0 { return out; }
+    let parts = split(csv, ",");
+    var i = 0;
+    while i < len(parts) {
+        let part = trim(parts[i]);
+        if len(part) > 0 {
+            push(out, eval_copy(part));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn eval_files_overlap(a: &string, b: &string) -> bool {
+    let left = eval_file_list(a);
+    let right = eval_file_list(b);
+    var i = 0;
+    while i < len(left) {
+        var j = 0;
+        while j < len(right) {
+            if left[i] == right[j] { return true; }
+            j += 1;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// A document becomes stale when a later event in the same project touches one
+// of its files again: this is the offline stand-in for shallow-sleep Git
+// stale detection, computed from the standard Event fields only.
+fn eval_compute_stale(events: &Vec[Event]) -> Vec[i64] {
+    var flags: Vec[i64] = Vec[];
+    var i = 0;
+    while i < len(events) {
+        push(flags, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < len(events) {
+        var j = i + 1;
+        while j < len(events) {
+            if flags[i] == 0
+                && events[i].project_root == events[j].project_root
+                && events[j].timestamp > events[i].timestamp
+                && len(events[i].touched_files) > 0
+                && len(events[j].touched_files) > 0 {
+                let a_files = slice(events[i].touched_files, 0, len(events[i].touched_files));
+                let b_files = slice(events[j].touched_files, 0, len(events[j].touched_files));
+                if eval_files_overlap(a_files, b_files) {
+                    flags[i] = 1;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return flags;
+}
+
+fn eval_stale_of(events: &Vec[Event], flags: &Vec[i64], event_id: &string) -> i64 {
+    var i = 0;
+    while i < len(events) {
+        if events[i].id == event_id { return flags[i]; }
+        i += 1;
+    }
+    return 0;
+}
+
+fn eval_max_timestamp(events: &Vec[Event]) -> i64 {
+    var highest = 0;
+    var i = 0;
+    while i < len(events) {
+        if events[i].timestamp > highest { highest = events[i].timestamp; }
+        i += 1;
+    }
+    return highest;
+}
+
+fn eval_contains(ids: &Vec[string], target: &string) -> bool {
+    var i = 0;
+    while i < len(ids) {
+        if ids[i] == target { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn eval_csv_contains(csv: &string, target: &string) -> bool {
+    let ids = eval_file_list(csv);
+    return eval_contains(&ids, target);
+}
+
+fn eval_csv_count(csv: &string) -> i64 {
+    return len(eval_file_list(csv));
+}
+
+// log2(rank + 1) for DCG discounting, written as exact constants for 1..10.
+fn eval_log2_discount(rank: i64) -> f64 {
+    if rank == 1 { return 1.0; }
+    if rank == 2 { return 1.58496250072; }
+    if rank == 3 { return 2.0; }
+    if rank == 4 { return 2.32192809489; }
+    if rank == 5 { return 2.58496250072; }
+    if rank == 6 { return 2.80735492206; }
+    if rank == 7 { return 3.0; }
+    if rank == 8 { return 3.16992500144; }
+    if rank == 9 { return 3.32192809489; }
+    if rank == 10 { return 3.45943161864; }
+    return 10.0;
+}
+
+fn eval_zero_pad(value: i64, width: i64) -> string {
+    var text = to_string(value);
+    while len(text) < width {
+        let grown = "0" + text;
+        text = grown;
+    }
+    return text;
+}
+
+fn eval_fmt_fixed(value: f64, digits: i64) -> string {
+    var scale: i64 = 1;
+    var k = 0;
+    while k < digits {
+        scale = scale * 10;
+        k += 1;
+    }
+    var sign = "";
+    var v = value;
+    if v < 0.0 {
+        sign = "-";
+        v = -v;
+    }
+    let scaled = (v * to_f64(scale) + 0.5) as i64;
+    let whole = scaled / scale;
+    let fraction = scaled % scale;
+    if digits <= 0 { return sign + to_string(whole); }
+    return sign + to_string(whole) + "." + eval_zero_pad(fraction, digits);
+}
+
+fn eval_fmt_pct(value: f64) -> string {
+    return eval_fmt_fixed(value * 100.0, 2) + "%";
+}
+
+fn eval_say(text: &string) {
+    let _a = write_stdout(text);
+    let _b = write_stdout("\n");
+}
+
+fn eval_case_of(
+    case: &EvalCaseRow,
+    idx: &MemoryIndex,
+    events: &Vec[Event],
+    stale_flags: &Vec[i64],
+    now_ts: i64
+) -> EvalCaseResult {
+    let query = slice(case.query, 0, len(case.query));
+    let project = slice(case.project_root, 0, len(case.project_root));
+    let hits = index_search(idx, query, project, "", now_ts, 10);
+    let relevant = eval_csv_count(case.expected_csv);
+    var found5 = 0;
+    var found10 = 0;
+    var reciprocal_rank = 0.0;
+    var dcg = 0.0;
+    var forbidden_hits = 0;
+    var stale_correct = 0;
+    var stale_total = 0;
+    var hi = 0;
+    while hi < len(hits) {
+        let hid = slice(hits[hi].event_id, 0, len(hits[hi].event_id));
+        if eval_csv_contains(case.expected_csv, hid) {
+            if hi < 5 { found5 += 1; }
+            found10 += 1;
+            if reciprocal_rank == 0.0 {
+                reciprocal_rank = 1.0 / to_f64(hi + 1);
+            }
+            if hi < 10 {
+                dcg += 1.0 / eval_log2_discount(hi + 1);
+            }
+        }
+        if eval_csv_contains(case.forbidden_csv, hid) {
+            forbidden_hits += 1;
+        }
+        let truth = eval_stale_of(events, stale_flags, hid);
+        if (hits[hi].stale && truth == 1) || (!hits[hi].stale && truth == 0) {
+            stale_correct += 1;
+        }
+        stale_total += 1;
+        hi += 1;
+    }
+
+    var recall5 = 1.0;
+    var recall10 = 1.0;
+    if relevant > 0 {
+        recall5 = to_f64(found5) / to_f64(relevant);
+        recall10 = to_f64(found10) / to_f64(relevant);
+    }
+
+    var idcg = 0.0;
+    var rank = 1;
+    while rank <= relevant && rank <= 10 {
+        idcg += 1.0 / eval_log2_discount(rank);
+        rank += 1;
+    }
+    var ndcg10 = 0.0;
+    if idcg > 0.0 { ndcg10 = dcg / idcg; }
+
+    var top1_stale = false;
+    if len(hits) > 0 && hits[0].stale { top1_stale = true; }
+
+    return EvalCaseResult {
+        case_id: slice(case.id, 0, len(case.id)),
+        category: slice(case.category, 0, len(case.category)),
+        recall5: recall5,
+        recall10: recall10,
+        reciprocal_rank: reciprocal_rank,
+        ndcg10: ndcg10,
+        relevant_count: relevant,
+        hit_count: len(hits),
+        forbidden_hits: forbidden_hits,
+        top1_stale: top1_stale,
+        stale_correct: stale_correct,
+        stale_total: stale_total,
+    };
+}
+
+fn eval_count_sessions(events: &Vec[Event]) -> i64 {
+    var sessions: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(events) {
+        let sid = slice(events[i].session_id, 0, len(events[i].session_id));
+        var seen = false;
+        var j = 0;
+        while j < len(sessions) {
+            if sessions[j] == sid { seen = true; }
+            j += 1;
+        }
+        if !seen { push(sessions, sid); }
+        i += 1;
+    }
+    return len(sessions);
+}
+
+fn eval_empty_report(total_cases: i64) -> EvalReport {
+    return EvalReport {
+        total_cases: total_cases,
+        recall_at_5: 0.0,
+        recall_at_10: 0.0,
+        mrr: 0.0,
+        ndcg_at_10: 0.0,
+        stale_accuracy: 0.0,
+    };
+}
+
+fn eval_print_case_line(result: &EvalCaseResult) -> () {
+    var top1 = "fresh";
+    if result.top1_stale { top1 = "STALE"; }
+    eval_say(result.case_id
+        + " [" + result.category + "]"
+        + " R@5=" + eval_fmt_fixed(result.recall5, 3)
+        + " R@10=" + eval_fmt_fixed(result.recall10, 3)
+        + " RR=" + eval_fmt_fixed(result.reciprocal_rank, 3)
+        + " nDCG@10=" + eval_fmt_fixed(result.ndcg10, 3)
+        + " hits=" + to_string(result.hit_count) + " expected=" + to_string(result.relevant_count)
+        + " forbidden=" + to_string(result.forbidden_hits)
+        + " top1=" + top1);
+}
+
+fn eval_print_category_summary(results: &Vec[EvalCaseResult]) -> () {
+    var seen: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(results) {
+        let category = slice(results[i].category, 0, len(results[i].category));
+        var already = false;
+        var s = 0;
+        while s < len(seen) {
+            if seen[s] == category { already = true; }
+            s += 1;
+        }
+        if !already {
+            push(seen, eval_copy(category));
+            var count = 0;
+            var sum5 = 0.0;
+            var sum10 = 0.0;
+            var sum_rr = 0.0;
+            var sum_ndcg = 0.0;
+            var j = 0;
+            while j < len(results) {
+                if results[j].category == category {
+                    count += 1;
+                    sum5 += results[j].recall5;
+                    sum10 += results[j].recall10;
+                    sum_rr += results[j].reciprocal_rank;
+                    sum_ndcg += results[j].ndcg10;
+                }
+                j += 1;
+            }
+            if count > 0 {
+                eval_say("  " + category + " (" + to_string(count) + " 例)"
+                    + "  R@5=" + eval_fmt_fixed(sum5 / to_f64(count), 3)
+                    + "  R@10=" + eval_fmt_fixed(sum10 / to_f64(count), 3)
+                    + "  MRR=" + eval_fmt_fixed(sum_rr / to_f64(count), 3)
+                    + "  nDCG@10=" + eval_fmt_fixed(sum_ndcg / to_f64(count), 3));
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Run the complete offline benchmark and print the report.
+pub fn eval_run(events_path: &string, golden_path: &string, requested_now: i64) -> EvalReport {
+    eval_say("");
+    eval_say("============================================================");
+    eval_say(" memlog 离线检索评测 (AE 1.0.2)");
+    eval_say("============================================================");
+    let events = eval_load_events(events_path);
+    let cases = eval_load_cases(golden_path);
+    if len(events) == 0 || len(cases) == 0 {
+        eval_say("错误: 事件或评测用例为空，无法评测。");
+        return eval_empty_report(0);
+    }
+
+    let stale_flags = eval_compute_stale(&events);
+    var stale_count = 0;
+    var si = 0;
+    while si < len(stale_flags) {
+        if stale_flags[si] == 1 { stale_count += 1; }
+        si += 1;
+    }
+
+    var idx = index_new();
+    var ei = 0;
+    while ei < len(events) {
+        let _added = index_add_event(&mut idx, &events[ei], stale_flags[ei] == 1);
+        ei += 1;
+    }
+
+    var now_ts = requested_now;
+    if now_ts <= 0 { now_ts = eval_max_timestamp(&events); }
+
+    eval_say("事件: " + to_string(len(events))
+        + " 条 | 会话: " + to_string(eval_count_sessions(&events))
+        + " 个 | 评测用例: " + to_string(len(cases)) + " 条"
+        + " | stale 事件: " + to_string(stale_count));
+    eval_say("评分: Recall@5 / Recall@10 / MRR / nDCG@10 / Stale Accuracy");
+    eval_say("------------------------------------------------------------");
+
+    var results: Vec[EvalCaseResult] = Vec[];
+    var sum5 = 0.0;
+    var sum10 = 0.0;
+    var sum_rr = 0.0;
+    var sum_ndcg = 0.0;
+    var stale_correct = 0;
+    var stale_total = 0;
+    var forbidden_cases = 0;
+
+    var ci = 0;
+    while ci < len(cases) {
+        let result = eval_case_of(&cases[ci], &idx, &events, &stale_flags, now_ts);
+        eval_print_case_line(&result);
+        push(results, result);
+        sum5 += results[ci].recall5;
+        sum10 += results[ci].recall10;
+        sum_rr += results[ci].reciprocal_rank;
+        sum_ndcg += results[ci].ndcg10;
+        stale_correct += results[ci].stale_correct;
+        stale_total += results[ci].stale_total;
+        if results[ci].forbidden_hits > 0 { forbidden_cases += 1; }
+        ci += 1;
+    }
+
+    let n = len(cases);
+    var recall5 = 0.0;
+    var recall10 = 0.0;
+    var mrr = 0.0;
+    var ndcg = 0.0;
+    if n > 0 {
+        recall5 = sum5 / to_f64(n);
+        recall10 = sum10 / to_f64(n);
+        mrr = sum_rr / to_f64(n);
+        ndcg = sum_ndcg / to_f64(n);
+    }
+    var stale_accuracy = 1.0;
+    if stale_total > 0 {
+        stale_accuracy = to_f64(stale_correct) / to_f64(stale_total);
+    }
+
+    eval_say("------------------------------------------------------------");
+    eval_say(" 汇总");
+    eval_say("  Recall@5      : " + eval_fmt_fixed(recall5, 4));
+    eval_say("  Recall@10     : " + eval_fmt_fixed(recall10, 4));
+    eval_say("  MRR           : " + eval_fmt_fixed(mrr, 4));
+    eval_say("  nDCG@10       : " + eval_fmt_fixed(ndcg, 4));
+    eval_say("  Stale Accuracy (stale_accuracy): " + eval_fmt_pct(stale_accuracy)
+        + "  (" + to_string(stale_correct) + "/" + to_string(stale_total) + " stale 标记正确)");
+    eval_say("  Forbidden 命中 : " + to_string(forbidden_cases) + " / " + to_string(n) + " 例");
+    eval_say("------------------------------------------------------------");
+    eval_say(" 分类汇总");
+    eval_print_category_summary(&results);
+    eval_say("============================================================");
+    eval_say("");
+
+    return EvalReport {
+        total_cases: n,
+        recall_at_5: recall5,
+        recall_at_10: recall10,
+        mrr: mrr,
+        ndcg_at_10: ndcg,
+        stale_accuracy: stale_accuracy,
+    };
+}
+
+fn eval_parse_args() -> i64 {
+    var events_path = "eval/sessions/sample_cn_code.jsonl";
+    var golden_path = "eval/golden.jsonl";
+    var now_ts = 0;
+    let argv = args();
+    var i = 1;
+    while i < len(argv) {
+        if argv[i] == "--events" {
+            if i + 1 < len(argv) { events_path = to_string(argv[i + 1]); i += 2; } else { i += 1; }
+        } else if argv[i] == "--golden" {
+            if i + 1 < len(argv) { golden_path = to_string(argv[i + 1]); i += 2; } else { i += 1; }
+        } else if argv[i] == "--now" {
+            if i + 1 < len(argv) {
+                match parse_int(argv[i + 1]) {
+                    IntResult::Ok(value) => { now_ts = value; }
+                    IntResult::Err(_) => { now_ts = 0; }
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let report = eval_run(events_path, golden_path, now_ts);
+    if report.total_cases > 0 { return 0; }
+    return 1;
+}
+
+fn main() {
+    let status = eval_parse_args();
+    exit(status);
+}
