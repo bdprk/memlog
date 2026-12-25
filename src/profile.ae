@@ -4,6 +4,7 @@ use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/std/fs_atomic.ae";
 use "../../ae/ae/std/std/path.ae";
 use "../../ae/ae/std/std/checksum.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
 
 pub struct ProfilePaths {
     data_dir: string,
@@ -355,7 +356,7 @@ fn profile_summary(text: &string) -> string {
                 s = trim(slice(s, 2, len(s)));
             }
             if len(s) > 64 {
-                s = slice(s, 0, 64);
+                s = truncate_utf8(s, 64);
             }
             return s;
         }
@@ -381,7 +382,7 @@ fn profile_count_lines(text: &string) -> i64 {
 
 fn profile_read_entry(path: &string) -> ProfileIndexEntry {
     var entry = ProfileIndexEntry {
-        name: "",
+        name: name(path),
         path: slice(path, 0, len(path)),
         lines: 0,
         bytes: 0,
@@ -453,11 +454,11 @@ fn profile_render_index(
         }
         var summary = slice(entries[i].summary, 0, len(entries[i].summary));
         if len(summary) > max_summary {
-            summary = slice(summary, 0, max_summary);
+            summary = truncate_utf8(summary, max_summary);
         }
-        var desc = " — " + summary;
-        if len(desc) > max_summary + 3 {
-            desc = slice(desc, 0, max_summary + 3);
+        var desc = "";
+        if len(summary) > 0 {
+            desc = " — " + summary;
         }
         out += "- [" + entries[i].name + "](" + entries[i].path + ")" + desc + "\n";
         i += 1;

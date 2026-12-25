@@ -52,6 +52,43 @@ fn is_cjk_3byte(b0: i64, b1: i64, b2: i64) -> bool {
     return false;
 }
 
+fn split_ascii_ident(buf: &Bytes, start: i64, end: i64) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    let ident_buf = bytes_slice(buf, start, end);
+    let ident_len = bytes_length(&ident_buf);
+    let full_lower = to_lower_ascii_text(bytes_as_text(&ident_buf));
+    push(out, full_lower);
+
+    var seg_start = 0;
+    var si = 1;
+    var split_count = 0;
+    while si < ident_len {
+        let prev = bytes_byte_at(&ident_buf, si - 1);
+        let curr = bytes_byte_at(&ident_buf, si);
+        let boundary = (is_ascii_lower(prev) && is_ascii_upper(curr))
+            || (is_ascii_digit(prev) && (is_ascii_upper(curr) || is_ascii_lower(curr)))
+            || ((is_ascii_upper(prev) || is_ascii_lower(prev)) && is_ascii_digit(curr));
+        if boundary {
+            let part_buf = bytes_slice(&ident_buf, seg_start, si);
+            let part = to_lower_ascii_text(bytes_as_text(&part_buf));
+            if len(part) >= 2 {
+                push(out, part);
+                split_count += 1;
+            }
+            seg_start = si;
+        }
+        si += 1;
+    }
+    if split_count > 0 && seg_start < ident_len {
+        let tail_buf = bytes_slice(&ident_buf, seg_start, ident_len);
+        let tail = to_lower_ascii_text(bytes_as_text(&tail_buf));
+        if len(tail) >= 2 {
+            push(out, tail);
+        }
+    }
+    return out;
+}
+
 pub fn tokenize_text(text: string) -> Vec[string] {
     var tokens: Vec[string] = Vec[];
     let buf = bytes_from_text(text);
@@ -93,37 +130,11 @@ pub fn tokenize_text(text: string) -> Vec[string] {
             i += 1;
         } else {
             if has_ascii {
-                let ident_buf = bytes_slice(&buf, ascii_start, i);
-                let ident_len = bytes_length(&ident_buf);
-                let full_lower = to_lower_ascii_text(bytes_as_text(&ident_buf));
-                push(tokens, full_lower);
-
-                var seg_start = 0;
-                var si = 1;
-                var split_count = 0;
-                while si < ident_len {
-                    let prev = bytes_byte_at(&ident_buf, si - 1);
-                    let curr = bytes_byte_at(&ident_buf, si);
-                    let boundary = (is_ascii_lower(prev) && is_ascii_upper(curr))
-                        || (is_ascii_digit(prev) && (is_ascii_upper(curr) || is_ascii_lower(curr)))
-                        || ((is_ascii_upper(prev) || is_ascii_lower(prev)) && is_ascii_digit(curr));
-                    if boundary {
-                        let part_buf = bytes_slice(&ident_buf, seg_start, si);
-                        let part = to_lower_ascii_text(bytes_as_text(&part_buf));
-                        if len(part) >= 2 {
-                            push(tokens, part);
-                            split_count += 1;
-                        }
-                        seg_start = si;
-                    }
-                    si += 1;
-                }
-                if split_count > 0 && seg_start < ident_len {
-                    let tail_buf = bytes_slice(&ident_buf, seg_start, ident_len);
-                    let tail = to_lower_ascii_text(bytes_as_text(&tail_buf));
-                    if len(tail) >= 2 {
-                        push(tokens, tail);
-                    }
+                let parts = split_ascii_ident(&buf, ascii_start, i);
+                var pi = 0;
+                while pi < len(parts) {
+                    push(tokens, slice(parts[pi], 0, len(parts[pi])));
+                    pi += 1;
                 }
                 has_ascii = false;
             }
@@ -166,9 +177,12 @@ pub fn tokenize_text(text: string) -> Vec[string] {
     }
 
     if has_ascii {
-        let ident_buf = bytes_slice(&buf, ascii_start, n);
-        let full_lower = to_lower_ascii_text(bytes_as_text(&ident_buf));
-        push(tokens, full_lower);
+        let parts = split_ascii_ident(&buf, ascii_start, n);
+        var pi = 0;
+        while pi < len(parts) {
+            push(tokens, slice(parts[pi], 0, len(parts[pi])));
+            pi += 1;
+        }
     }
 
     let cn_end = len(cjk_run);

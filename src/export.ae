@@ -221,7 +221,11 @@ fn exp_write_profiles(
                     fm += "\n";
                 }
                 fm += "\n## Cross References\n\n";
-                fm += "- [Memory Index](../INDEX.md)\n";
+                if in_projects {
+                    fm += "- [Memory Index](../../INDEX.md)\n";
+                } else {
+                    fm += "- [Memory Index](../INDEX.md)\n";
+                }
                 match exp_write_file(dest, fm) {
                     Result::Ok(_) => {}
                     Result::Err(reason) => {

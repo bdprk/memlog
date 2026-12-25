@@ -169,43 +169,31 @@ pub fn collect_status(data_dir: &string, project_root: &string, max_lines: i64) 
 
     var stale_count = 0;
     var unindexed = 0;
-    var events_stale_flags: Map[string, i64] = map_new();
-    let stored_stale_marks = shallow_sleep(&events, project_root);
+    var unindexed_events: Vec[Event] = Vec[];
     i = 0;
-    while i < len(stored_stale_marks) {
-        if stored_stale_marks[i].stale {
-            events_stale_flags[stored_stale_marks[i].event_id] = 1;
-        } else {
-            events_stale_flags[stored_stale_marks[i].event_id] = 0;
+    while i < len(events) {
+        match map_get(stale_table, events[i].id) {
+            IntResult::Ok(value) => {
+                if value != 0 {
+                    stale_count += 1;
+                }
+            }
+            IntResult::Err(_) => {
+                unindexed += 1;
+                push(unindexed_events, copy_event(&events[i]));
+            }
         }
         i += 1;
     }
-    i = 0;
-    while i < len(events) {
-        var is_stale = 0;
-        var is_indexed = false;
-        match map_get(stale_table, events[i].id) {
-            IntResult::Ok(value) => {
-                is_indexed = true;
-                if value != 0 {
-                    is_stale = 1;
-                }
+    if unindexed > 0 {
+        let stored_stale_marks = shallow_sleep(&unindexed_events, project_root);
+        i = 0;
+        while i < len(stored_stale_marks) {
+            if stored_stale_marks[i].stale {
+                stale_count += 1;
             }
-            IntResult::Err(_) => {}
+            i += 1;
         }
-        if !is_indexed {
-            match map_get(events_stale_flags, events[i].id) {
-                IntResult::Ok(value) => { is_stale = value; }
-                IntResult::Err(_) => {}
-            }
-        }
-        if is_stale != 0 {
-            stale_count += 1;
-        }
-        if !is_indexed {
-            unindexed += 1;
-        }
-        i += 1;
     }
     var stale_ratio = 0.0;
     if event_count > 0 {

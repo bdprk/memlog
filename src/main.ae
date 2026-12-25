@@ -577,7 +577,7 @@ fn main_cmd_setup(argv: &Vec[string], ci: i64) -> () {
     }
 }
 
-fn main_cmd_export(argv: &Vec[string], data_dir: &string) -> () {
+fn main_cmd_export(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
     var format = flag_value_or(argv, "--format", "okf");
     if format != "okf" {
         let _err = write_stderr("memlog export: unsupported --format '" + format + "' (only okf is supported)\n");
@@ -585,7 +585,7 @@ fn main_cmd_export(argv: &Vec[string], data_dir: &string) -> () {
     }
     var out_dir = flag_value_or(argv, "--out", "");
     if len(out_dir) == 0 {
-        let pos = main_collect_positionals(argv, 0);
+        let pos = main_collect_positionals(argv, ci + 1);
         var i = 0;
         while i < len(pos) {
             if pos[i] != "okf" {
@@ -679,7 +679,6 @@ fn main_cmd_eval(argv: &Vec[string], data_dir: &string) -> () {
         has_regression = regression.has_regression;
         if has_regression {
             let reg_full = eval_regression_json(&regression);
-            let prefix = "{\"has_regression\":true,\"regressions\":";
             regressions_json = main_owned(reg_full);
             regressions_text = eval_regression_text(&regression);
         }
@@ -863,7 +862,7 @@ fn main() {
         return;
     }
     if cmd == "export" {
-        main_cmd_export(&argv, data_dir);
+        main_cmd_export(&argv, ci, data_dir);
         return;
     }
     if cmd == "eval" {
