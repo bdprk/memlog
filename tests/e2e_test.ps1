@@ -1,0 +1,811 @@
+#Requires -Version 7.0
+param(
+    [string]$AeCompiler = 'D:\DevTools\ae-target\release\ae.exe',
+    [switch]$SkipBuild
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$MemlogExe = Join-Path $RepoRoot 'memlog.exe'
+
+if (-not $SkipBuild) {
+    Write-Host "==> Building memlog.exe with $AeCompiler"
+    Push-Location $RepoRoot
+    try {
+        if (Test-Path -LiteralPath $MemlogExe) {
+            [System.IO.File]::Delete($MemlogExe)
+        }
+        & $AeCompiler build src\main.ae -o memlog.exe
+        if ($LASTEXITCODE -ne 0) {
+            throw "ae build failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+if (-not (Test-Path -LiteralPath $MemlogExe)) {
+    throw "memlog.exe not found at $MemlogExe"
+}
+
+$script:PassCount = 0
+$script:StepCount = 0
+
+function Assert-True([bool]$Condition, [string]$Message) {
+    if (-not $Condition) {
+        throw "ASSERT FAILED: $Message"
+    }
+    $script:PassCount++
+}
+
+function Assert-Contains([string]$Haystack, [string]$Needle, [string]$Message) {
+    Assert-True ($Haystack.Contains($Needle)) "$Message (missing '$Needle')"
+}
+
+function Invoke-NativeCapture {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory = $RepoRoot
+    )
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    foreach ($a in $Arguments) { $null = $psi.ArgumentList.Add($a) }
+    $psi.WorkingDirectory = $WorkingDirectory
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+        $null = $proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        return [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Invoke-Memlog {
+    param(
+        [string[]]$Arguments,
+        [string]$DataDir = '',
+        [switch]$AllowFailure
+    )
+    $allArgs = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in $Arguments) { $allArgs.Add($a) }
+    if ($DataDir -ne '') {
+        $allArgs.Add('--data-dir')
+        $allArgs.Add($DataDir)
+    }
+    $result = Invoke-NativeCapture -FilePath $MemlogExe -Arguments $allArgs.ToArray()
+    if (-not $AllowFailure -and $result.ExitCode -ne 0) {
+        throw "memlog $($Arguments -join ' ') failed (exit=$($result.ExitCode)):`nSTDOUT: $($result.StdOut)`nSTDERR: $($result.StdErr)"
+    }
+    return $result
+}
+
+function Get-L2Snapshot([string]$DataDir) {
+    $p = Join-Path $DataDir 'l2\events.jsonl'
+    if (-not (Test-Path -LiteralPath $p)) { return '' }
+    return [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
+}
+
+function Assert-L2AppendOnly([string]$Before, [string]$After, [string]$Context) {
+    Assert-True ($After.StartsWith($Before, [System.StringComparison]::Ordinal)) "L2 events.jsonl must remain append-only ($Context)"
+}
+
+function Get-Sha256OfFile([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        $null = New-Item -ItemType Directory -Path $dir -Force
+    }
+    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Add-Utf8NoBom([string]$Path, [string]$Content) {
+    [System.IO.File]::AppendAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+}
+
+function ConvertFrom-MemlogJson([string]$Text, [string]$Context) {
+    $trimmed = $Text.Trim()
+    try {
+        return $trimmed | ConvertFrom-Json -Depth 50 -ErrorAction Stop
+    } catch {
+        throw "Invalid JSON from $Context`: $trimmed`nError: $($_.Exception.Message)"
+    }
+}
+
+$script:TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('memlog-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 10))
+$null = New-Item -ItemType Directory -Path $script:TempRoot -Force
+$McpProc = $null
+
+function Read-McpLine([System.Diagnostics.Process]$Proc, [int]$TimeoutMs = 10000) {
+    $task = $Proc.StandardOutput.ReadLineAsync()
+    if (-not $task.Wait($TimeoutMs)) {
+        throw "Timed out waiting for MCP stdout line after ${TimeoutMs}ms"
+    }
+    return $task.GetAwaiter().GetResult()
+}
+
+function Send-McpLine([System.Diagnostics.Process]$Proc, [string]$Line) {
+    $Proc.StandardInput.WriteLine($Line)
+    $Proc.StandardInput.Flush()
+}
+
+try {
+    $DataDir = Join-Path $script:TempRoot 'main_data'
+    $RepoA = Join-Path $script:TempRoot 'repo_alpha'
+    $RepoB = Join-Path $script:TempRoot 'repo_beta'
+    $null = New-Item -ItemType Directory -Path $RepoA, $RepoB -Force
+    Write-Utf8NoBom (Join-Path $RepoA 'src\engine.rs') "pub fn engine_entry() -> u32 { 42 }`n"
+    Write-Utf8NoBom (Join-Path $RepoB 'src\other.rs') "pub fn other_entry() {}`n"
+
+    # 1. init
+    $script:StepCount++
+    $r = Invoke-Memlog -Arguments @('init') -DataDir $DataDir
+    Assert-Contains $r.StdOut 'memlog initialized' 'init prints confirmation'
+    foreach ($rel in @('l0\global.md', 'l0\projects', 'l1', 'l2\events.jsonl', 'l2\offsets.json')) {
+        Assert-True (Test-Path -LiteralPath (Join-Path $DataDir $rel)) "init creates $rel"
+    }
+
+    # 2. profile
+    $script:StepCount++
+    $globalProfile = "# Global Profile`n- local-first append-only L2 memory rule`n- Prefer memory_search before guessing past decisions.`n"
+    $null = Invoke-Memlog -Arguments @('profile', 'update', '--project-root', '', '--content', $globalProfile) -DataDir $DataDir
+    $r = Invoke-Memlog -Arguments @('profile', 'get', '--project-root', '') -DataDir $DataDir
+    Assert-Contains $r.StdOut 'local-first append-only L2 memory rule' 'profile get global'
+    $projProfile = "# Project Alpha Constraints`n- Use quasarProfileConstraintAlpha in all migrations`n"
+    $null = Invoke-Memlog -Arguments @('profile', 'update', '--project-root', $RepoA, '--content', $projProfile) -DataDir $DataDir
+    $r = Invoke-Memlog -Arguments @('profile', 'get', '--project-root', $RepoA) -DataDir $DataDir
+    Assert-Contains $r.StdOut 'quasarProfileConstraintAlpha' 'project profile content'
+    Assert-Contains $r.StdOut 'local-first append-only' 'profile get combines global and project'
+
+    # 3. record & L2 append-only invariant
+    $script:StepCount++
+    $l2Before = Get-L2Snapshot $DataDir
+    $r = Invoke-Memlog -Arguments @('record', '--content', 'quasarDecisionAlpha adopt append-only event sourcing for durable memory', '--project-root', $RepoA, '--session', 'sess_rec_1', '--touched-files', 'src/engine.rs', '--role', 'decision') -DataDir $DataDir
+    $evt1 = $r.StdOut.Trim()
+    Assert-True ($evt1.StartsWith('evt_')) 'record returns event id'
+    Assert-L2AppendOnly $l2Before (Get-L2Snapshot $DataDir) 'after first record'
+    $l2Before2 = Get-L2Snapshot $DataDir
+    $r = Invoke-Memlog -Arguments @('record', 'quasarDecisionBeta choose BM25 ranking without lossy summaries', '--project-root', $RepoA, '--session', 'sess_rec_1', '--touched-files', 'src/engine.rs', '--role', 'decision') -DataDir $DataDir
+    $evt2 = $r.StdOut.Trim()
+    $r = Invoke-Memlog -Arguments @('record', '--content', 'quasarContextTurn surrounding context sentence for read window', '--project-root', $RepoA, '--session', 'sess_rec_1', '--role', 'user', '--weight', '1.0') -DataDir $DataDir
+    $evt3 = $r.StdOut.Trim()
+    Assert-L2AppendOnly $l2Before2 (Get-L2Snapshot $DataDir) 'after multiple records'
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'zzqvthmarker isolated project decision', '--project-root', $RepoB, '--session', 'sess_other_1') -DataDir $DataDir
+
+    # 4. search & read
+    $script:StepCount++
+    $r = Invoke-Memlog -Arguments @('search', 'quasarDecisionAlpha', '--json') -DataDir $DataDir
+    $hits = @(ConvertFrom-MemlogJson $r.StdOut 'search --json')
+    Assert-True ($hits.Count -ge 1) 'search finds recorded decision'
+    Assert-True ($hits[0].PSObject.Properties.Name -contains 'age_days') 'search hit includes age_days'
+    Assert-True ($hits[0].PSObject.Properties.Name -contains 'stale') 'search hit includes stale'
+    Assert-True ($hits[0].PSObject.Properties.Name -contains 'stale_hint') 'search hit includes stale_hint'
+    $r = Invoke-Memlog -Arguments @('search', 'zzqvthmarker', '--project-root', $RepoA, '--json') -DataDir $DataDir
+    $hitsFiltered = @(ConvertFrom-MemlogJson $r.StdOut 'search --project-root')
+    Assert-True ($hitsFiltered.Count -eq 0) 'project_root filter isolates projects'
+    $r = Invoke-Memlog -Arguments @('read', '--event', $evt2, '--session', 'sess_rec_1', '--before', '1', '--after', '1', '--max-bytes', '8192') -DataDir $DataDir
+    Assert-Contains $r.StdOut 'quasarDecisionAlpha' 'read context includes preceding event'
+    Assert-Contains $r.StdOut 'quasarDecisionBeta' 'read context includes anchor event'
+    Assert-Contains $r.StdOut 'quasarContextTurn' 'read context includes following event'
+    $r = Invoke-Memlog -Arguments @('read', '--event', $evt2, '--session', 'sess_rec_1', '--before', '2', '--after', '2', '--max-bytes', '40') -DataDir $DataDir
+    Assert-True ($r.StdOut.Length -le 80) 'read context respects small byte budget'
+
+    # 5. ingest: pi / claude / codex explicit formats + auto + directory + incremental resume
+    $script:StepCount++
+    $fixtures = Join-Path $script:TempRoot 'fixtures'
+    $piFile = Join-Path $fixtures 'pi\pi_session.jsonl'
+    $claudeFile = Join-Path $fixtures 'claude\claude_session.jsonl'
+    $codexFile = Join-Path $fixtures 'codex\codex_session.jsonl'
+
+    $piLines = @(
+        (@{ type = 'session'; id = 'pi_sess_e2e'; cwd = $RepoA; timestamp = 1766000000 } | ConvertTo-Json -Compress),
+        (@{ type = 'message'; id = 'pim_1'; timestamp = 1766000010; message = @{ role = 'user'; content = @(@{ type = 'text'; text = 'piMemorySignal delta-nine session design' }) } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ type = 'message'; id = 'pim_2'; timestamp = 1766000020; message = @{ role = 'assistant'; content = @(@{ type = 'toolCall'; id = 'pi_tc_1'; name = 'read'; arguments = @{ path = 'src/engine.rs' } }) } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ type = 'message'; id = 'pim_3'; timestamp = 1766000030; message = @{ role = 'toolResult'; toolCallId = 'pi_tc_1'; content = @(@{ type = 'text'; text = 'piToolOutputSignal engine source content' }) } } | ConvertTo-Json -Compress -Depth 10)
+    ) -join "`n"
+    Write-Utf8NoBom $piFile ($piLines + "`n")
+
+    $claudeLines = @(
+        (@{ type = 'user'; sessionId = 'claude_sess_e2e'; cwd = $RepoA; uuid = 'cl_u_1'; timestamp = '2026-12-20T10:00:00.000Z'; message = @{ role = 'user'; content = 'claudeMemorySignal beta-seven migration plan' } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ type = 'assistant'; sessionId = 'claude_sess_e2e'; cwd = $RepoA; uuid = 'cl_a_1'; timestamp = '2026-12-20T10:00:05.000Z'; message = @{ role = 'assistant'; content = @(@{ type = 'text'; text = 'claudeMemoryReply 采用增量索引方案' }, @{ type = 'tool_use'; id = 'toolu_e2e_1'; name = 'Read'; input = @{ file_path = 'src/engine.rs' } }) } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ type = 'user'; sessionId = 'claude_sess_e2e'; cwd = $RepoA; uuid = 'cl_u_2'; timestamp = '2026-12-20T10:00:08.000Z'; message = @{ role = 'user'; content = @(@{ type = 'tool_result'; tool_use_id = 'toolu_e2e_1'; content = 'claudeToolResultSignal src/engine.rs content' }) } } | ConvertTo-Json -Compress -Depth 10)
+    ) -join "`n"
+    Write-Utf8NoBom $claudeFile ($claudeLines + "`n")
+
+    $codexLines = @(
+        (@{ timestamp = '2026-12-21T09:00:00.000Z'; type = 'session_meta'; payload = @{ id = 'codex_sess_e2e'; session_id = 'codex_sess_e2e'; cwd = $RepoA } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ timestamp = '2026-12-21T09:00:01.000Z'; type = 'response_item'; payload = @{ type = 'message'; id = 'cx_m1'; role = 'user'; content = @(@{ type = 'input_text'; text = 'codexMemorySignal gamma-four persistence decision' }) } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ timestamp = '2026-12-21T09:00:03.000Z'; type = 'response_item'; payload = @{ type = 'function_call'; name = 'Read'; call_id = 'cx_call_1'; arguments = (@{ file_path = 'src/engine.rs' } | ConvertTo-Json -Compress) } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ timestamp = '2026-12-21T09:00:04.000Z'; type = 'response_item'; payload = @{ type = 'function_call_output'; call_id = 'cx_call_1'; output = 'codexToolOutputSignal function output body' } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ timestamp = '2026-12-21T09:00:06.000Z'; type = 'response_item'; payload = @{ type = 'message'; id = 'cx_m2'; role = 'assistant'; content = @(@{ type = 'output_text'; text = 'codexAssistantSignal gamma-four completed' }) } } | ConvertTo-Json -Compress -Depth 10),
+        (@{ timestamp = '2026-12-21T09:00:07.000Z'; type = 'event_msg'; payload = @{ type = 'token_count'; info = @{} } } | ConvertTo-Json -Compress -Depth 10)
+    ) -join "`n"
+    Write-Utf8NoBom $codexFile ($codexLines + "`n")
+
+    foreach ($case in @(
+        @{ fmt = 'pi'; file = $piFile; signal = 'piMemorySignal' },
+        @{ fmt = 'claude'; file = $claudeFile; signal = 'claudeMemorySignal' },
+        @{ fmt = 'codex'; file = $codexFile; signal = 'codexMemorySignal' }
+    )) {
+        $d = Join-Path $script:TempRoot ("ingest_" + $case.fmt)
+        $null = Invoke-Memlog -Arguments @('init') -DataDir $d
+        $r = Invoke-Memlog -Arguments @('ingest', '--source', $case.file, '--format', $case.fmt, '--project-root', $RepoA) -DataDir $d
+        Assert-True ($r.StdOut -match 'ingested ([1-9]\d*) event') "explicit ingest --format $($case.fmt) imports events: $($r.StdOut.Trim())"
+        $snap1 = Get-L2Snapshot $d
+        Assert-True ($snap1.Length -gt 0) "L2 non-empty after $($case.fmt) ingest"
+        $r = Invoke-Memlog -Arguments @('search', $case.signal, '--json') -DataDir $d
+        $sHits = @(ConvertFrom-MemlogJson $r.StdOut "search after $($case.fmt) ingest")
+        Assert-True ($sHits.Count -ge 1) "search finds $($case.signal)"
+        $toolSignal = if ($case.fmt -eq 'pi') { 'piToolOutputSignal' } elseif ($case.fmt -eq 'claude') { 'claudeToolResultSignal' } else { 'codexToolOutputSignal' }
+        $r = Invoke-Memlog -Arguments @('search', $toolSignal, '--json') -DataDir $d
+        $toolHits = @(ConvertFrom-MemlogJson $r.StdOut "tool output search after $($case.fmt) ingest")
+        Assert-True ($toolHits.Count -ge 1) "search finds $toolSignal"
+        Assert-Contains $toolHits[0].touched_files 'src/engine.rs' "$($case.fmt) tool event retains touched file path"
+        $r = Invoke-Memlog -Arguments @('ingest', '--source', $case.file, '--format', $case.fmt) -DataDir $d
+        Assert-Contains $r.StdOut 'ingested 0 event(s)' "second ingest of $($case.fmt) is incremental no-op"
+        Assert-True ((Get-L2Snapshot $d).Length -eq $snap1.Length) "L2 unchanged on repeat $($case.fmt) ingest"
+        $offsets = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText((Join-Path $d 'l2\offsets.json'))) 'offsets.json'
+        Assert-True (@($offsets.PSObject.Properties).Count -ge 1) 'offsets.json records consumed source bytes'
+    }
+
+    $autoDir = Join-Path $script:TempRoot 'ingest_auto'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $autoDir
+    foreach ($item in @(
+        @{ file = $piFile; fmt = 'pi'; text = 'piMemorySignalIncremental auto appended line' },
+        @{ file = $claudeFile; fmt = 'claude'; text = 'claudeMemorySignalIncremental auto appended line' },
+        @{ file = $codexFile; fmt = 'codex'; text = 'codexMemorySignalIncremental auto appended line' }
+    )) {
+        $r = Invoke-Memlog -Arguments @('ingest', '--source', $item.file, '--format', 'auto') -DataDir $autoDir
+        Assert-True ($r.StdOut -match 'ingested ([1-9]\d*) event') "auto ingest detects $($item.fmt)"
+        $before = Get-L2Snapshot $autoDir
+        if ($item.fmt -eq 'pi') {
+            $line = @{ type = 'message'; id = 'pim_auto_2'; timestamp = 1766000099; message = @{ role = 'user'; content = @(@{ type = 'text'; text = $item.text }) } } | ConvertTo-Json -Compress -Depth 10
+            $half = $line.Substring(0, [Math]::Floor($line.Length / 2))
+            Add-Utf8NoBom $item.file $half
+            $null = Invoke-Memlog -Arguments @('ingest', '--source', $item.file, '--format', 'auto') -DataDir $autoDir
+            Add-Utf8NoBom $item.file ($line.Substring($half.Length) + "`n")
+            $null = Invoke-Memlog -Arguments @('ingest', '--source', $item.file, '--format', 'auto') -DataDir $autoDir
+        } elseif ($item.fmt -eq 'claude') {
+            $line = @{ type = 'user'; sessionId = 'claude_sess_e2e'; cwd = $RepoA; uuid = 'cl_auto_2'; timestamp = '2026-12-20T11:00:00.000Z'; message = @{ role = 'user'; content = $item.text } } | ConvertTo-Json -Compress -Depth 10
+            Add-Utf8NoBom $item.file ($line + "`n")
+            $null = Invoke-Memlog -Arguments @('ingest', '--source', $item.file, '--format', 'auto') -DataDir $autoDir
+        } else {
+            $line = @{ timestamp = '2026-12-21T10:00:00.000Z'; type = 'response_item'; payload = @{ type = 'message'; id = 'cx_auto_2'; role = 'user'; content = @(@{ type = 'input_text'; text = $item.text }) } } | ConvertTo-Json -Compress -Depth 10
+            Add-Utf8NoBom $item.file ($line + "`n")
+            $null = Invoke-Memlog -Arguments @('ingest', '--source', $item.file, '--format', 'auto') -DataDir $autoDir
+        }
+        Assert-L2AppendOnly $before (Get-L2Snapshot $autoDir) "incremental ingest $($item.fmt)"
+        $r = Invoke-Memlog -Arguments @('search', $item.text.Split(' ')[0], '--json') -DataDir $autoDir
+        $incHits = @(ConvertFrom-MemlogJson $r.StdOut "incremental search $($item.fmt)")
+        Assert-True ($incHits.Count -ge 1) "incremental ingest imports appended message for $($item.fmt)"
+    }
+
+    $dirRoot = Join-Path $script:TempRoot 'dir_ingest_root'
+    $null = New-Item -ItemType Directory -Path (Join-Path $dirRoot 'sub\deep') -Force
+    Copy-Item -LiteralPath $piFile -Destination (Join-Path $dirRoot 'a_pi.jsonl')
+    Copy-Item -LiteralPath $claudeFile -Destination (Join-Path $dirRoot 'sub\b_claude.jsonl')
+    Copy-Item -LiteralPath $codexFile -Destination (Join-Path $dirRoot 'sub\deep\c_codex.jsonl')
+    $dirData = Join-Path $script:TempRoot 'dir_ingest_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $dirData
+    $r = Invoke-Memlog -Arguments @('ingest', '--source', $dirRoot) -DataDir $dirData
+    Assert-True ($r.StdOut -match 'ingested ([3-9]|\d{2,}) event') "directory auto ingest scans recursively: $($r.StdOut.Trim())"
+    foreach ($sig in @('piMemorySignal', 'claudeMemorySignal', 'codexMemorySignal')) {
+        $sr = Invoke-Memlog -Arguments @('search', $sig, '--json') -DataDir $dirData
+        Assert-True (@(ConvertFrom-MemlogJson $sr.StdOut 'dir search').Count -ge 1) "directory ingest indexed $sig"
+    }
+    $badFmt = Invoke-Memlog -Arguments @('ingest', '--source', $piFile, '--format', 'unknownfmt') -DataDir $dirData -AllowFailure
+    Assert-True ($badFmt.ExitCode -ne 0) 'invalid ingest --format rejected with non-zero exit'
+
+    $null = Invoke-Memlog -Arguments @('ingest', '--source', $fixtures, '--format', 'auto') -DataDir $DataDir
+    $null = Invoke-Memlog -Arguments @('ingest', '--source', $fixtures, '--format', 'auto') -DataDir $DataDir
+
+    # 6. sleep shallow / deep / auto + git stale + lock
+    $script:StepCount++
+    $gitRepo = Join-Path $script:TempRoot 'git_project'
+    $null = New-Item -ItemType Directory -Path $gitRepo -Force
+    $null = Invoke-NativeCapture 'git' @('init') $gitRepo
+    $null = Invoke-NativeCapture 'git' @('config', 'user.email', 'e2e@example.local') $gitRepo
+    $null = Invoke-NativeCapture 'git' @('config', 'user.name', 'E2E Tester') $gitRepo
+    Write-Utf8NoBom (Join-Path $gitRepo 'tracked.rs') "pub fn tracked_value() -> i32 { 1 }`n"
+    $null = Invoke-NativeCapture 'git' @('add', 'tracked.rs') $gitRepo
+    $gitCommit = Invoke-NativeCapture 'git' @('commit', '-m', 'initial') $gitRepo
+    Assert-True ($gitCommit.ExitCode -eq 0) 'git repo initialized with commit'
+
+    $r = Invoke-Memlog -Arguments @('record', '--content', 'gitStaleCanary rust function tracked_value initial implementation', '--project-root', $gitRepo, '--session', 'git_sess_1', '--touched-files', 'tracked.rs', '--role', 'decision') -DataDir $DataDir
+    $gitEvtId = $r.StdOut.Trim()
+    Write-Utf8NoBom (Join-Path $gitRepo 'tracked.rs') "pub fn tracked_value() -> i32 { 2 } // modified after record`n"
+
+    $l2HashBeforeSleep = Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')
+    $r = Invoke-Memlog -Arguments @('sleep', '--mode', 'shallow') -DataDir $DataDir
+    Assert-Contains $r.StdOut 'shallow sleep' 'sleep shallow runs'
+    Assert-True (Test-Path -LiteralPath (Join-Path $DataDir 'l1\index.dat')) 'shallow sleep writes L1 index.dat'
+    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')) -eq $l2HashBeforeSleep) 'shallow sleep never modifies L2'
+
+    $r = Invoke-Memlog -Arguments @('search', 'gitStaleCanary', '--json') -DataDir $DataDir
+    $gitHits = @(ConvertFrom-MemlogJson $r.StdOut 'stale search')
+    $gitHit = $gitHits | Where-Object { $_.event_id -eq $gitEvtId } | Select-Object -First 1
+    Assert-True ($null -ne $gitHit) 'git stale event found in search'
+    Assert-True ($gitHit.stale -eq $true) 'modified git touched file marks event stale=true'
+    Assert-Contains $gitHit.stale_hint 'stale' 'stale_hint gives warning text for stale hit'
+
+    $globalL0Path = Join-Path $DataDir 'l0\global.md'
+    $savedGlobalL0 = [System.IO.File]::ReadAllText($globalL0Path)
+    $fatLines = @('# Overgrown Global Profile', '- Use consistent naming across modules.', '- Use consistent naming across modules.')
+    for ($k = 4; $k -le 210; $k++) { $fatLines += "- custom rule number $k describing project convention $k" }
+    Write-Utf8NoBom $globalL0Path (($fatLines -join "`n") + "`n")
+    $r = Invoke-Memlog -Arguments @('sleep', '--deep') -DataDir $DataDir
+    Assert-Contains $r.StdOut 'deep sleep' 'sleep --deep runs'
+    Assert-True ($r.StdOut -match 'over_budget_files=[1-9]' -or $r.StdOut -match 'l0-warning') 'deep sleep reports L0 budget warning'
+    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')) -eq $l2HashBeforeSleep) 'deep sleep never modifies L2'
+
+    $r = Invoke-Memlog -Arguments @('doctor', '--json') -DataDir $DataDir
+    $docJson = ConvertFrom-MemlogJson $r.StdOut 'doctor --json with fat L0'
+    Assert-True ($docJson.l0.over_budget_files -ge 1) 'doctor detects L0 over 200 lines'
+    Assert-True ($docJson.warnings.Count -ge 1) 'doctor emits warnings for overgrown L0'
+    Write-Utf8NoBom $globalL0Path $savedGlobalL0
+
+    $autoSleepDir = Join-Path $script:TempRoot 'auto_sleep_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $autoSleepDir
+    $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
+    $autoJson = ConvertFrom-MemlogJson $r.StdOut 'empty auto sleep'
+    Assert-True ($autoJson.executed -eq $false -and $autoJson.skipped -eq $true) 'auto sleep skips when L2 has no events'
+
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'auto sleep trigger session one', '--project-root', $RepoA, '--session', 'auto_s1') -DataDir $autoSleepDir
+    $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
+    $autoJson = ConvertFrom-MemlogJson $r.StdOut 'first auto sleep'
+    Assert-True ($autoJson.executed -eq $true) 'auto sleep executes shallow when new events exist'
+    Assert-True (Test-Path -LiteralPath (Join-Path $autoSleepDir 'l1\sleep_state.json')) 'sleep_state.json created'
+    $state = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText((Join-Path $autoSleepDir 'l1\sleep_state.json'))) 'sleep_state.json'
+    Assert-True ($state.last_shallow_ts -gt 0) 'sleep_state.json records last_shallow_ts'
+    Assert-True ($state.last_event_count -ge 1) 'sleep_state.json records last_event_count'
+
+    $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
+    $autoJson2 = ConvertFrom-MemlogJson $r.StdOut 'second auto sleep'
+    Assert-True ($autoJson2.executed -eq $false -and $autoJson2.skipped -eq $true) 'auto sleep skips when gates not met'
+
+    $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Write-Utf8NoBom (Join-Path $autoSleepDir 'l1\sleep.lock') (@{ timestamp = $nowSec; token = 'external-test-lock' } | ConvertTo-Json -Compress)
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'event while lock test running', '--project-root', $RepoA, '--session', 'auto_s2') -DataDir $autoSleepDir
+    $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
+    $lockJson = ConvertFrom-MemlogJson $r.StdOut 'locked auto sleep'
+    Assert-True ($lockJson.executed -eq $false -and $lockJson.skipped -eq $true) 'fresh sleep.lock causes auto sleep to skip safely'
+
+    Write-Utf8NoBom (Join-Path $autoSleepDir 'l1\sleep.lock') (@{ timestamp = ($nowSec - 3600); token = 'deadlock-old' } | ConvertTo-Json -Compress)
+    $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
+    $recoveredJson = ConvertFrom-MemlogJson $r.StdOut 'stale lock recovery auto sleep'
+    Assert-True ($recoveredJson.executed -eq $true) 'stale sleep.lock older than 600s is auto-recovered'
+
+    foreach ($s in @('auto_s3', 'auto_s4', 'auto_s5')) {
+        $null = Invoke-Memlog -Arguments @('record', '--content', "extra session $s content for deep gate", '--project-root', $RepoA, '--session', $s) -DataDir $autoSleepDir
+    }
+    $statePath = Join-Path $autoSleepDir 'l1\sleep_state.json'
+    $stateObj = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($statePath)) 'state before deep gate'
+    $stateObj.last_deep_ts = $nowSec - 100000
+    Write-Utf8NoBom $statePath ($stateObj | ConvertTo-Json -Depth 10)
+    $autoL2Hash = Get-Sha256OfFile (Join-Path $autoSleepDir 'l2\events.jsonl')
+    $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
+    $deepGateJson = ConvertFrom-MemlogJson $r.StdOut 'deep gate auto sleep'
+    Assert-True ($deepGateJson.executed -eq $true) 'auto sleep deep gate triggers after >24h and >=3 new sessions'
+    Assert-True ($deepGateJson.mode -eq 'deep' -or $deepGateJson.PSObject.Properties.Name -contains 'action' -and $deepGateJson.action -eq 'deep') 'auto sleep reports deep mode'
+    Assert-True ((Get-Sha256OfFile (Join-Path $autoSleepDir 'l2\events.jsonl')) -eq $autoL2Hash) 'auto deep sleep never rewrites L2'
+
+    $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--force', '--json') -DataDir $autoSleepDir
+    $forceJson = ConvertFrom-MemlogJson $r.StdOut 'forced auto sleep'
+    Assert-True ($forceJson.executed -eq $true) 'sleep --auto --force executes even when gates closed'
+
+    # 7. status & doctor
+    $script:StepCount++
+    $r = Invoke-Memlog -Arguments @('status', '--json') -DataDir $DataDir
+    $st = ConvertFrom-MemlogJson $r.StdOut 'status --json'
+    Assert-True ($null -ne $st.l0 -and $null -ne $st.l1 -and $null -ne $st.l2 -and $null -ne $st.sleep) 'status json contains l0/l1/l2/sleep sections'
+    Assert-True ($st.l2.event_count -gt 0 -and $st.l2.session_count -gt 0 -and $st.l2.project_count -ge 1) 'status json reports event/session/project counts'
+    Assert-True ($st.PSObject.Properties.Name -contains 'stale_count') 'status json reports stale_count'
+    $r = Invoke-Memlog -Arguments @('status') -DataDir $DataDir
+    Assert-Contains $r.StdOut 'L2:' 'status text output includes L2 summary'
+    $r = Invoke-Memlog -Arguments @('doctor') -DataDir $DataDir
+    Assert-True ($r.StdOut.Length -gt 0) 'doctor text output non-empty'
+
+    # 8. setup
+    $script:StepCount++
+    foreach ($agent in @('claude-code', 'codex', 'cursor', 'antigravity', 'gemini-cli', 'pi', 'all')) {
+        $r = Invoke-Memlog -Arguments @('setup', $agent) -DataDir $DataDir
+        Assert-Contains $r.StdOut 'memlog.exe' "setup $agent includes memlog.exe path"
+        Assert-Contains $r.StdOut 'mcp-serve' "setup $agent includes mcp-serve"
+        $dataSlash = ($DataDir -replace '\\', '/')
+        $outSlash = ($r.StdOut -replace '\\', '/')
+        Assert-Contains $outSlash $dataSlash "setup $agent includes data-dir path"
+        if ($agent -eq 'codex') {
+            Assert-Contains $r.StdOut 'mcp_servers' 'setup codex emits TOML mcp_servers config'
+        } else {
+            Assert-Contains $r.StdOut 'mcpServers' "setup $agent emits JSON mcpServers config"
+        }
+    }
+    $r = Invoke-Memlog -Arguments @('setup', 'cursor', '--json') -DataDir $DataDir
+    $setupJson = ConvertFrom-MemlogJson $r.StdOut 'setup --json'
+    Assert-Contains $setupJson.snippet 'mcpServers' 'setup --json snippet is valid JSON fragment'
+
+    # 9. export --format okf
+    $script:StepCount++
+    $exportDir = Join-Path $script:TempRoot 'okf_export'
+    $l2HashBeforeExport = Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')
+    $r = Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $exportDir) -DataDir $DataDir
+    Assert-True (Test-Path -LiteralPath (Join-Path $exportDir 'INDEX.md')) 'OKF export writes INDEX.md'
+    $indexContent = [System.IO.File]::ReadAllText((Join-Path $exportDir 'INDEX.md'))
+    Assert-True ($indexContent.StartsWith('---')) 'INDEX.md has YAML frontmatter'
+    Assert-Contains $indexContent '](' 'INDEX.md contains markdown cross-references'
+    $mdFiles = @(Get-ChildItem -LiteralPath $exportDir -Recurse -Filter '*.md' | Where-Object { $_.Name -ne 'INDEX.md' })
+    Assert-True ($mdFiles.Count -ge 1) 'OKF export writes profile/decision/session Markdown files'
+    $sampleMd = [System.IO.File]::ReadAllText($mdFiles[0].FullName)
+    Assert-True ($sampleMd.StartsWith('---') -and $sampleMd.Contains('title:')) 'exported Markdown has YAML frontmatter'
+    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')) -eq $l2HashBeforeExport) 'export never modifies L2'
+
+    $exportFiltered = Join-Path $script:TempRoot 'okf_export_project'
+    $null = Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $exportFiltered, '--project-root', $RepoA) -DataDir $DataDir
+    Assert-True (Test-Path -LiteralPath (Join-Path $exportFiltered 'INDEX.md')) 'project-filtered OKF export succeeds'
+    $badExport = Invoke-Memlog -Arguments @('export', '--format', 'badfmt', '--out', (Join-Path $script:TempRoot 'bad')) -DataDir $DataDir -AllowFailure
+    Assert-True ($badExport.ExitCode -ne 0) 'export rejects non-okf format'
+
+    # 10. mcp-serve real interactive JSON-RPC 2.0
+    $script:StepCount++
+    $McpDataDir = Join-Path $script:TempRoot 'mcp_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $McpDataDir
+    $null = Invoke-Memlog -Arguments @('profile', 'update', '--project-root', '', '--content', "# MCP Global`n- mcp profile baseline`n") -DataDir $McpDataDir
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $MemlogExe
+    $null = $psi.ArgumentList.Add('mcp-serve')
+    $null = $psi.ArgumentList.Add('--data-dir')
+    $null = $psi.ArgumentList.Add($McpDataDir)
+    $psi.WorkingDirectory = $RepoRoot
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $McpProc = [System.Diagnostics.Process]::new()
+    $McpProc.StartInfo = $psi
+    $null = $McpProc.Start()
+
+    try {
+        Send-McpLine $McpProc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0"}}}'
+        $initResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP initialize'
+        Assert-True ($initResp.jsonrpc -eq '2.0' -and $initResp.id -eq 1) 'MCP initialize response has matching jsonrpc and id'
+        Assert-True ($initResp.result.serverInfo.name -eq 'memlog') 'MCP initialize returns serverInfo'
+
+        Send-McpLine $McpProc '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+        Send-McpLine $McpProc '{"jsonrpc":"2.0","id":"tools-list-1","method":"tools/list","params":{}}'
+        $listResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP tools/list'
+        Assert-True ($listResp.id -eq 'tools-list-1') 'MCP preserves string request id'
+        $toolNames = @($listResp.result.tools | ForEach-Object { $_.name })
+        foreach ($expectedTool in @('memory_profile_get', 'memory_profile_update', 'memory_search', 'memory_read_context', 'memory_record', 'memory_status')) {
+            Assert-True ($toolNames -contains $expectedTool) "MCP tools/list includes $expectedTool"
+        }
+
+        $recordParams = @{ project_root = $RepoA; content = 'mcpLiveSignalEcho interactive stdio recorded decision'; touched_files = 'src/engine.rs' } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_record","arguments":' + $recordParams + '}}')
+        $recResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_record'
+        Assert-True ($recResp.result.isError -eq $false) 'MCP memory_record succeeds'
+        $recPayload = ConvertFrom-MemlogJson $recResp.result.content[0].text 'memory_record text'
+        $mcpEvtId = $recPayload.event_id
+        Assert-True ($mcpEvtId -like 'evt_*') 'MCP memory_record returns event_id'
+
+        $searchParams = @{ query = 'mcpLiveSignalEcho'; limit = 5 } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_search","arguments":' + $searchParams + '}}')
+        $searchResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_search'
+        $mcpHits = @(ConvertFrom-MemlogJson $searchResp.result.content[0].text 'memory_search hits')
+        Assert-True ($mcpHits.Count -ge 1) 'MCP memory_search returns recorded hit'
+        $mcpFirstHit = $mcpHits[0]
+        Assert-True ($mcpFirstHit.PSObject.Properties.Name -contains 'age_days') 'MCP memory_search hit has age_days'
+        Assert-True ($mcpFirstHit.PSObject.Properties.Name -contains 'stale' -and $mcpFirstHit.PSObject.Properties.Name -contains 'stale_hint') 'MCP memory_search hit has stale and stale_hint'
+
+        $ctxParams = @{ session_id = 'mcp'; event_id = $mcpEvtId; window_before = 1; window_after = 1; max_bytes = 4096 } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_read_context","arguments":' + $ctxParams + '}}')
+        $ctxResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_read_context'
+        Assert-Contains $ctxResp.result.content[0].text 'mcpLiveSignalEcho' 'MCP memory_read_context returns recorded content'
+
+        $profParams = @{ project_root = '' } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_profile_get","arguments":' + $profParams + '}}')
+        $profResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_profile_get'
+        Assert-Contains $profResp.result.content[0].text 'mcp profile baseline' 'MCP memory_profile_get returns profile'
+
+        $updParams = @{ project_root = $RepoA; content = "# MCP Project`n- mcp updated profile line`n" } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"memory_profile_update","arguments":' + $updParams + '}}')
+        $updResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_profile_update'
+        Assert-True ($updResp.result.isError -eq $false) 'MCP memory_profile_update succeeds'
+
+        $statusParams = @{ project_root = $RepoA } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"memory_status","arguments":' + $statusParams + '}}')
+        $stResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_status'
+        Assert-True ($stResp.result.isError -eq $false) 'MCP memory_status returns non-error result'
+        $mcpStatus = ConvertFrom-MemlogJson $stResp.result.content[0].text 'memory_status payload'
+        Assert-True ($mcpStatus.PSObject.Properties.Name -contains 'healthy' -and $mcpStatus.PSObject.Properties.Name -contains 'l2') 'MCP memory_status returns structured health status'
+
+        $McpProc.StandardInput.Close()
+        $exited = $McpProc.WaitForExit(8000)
+        Assert-True $exited 'MCP server exits cleanly on stdin EOF'
+        Assert-True ($McpProc.ExitCode -eq 0) "MCP server exit code is 0 (got $($McpProc.ExitCode))"
+        $McpProc.Dispose()
+        $McpProc = $null
+    } finally {
+        if ($null -ne $McpProc) {
+            if (-not $McpProc.HasExited) {
+                try { $McpProc.Kill($true) } catch {}
+            }
+            $McpProc.Dispose()
+            $McpProc = $null
+        }
+    }
+
+    # 11. eval baseline
+    $script:StepCount++
+    Push-Location $RepoRoot
+    try {
+        $r = Invoke-Memlog -Arguments @('eval') -DataDir (Join-Path $script:TempRoot 'eval_data')
+    } finally {
+        Pop-Location
+    }
+    Assert-Contains $r.StdOut 'recall@5=' 'eval prints metric summary'
+    if ($r.StdOut -match 'recall@5=([0-9.]+)\s+recall@10=([0-9.]+)\s+mrr=([0-9.]+)\s+ndcg@10=([0-9.]+)\s+stale_acc=([0-9.]+)') {
+        $r5 = [double]$Matches[1]
+        $r10 = [double]$Matches[2]
+        $mrr = [double]$Matches[3]
+        $ndcg = [double]$Matches[4]
+        $sacc = [double]$Matches[5]
+        Assert-True ($r5 -ge 0.96) "eval recall@5 >= 0.96 (got $r5)"
+        Assert-True ([Math]::Abs($r10 - 1.0) -lt 1e-9) "eval recall@10 == 1.0 (got $r10)"
+        Assert-True ($mrr -ge 0.97) "eval mrr >= 0.97 (got $mrr)"
+        Assert-True ($ndcg -ge 0.95) "eval ndcg@10 >= 0.95 (got $ndcg)"
+        Assert-True ([Math]::Abs($sacc - 1.0) -lt 1e-9) "eval stale_acc == 1.0 (got $sacc)"
+    } else {
+        throw "Could not parse eval summary metrics from: $($r.StdOut)"
+    }
+
+    # 12. explain: normal hits, scoring breakdown, and --event filter attribution
+    $script:StepCount++
+    $r = Invoke-Memlog -Arguments @('explain', 'quasarDecisionAlpha nonexistenttoken', '--project-root', $RepoA, '--limit', '5', '--json') -DataDir $DataDir
+    $ex = ConvertFrom-MemlogJson $r.StdOut 'explain --json'
+    Assert-True (@($ex.query_tokens).Count -ge 1) 'explain returns query_tokens'
+    Assert-True ($ex.total_docs -gt 0 -and $ex.candidate_docs -gt 0 -and $ex.matched_docs -ge 1 -and $ex.avgdl -gt 0) 'explain returns corpus stats'
+    Assert-True (@($ex.docs).Count -ge 1 -and @($ex.docs).Count -le 5) 'explain respects limit and returns top hits'
+    $topDoc = $ex.docs[0]
+    foreach ($field in @('bm25_raw', 'raw_weight', 'role_factor', 'tool_len_factor', 'effective_weight', 'stale', 'stale_factor', 'age_days', 'decay_factor', 'final_score')) {
+        Assert-True ($topDoc.PSObject.Properties.Name -contains $field) "explain doc includes $field"
+    }
+    Assert-True (@($topDoc.matched_terms).Count -ge 1) 'explain doc includes matched_terms'
+    $mTerm = $topDoc.matched_terms[0]
+    foreach ($field in @('tf', 'df', 'idf', 'bm25_contrib')) {
+        Assert-True ($mTerm.PSObject.Properties.Name -contains $field) "matched term includes $field"
+    }
+    Assert-True (@($topDoc.unmatched_terms) -contains 'nonexistenttoken') 'explain unmatched_terms lists unmatched query token'
+    $fixedNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $r = Invoke-Memlog -Arguments @('search', 'quasarDecisionAlpha', '--project-root', $RepoA, '--limit', '5', '--now', ([string]$fixedNow), '--json') -DataDir $DataDir
+    $sHits = @(ConvertFrom-MemlogJson $r.StdOut 'search consistency check')
+    $rExFixed = Invoke-Memlog -Arguments @('explain', 'quasarDecisionAlpha', '--project-root', $RepoA, '--limit', '5', '--now', ([string]$fixedNow), '--json') -DataDir $DataDir
+    $exFixed = ConvertFrom-MemlogJson $rExFixed.StdOut 'explain fixed now'
+    foreach ($sd in $exFixed.docs) {
+        $sh = $sHits | Where-Object { $_.event_id -eq $sd.event_id } | Select-Object -First 1
+        Assert-True ($null -ne $sh -and [Math]::Abs([double]$sh.score - [double]$sd.final_score) -lt 1e-12) "index_search and explain share identical final_score for $($sd.event_id)"
+    }
+
+    $r = Invoke-Memlog -Arguments @('explain', 'quasarDecisionAlpha', '--event', $evt1, '--project-root', $RepoB, '--json') -DataDir $DataDir
+    $exPrj = ConvertFrom-MemlogJson $r.StdOut 'explain project_root_mismatch'
+    Assert-True ($exPrj.target.found -eq $true -and $exPrj.target.filter_reason -eq 'project_root_mismatch') 'explain --event detects project_root_mismatch'
+    Assert-True ($exPrj.target.score.PSObject.Properties.Name -contains 'final_score') 'filtered target still reports full score breakdown'
+
+    $r = Invoke-Memlog -Arguments @('explain', 'quasarDecisionAlpha', '--event', $evt1, '--file-filter', 'src/nonexistent_file_filter.rs', '--json') -DataDir $DataDir
+    $exFile = ConvertFrom-MemlogJson $r.StdOut 'explain file_filter_mismatch'
+    Assert-True ($exFile.target.filter_reason -eq 'file_filter_mismatch') 'explain --event detects file_filter_mismatch'
+
+    $r = Invoke-Memlog -Arguments @('explain', 'zzzqqqunmatchable', '--event', $evt1, '--json') -DataDir $DataDir
+    $exZero = ConvertFrom-MemlogJson $r.StdOut 'explain zero_term_match'
+    Assert-True ($exZero.target.filter_reason -eq 'zero_term_match') 'explain --event detects zero_term_match'
+    Assert-True (@($exZero.target.score.unmatched_terms).Count -ge 1) 'zero_term_match target lists unmatched terms'
+
+    $r = Invoke-Memlog -Arguments @('explain', '--query', 'quasarDecisionAlpha', '--event', $evt1, '--now', '1700000000', '--json') -DataDir $DataDir
+    $exHit = ConvertFrom-MemlogJson $r.StdOut 'explain --query --event --now'
+    Assert-True ($exHit.target.filter_reason -eq '' -and $exHit.target.found -eq $true) 'explain target with matching terms has empty filter_reason'
+    Assert-True ($exHit.target.score.age_days -eq 0.0 -and $exHit.target.score.decay_factor -eq 1.0) 'explicit --now controls decay calculation'
+
+    # 13. eval: JSON, --out, --only-failed, attribution, baseline regression gate
+    $script:StepCount++
+    Push-Location $RepoRoot
+    try {
+        $baselineFile = Join-Path $script:TempRoot 'eval_baseline.json'
+        $evalOutFile = Join-Path $script:TempRoot 'eval_report.json'
+        $r = Invoke-Memlog -Arguments @('eval', '--json', '--save-baseline', $baselineFile, '--out', $evalOutFile) -DataDir (Join-Path $script:TempRoot 'eval_data')
+        $evJson = ConvertFrom-MemlogJson $r.StdOut 'eval --json --save-baseline --out'
+        Assert-True ($evJson.total_cases -eq 17 -and @($evJson.cases).Count -eq 17) 'eval --json reports all golden cases as clean JSON'
+        Assert-True ($evJson.PSObject.Properties.Name -contains 'forbidden_cases') 'eval JSON includes forbidden_cases'
+        Assert-True (Test-Path -LiteralPath $evalOutFile) 'eval --out writes report file'
+        $outJson = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($evalOutFile)) 'eval --out content'
+        Assert-True ($outJson.total_cases -eq 17) 'eval --out content matches report'
+        $baseJson = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($baselineFile)) 'saved baseline'
+        foreach ($k in @('recall_at_5', 'recall_at_10', 'mrr', 'ndcg_at_10', 'stale_accuracy', 'forbidden_cases')) {
+            Assert-True ($baseJson.PSObject.Properties.Name -contains $k) "saved baseline includes $k"
+        }
+        foreach ($c in $evJson.cases) {
+            Assert-True ($c.PSObject.Properties.Name -contains 'attribution') "eval case $($c.case_id) has attribution"
+            Assert-True ($c.PSObject.Properties.Name -contains 'missing_ids') "eval case $($c.case_id) has missing_ids"
+        }
+
+        $r = Invoke-Memlog -Arguments @('eval', '--json', '--baseline', $baselineFile, '--threshold', '0.01') -DataDir (Join-Path $script:TempRoot 'eval_data')
+        $gateOk = ConvertFrom-MemlogJson $r.StdOut 'eval --baseline pass'
+        Assert-True ($gateOk.has_regression -eq $false -and @($gateOk.regressions).Count -eq 0) 'eval matching baseline has no regressions and exits 0'
+
+        $regBaseFile = Join-Path $script:TempRoot 'eval_regressed_baseline.json'
+        $regBaseText = '{{"recall_at_5":1.200000,"recall_at_10":{0},"mrr":{1},"ndcg_at_10":{2},"stale_accuracy":{3},"forbidden_cases":2}}' -f $baseJson.recall_at_10, $baseJson.mrr, $baseJson.ndcg_at_10, $baseJson.stale_accuracy
+        Write-Utf8NoBom $regBaseFile $regBaseText
+        $rReg = Invoke-Memlog -Arguments @('eval', '--json', '--baseline', $regBaseFile, '--threshold', '0.01') -DataDir (Join-Path $script:TempRoot 'eval_data') -AllowFailure
+        Assert-True ($rReg.ExitCode -eq 2) "eval baseline regression exits with code 2 (got $($rReg.ExitCode))"
+        $regJson = ConvertFrom-MemlogJson $rReg.StdOut 'eval regression JSON'
+        $regNames = @($regJson.regressions | ForEach-Object { $_.metric })
+        Assert-True ($regJson.has_regression -eq $true -and $regNames -contains 'recall_at_5') 'regression report identifies regressed recall_at_5'
+
+        $forbiddenGolden = Join-Path $script:TempRoot 'golden_forbidden_regression.jsonl'
+        $fg = (Get-Content -LiteralPath (Join-Path $RepoRoot 'eval\golden.jsonl') -Encoding UTF8)[0] | ConvertFrom-Json
+        $fg.forbidden_ids = @('evt_cn_002')
+        Write-Utf8NoBom $forbiddenGolden (($fg | ConvertTo-Json -Compress -Depth 10) + "`n")
+        $rForb = Invoke-Memlog -Arguments @('eval', '--golden', $forbiddenGolden, '--events', (Join-Path $RepoRoot 'eval\sessions\sample_cn_code.jsonl'), '--json', '--baseline', $baselineFile, '--threshold', '0.01') -DataDir (Join-Path $script:TempRoot 'eval_data') -AllowFailure
+        Assert-True ($rForb.ExitCode -eq 2) 'forbidden_cases increase from baseline 0 triggers exit code 2'
+        $forbJson = ConvertFrom-MemlogJson $rForb.StdOut 'forbidden_cases regression JSON'
+        $forbNames = @($forbJson.regressions | ForEach-Object { $_.metric })
+        Assert-True ($forbNames -contains 'forbidden_cases') 'forbidden_cases regression is reported'
+
+        $threshFile = Join-Path $script:TempRoot 'eval_thresh_baseline.json'
+        $threshText = '{{"recall_at_5":1.200000,"recall_at_10":{0},"mrr":{1},"ndcg_at_10":{2},"stale_accuracy":{3},"forbidden_cases":0}}' -f $baseJson.recall_at_10, $baseJson.mrr, $baseJson.ndcg_at_10, $baseJson.stale_accuracy
+        Write-Utf8NoBom $threshFile $threshText
+        $rThresh = Invoke-Memlog -Arguments @('eval', '--json', '--baseline', $threshFile, '--threshold', '0.25') -DataDir (Join-Path $script:TempRoot 'eval_data')
+        $thJson = ConvertFrom-MemlogJson $rThresh.StdOut 'eval threshold tolerance'
+        Assert-True ($thJson.has_regression -eq $false) 'threshold larger than regression delta tolerates baseline diff'
+
+        # Attribution golden: miss_recall, low_rank, forbidden_hit
+        $rawGolden = Get-Content -LiteralPath (Join-Path $RepoRoot 'eval\golden.jsonl') -Encoding UTF8 | Where-Object { $_.Trim().Length -gt 0 }
+        $customLines = [System.Collections.Generic.List[string]]::new()
+        $c0 = $rawGolden[0] | ConvertFrom-Json
+        $c0.expected_ids = @('evt_nonexistent_missing_999')
+        $customLines.Add(($c0 | ConvertTo-Json -Compress -Depth 10))
+        $c1 = $rawGolden[1] | ConvertFrom-Json
+        $c1.forbidden_ids = @('evt_cn_003')
+        $customLines.Add(($c1 | ConvertTo-Json -Compress -Depth 10))
+        $c2 = $rawGolden[2] | ConvertFrom-Json
+        $c2.expected_ids = @('evt_cn_005', 'evt_fake_low_rank_target')
+        $customLines.Add(($c2 | ConvertTo-Json -Compress -Depth 10))
+        $rankSource = $evJson.cases | Where-Object { @($_.hit_ids).Count -ge 6 } | Select-Object -First 1
+        Assert-True ($null -ne $rankSource) 'at least one golden case has >=6 hits to build low_rank fixture'
+        $lowRankId = [string]$rankSource.hit_ids[5]
+        $c3 = $rawGolden[2] | ConvertFrom-Json
+        $c3.id = 'g_custom_low_rank'
+        $c3.query = $rankSource.query
+        $c3.project_root = $rankSource.project_root
+        $c3.expected_ids = @($lowRankId)
+        $c3.forbidden_ids = @()
+        $customLines.Add(($c3 | ConvertTo-Json -Compress -Depth 10))
+        $customGolden = Join-Path $script:TempRoot 'golden_attribution.jsonl'
+        Write-Utf8NoBom $customGolden (($customLines -join "`n") + "`n")
+        $rAttr = Invoke-Memlog -Arguments @('eval', '--golden', $customGolden, '--events', (Join-Path $RepoRoot 'eval\sessions\sample_cn_code.jsonl'), '--json', '--only-failed', '--no-fail') -DataDir (Join-Path $script:TempRoot 'eval_data')
+        $attrJson = ConvertFrom-MemlogJson $rAttr.StdOut 'eval attribution json'
+        Assert-True ($attrJson.total_cases -eq 4 -and $attrJson.failed_cases -ge 3 -and @($attrJson.cases).Count -eq $attrJson.failed_cases) '--only-failed filters cases array without changing total_cases'
+        $labels = @($attrJson.cases | ForEach-Object { $_.attributions } | ForEach-Object { $_ })
+        Assert-True ($labels -contains 'miss_recall') 'attribution includes miss_recall'
+        Assert-True ($labels -contains 'forbidden_hit') 'attribution includes forbidden_hit'
+        Assert-True ($labels -contains 'low_rank') 'attribution includes low_rank'
+        $missCase = $attrJson.cases | Where-Object { $_.attributions -contains 'miss_recall' } | Select-Object -First 1
+        Assert-True (@($missCase.missing_ids) -contains 'evt_nonexistent_missing_999') 'missing_ids lists exact missing expected id'
+        $forbCase = $attrJson.cases | Where-Object { $_.attributions -contains 'forbidden_hit' } | Select-Object -First 1
+        Assert-True (@($forbCase.forbidden_hit_ids).Count -ge 1) 'forbidden_hit_ids lists matched forbidden id'
+    } finally {
+        Pop-Location
+    }
+
+    # 14. doctor --deep: read-only deep integrity, offset drift, L1/L2 consistency
+    $script:StepCount++
+    $DeepData = Join-Path $script:TempRoot 'deep_doctor_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $DeepData
+    $evA = (Invoke-Memlog -Arguments @('record', '--content', 'deepDoctorAlpha baseline decision content', '--project-root', $RepoA, '--session', 'deep_s1', '--touched-files', 'src/engine.rs', '--role', 'decision') -DataDir $DeepData).StdOut.Trim()
+    $evB = (Invoke-Memlog -Arguments @('record', '--content', 'deepDoctorBeta second baseline event', '--project-root', $RepoA, '--session', 'deep_s1') -DataDir $DeepData).StdOut.Trim()
+    $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $DeepData
+    $r = Invoke-Memlog -Arguments @('doctor', '--deep', '--json') -DataDir $DeepData
+    $healthyDeep = ConvertFrom-MemlogJson $r.StdOut 'healthy doctor --deep'
+    Assert-True ($healthyDeep.deep.ok -eq $true -and $healthyDeep.deep.error_count -eq 0) 'healthy database passes doctor --deep with exit 0'
+    $r = Invoke-Memlog -Arguments @('doctor', '--deep') -DataDir $DeepData
+    Assert-Contains $r.StdOut 'doctor --deep:' 'doctor --deep text mode prints report'
+
+    # Inject real source-offset drift
+    $driftSource = Join-Path $script:TempRoot 'drift_source.jsonl'
+    $driftContent = '{"type":"message","content":"pending incremental bytes"}' + "`n"
+    Write-Utf8NoBom $driftSource $driftContent
+    $driftFileSize = (Get-Item -LiteralPath $driftSource).Length
+    $offsetsPath = Join-Path $DeepData 'l2\offsets.json'
+    $offsetsMap = [ordered]@{}
+    $offsetsMap[$driftSource] = $driftFileSize + 5000
+    $offsetsMap['D:/nonexistent_missing_source_for_deep.jsonl'] = 123
+    Write-Utf8NoBom $offsetsPath (($offsetsMap | ConvertTo-Json -Compress))
+
+    # Inject pending_bytes entry in a second valid small file, then offset 0
+    $pendingSource = Join-Path $script:TempRoot 'pending_source.jsonl'
+    Write-Utf8NoBom $pendingSource ('{"message":"' + ('x' * 120) + '"}' + "`n")
+    $offsetsMap2 = [ordered]@{}
+    $offsetsMap2[$driftSource] = $driftFileSize + 5000
+    $offsetsMap2['D:/nonexistent_missing_source_for_deep.jsonl'] = 123
+    $offsetsMap2[$pendingSource] = 0
+    Write-Utf8NoBom $offsetsPath (($offsetsMap2 | ConvertTo-Json -Compress))
+
+    # Inject corrupt L2 JSONL lines with non-ASCII prefix so byte offsets differ from char offsets
+    $l2Path = Join-Path $DeepData 'l2\events.jsonl'
+    $prefixText = [System.IO.File]::ReadAllText($l2Path, [System.Text.Encoding]::UTF8)
+    $bad1 = '{"id":"evt_bad_json","broken":'
+    $bad2 = '{"id":"evt_missing_field","role":"user","content":"缺字段","timestamp":1700000001}'
+    $bad3 = '{"id":"evt_bad_role","session_id":"s","role":"superuser","content":"bad role","timestamp":1700000002,"weight":1.0}'
+    $bad4 = '{"id":"evt_bad_weight","session_id":"s","role":"user","content":"bad weight","timestamp":1700000003,"weight":-2.5}'
+    $dupEvt = '{"id":"' + $evB + '","session_id":"deep_s1","role":"user","content":"重复 event id","timestamp":1700000004,"weight":1.0}'
+    $newValid = '{"id":"evt_unindexed_new","session_id":"deep_s1","project_root":"' + ($RepoA -replace '\\', '/') + '","role":"user","content":"unindexed new event","timestamp":1700000005,"weight":1.0}'
+    $injectedLines = @($bad1, $bad2, $bad3, $bad4, $dupEvt, $newValid)
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $appendText = ($injectedLines -join "`r`n") + "`r`n"
+    [System.IO.File]::AppendAllText($l2Path, $appendText, $utf8)
+
+    # Compute exact expected line number and byte offset of bad1 (line 3 -> 0-based index 2)
+    $baseLineCount = @($prefixText -split "`n").Count - 1
+    $expectedBadLine = $baseLineCount + 1
+    $expectedBadByteOffset = $utf8.GetByteCount($prefixText)
+
+    # Inject L1 orphan event
+    $indexPath = Join-Path $DeepData 'l1\index.dat'
+    $orphanLine = '{"id":"evt_orphan_l1_only","session_id":"deep_s1","project_root":"' + ($RepoA -replace '\\', '/') + '","timestamp":1700000000,"stale":false,"touched_files":"","snippet":"orphan"}'
+    Add-Utf8NoBom $indexPath ($orphanLine + "`n")
+
+    $l2HashBefore = Get-Sha256OfFile $l2Path
+    $l2BytesBefore = (Get-Item -LiteralPath $l2Path).Length
+    $rBad = Invoke-Memlog -Arguments @('doctor', '--deep', '--json') -DataDir $DeepData -AllowFailure
+    Assert-True ($rBad.ExitCode -eq 1) "doctor --deep exits 1 on error-level issues (got $($rBad.ExitCode))"
+    $badJson = ConvertFrom-MemlogJson $rBad.StdOut 'doctor --deep broken json'
+    Assert-True ($badJson.deep.ok -eq $false -and $badJson.deep.error_count -gt 0) 'deep report marks ok=false and positive error_count'
+    $codes = @($badJson.deep.issues | ForEach-Object { $_.code })
+    foreach ($expectedCode in @('invalid_json', 'missing_required_field', 'invalid_role', 'invalid_weight', 'duplicate_event_id', 'source_missing', 'offset_ahead_of_eof', 'pending_bytes', 'l1_orphan_event', 'l1_behind_l2')) {
+        Assert-True ($codes -contains $expectedCode) "doctor --deep detects $expectedCode (got: $($codes -join ','))"
+    }
+    $badJsonIssue = $badJson.deep.issues | Where-Object { $_.code -eq 'invalid_json' } | Select-Object -First 1
+    Assert-True ($badJsonIssue.line -eq $expectedBadLine) "invalid_json line number exact ($($badJsonIssue.line) == $expectedBadLine)"
+    Assert-True ($badJsonIssue.byte_offset -eq $expectedBadByteOffset) "invalid_json byte_offset exact ($($badJsonIssue.byte_offset) == $expectedBadByteOffset)"
+    Assert-True (@($badJson.deep.repair_commands).Count -ge 1) 'doctor --deep provides actionable repair commands'
+    Assert-True ((Get-Sha256OfFile $l2Path) -eq $l2HashBefore) 'doctor --deep never modifies L2 events.jsonl'
+    Assert-True ((Get-Item -LiteralPath $l2Path).Length -eq $l2BytesBefore) 'L2 byte length unchanged after deep doctor'
+
+    $rBadText = Invoke-Memlog -Arguments @('doctor', '--deep') -DataDir $DeepData -AllowFailure
+    Assert-True ($rBadText.ExitCode -eq 1 -and $rBadText.StdOut.Contains('invalid_json') -and $rBadText.StdOut.Contains('memlog sleep')) 'doctor --deep text mode reports issues and repair commands with exit 1'
+    $null = $evA
+
+    Write-Host ""
+    Write-Host "============================================================"
+    Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"
+    Write-Host "============================================================"
+} finally {
+    if (Test-Path -LiteralPath $script:TempRoot) {
+        try {
+            Remove-Item -LiteralPath $script:TempRoot -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Could not fully clean temp dir $script:TempRoot : $($_.Exception.Message)"
+        }
+    }
+}

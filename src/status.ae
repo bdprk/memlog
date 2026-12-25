@@ -1,0 +1,439 @@
+use "./types.ae";
+use "./store.ae";
+use "./profile.ae";
+use "./sleep.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+pub struct StatusSummary {
+    data_dir: string,
+    project_root: string,
+    healthy: bool,
+    l0_dir: string,
+    l0_exists: bool,
+    global_path: string,
+    global_exists: bool,
+    l0_file_count: i64,
+    l0_max_lines: i64,
+    l0_line_limit: i64,
+    l0_over_budget_files: i64,
+    l0_duplicate_count: i64,
+    l0_broken_reference_count: i64,
+    l0_issues: i64,
+    l0_warnings: Vec[string],
+    l1_dir: string,
+    l1_exists: bool,
+    l1_index_path: string,
+    l1_index_exists: bool,
+    l1_indexed_events: i64,
+    l1_indexed_unique: i64,
+    l1_unindexed_events: i64,
+    l1_index_fresh: bool,
+    stale_count: i64,
+    stale_ratio: f64,
+    l2_dir: string,
+    l2_exists: bool,
+    l2_events_path: string,
+    l2_events_exists: bool,
+    l2_offsets_path: string,
+    l2_offsets_exists: bool,
+    l2_event_count: i64,
+    l2_session_count: i64,
+    l2_project_count: i64,
+    sleep_lock_path: string,
+    sleep_locked: bool,
+    sleep_lock_stale: bool,
+    sleep_lock_timestamp: i64,
+    sleep_state_path: string,
+    sleep_state_exists: bool,
+    last_shallow_ts: i64,
+    last_deep_ts: i64,
+    last_sleep_event_count: i64,
+    last_sleep_session_count: i64,
+    warnings: Vec[string],
+    recommendations: Vec[string],
+}
+
+fn status_owned(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn status_json_bool(value: bool) -> string {
+    if value {
+        return "true";
+    }
+    return "false";
+}
+
+fn status_str_array(items: &Vec[string]) -> string {
+    var out = "[";
+    var i = 0;
+    while i < len(items) {
+        if i > 0 {
+            out += ",";
+        }
+        out += json_quote(items[i]);
+        i += 1;
+    }
+    return out + "]";
+}
+
+fn status_count_distinct(values: &Vec[string]) -> i64 {
+    var seen: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(values) {
+        var found = false;
+        var j = 0;
+        while j < len(seen) {
+            if seen[j] == values[i] {
+                found = true;
+                break;
+            }
+            j += 1;
+        }
+        if !found && len(values[i]) > 0 {
+            push(seen, status_owned(values[i]));
+        }
+        i += 1;
+    }
+    return len(seen);
+}
+
+fn status_index_stale_table(data_dir: &string) -> Map[string, i64] {
+    var table: Map[string, i64] = map_new();
+    let path = child(child(data_dir, "l1"), "index.dat");
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let rows = lines(text);
+            var i = 0;
+            while i < len(rows) {
+                let row = trim(rows[i]);
+                if len(row) > 0 {
+                    let doc = json_parse(row);
+                    if doc.ok && json_kind(&doc, doc.root) == 5 {
+                        let id_node = json_member(&doc, doc.root, "id");
+                        if id_node >= 0 && json_kind(&doc, id_node) == 3 {
+                            let id = json_text(&doc, id_node);
+                            if len(id) > 0 {
+                                var stale_val = 0;
+                                let stale_node = json_member(&doc, doc.root, "stale");
+                                if stale_node >= 0 && json_kind(&doc, stale_node) == 1 {
+                                    if json_boolean(&doc, stale_node) {
+                                        stale_val = 1;
+                                    }
+                                }
+                                table[id] = stale_val;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return table;
+}
+
+pub fn collect_status(data_dir: &string, project_root: &string, max_lines: i64) -> StatusSummary {
+    var line_limit = l0_max_lines();
+    if max_lines > 0 {
+        line_limit = max_lines;
+    }
+    let l0 = check_l0_health(data_dir, project_root, line_limit);
+    let events = load_events_from_data_dir(data_dir);
+
+    var session_values: Vec[string] = Vec[];
+    var project_values: Vec[string] = Vec[];
+    var l2_ids: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(events) {
+        push(session_values, status_owned(events[i].session_id));
+        if len(events[i].project_root) > 0 {
+            push(project_values, status_owned(events[i].project_root));
+        }
+        l2_ids[events[i].id] = 1;
+        i += 1;
+    }
+    let event_count = len(events);
+    let session_count = status_count_distinct(&session_values);
+    let project_count = status_count_distinct(&project_values);
+
+    let l1_path = child(child(data_dir, "l1"), "index.dat");
+    let stale_table = status_index_stale_table(data_dir);
+    var indexed_keys = keys(&stale_table);
+    let indexed_unique = len(indexed_keys);
+    let indexed_lines = indexed_unique;
+
+    var stale_count = 0;
+    var unindexed = 0;
+    var events_stale_flags: Map[string, i64] = map_new();
+    let stored_stale_marks = shallow_sleep(&events, project_root);
+    i = 0;
+    while i < len(stored_stale_marks) {
+        if stored_stale_marks[i].stale {
+            events_stale_flags[stored_stale_marks[i].event_id] = 1;
+        } else {
+            events_stale_flags[stored_stale_marks[i].event_id] = 0;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < len(events) {
+        var is_stale = 0;
+        var is_indexed = false;
+        match map_get(stale_table, events[i].id) {
+            IntResult::Ok(value) => {
+                is_indexed = true;
+                if value != 0 {
+                    is_stale = 1;
+                }
+            }
+            IntResult::Err(_) => {}
+        }
+        if !is_indexed {
+            match map_get(events_stale_flags, events[i].id) {
+                IntResult::Ok(value) => { is_stale = value; }
+                IntResult::Err(_) => {}
+            }
+        }
+        if is_stale != 0 {
+            stale_count += 1;
+        }
+        if !is_indexed {
+            unindexed += 1;
+        }
+        i += 1;
+    }
+    var stale_ratio = 0.0;
+    if event_count > 0 {
+        stale_ratio = to_f64(stale_count) / to_f64(event_count);
+    }
+    var index_fresh = false;
+    if unindexed == 0 && indexed_unique >= event_count {
+        if event_count > 0 {
+            index_fresh = true;
+        } else if exists(l1_path) {
+            index_fresh = true;
+        }
+    }
+
+    let state = sleep_state_load(data_dir);
+    let timeout_seconds = sleep_default_lock_timeout();
+    let lock_info = sleep_lock_info(data_dir, timeout_seconds);
+
+    var warnings: Vec[string] = Vec[];
+    var recommendations: Vec[string] = Vec[];
+    var l0_warnings: Vec[string] = Vec[];
+    i = 0;
+    while i < len(l0.warnings) {
+        push(warnings, status_owned(l0.warnings[i]));
+        push(l0_warnings, status_owned(l0.warnings[i]));
+        i += 1;
+    }
+    if l0.over_budget_files > 0 {
+        push(recommendations, "L0 画像超过行数预算（默认 200 行），建议按主题拆分精简 L0 或使用 profile 分文件维护，防止启动上下文膨胀。");
+    }
+    if l0.duplicate_line_count > 0 {
+        push(recommendations, "L0 中存在重复规则，建议合并重复条目后再写入。");
+    }
+    if l0.broken_reference_count > 0 {
+        push(recommendations, "L0 引用了失效文件路径，建议核对并更新失效引用。");
+    }
+    if unindexed > 0 {
+        push(warnings, "L1 索引落后 L2：" + to_string(unindexed) + " 条事件尚未建立索引。");
+        push(recommendations, "运行 `memlog sleep --auto` 或 `memlog sleep --mode shallow` 增量更新 L1 索引。");
+    }
+    if stale_ratio >= 0.3 && event_count > 0 {
+        push(recommendations, "L1 中 stale 占比偏高，建议在检索结果中优先参考新鲜事件并运行浅层睡眠刷新标记。");
+    }
+    if lock_info.stale {
+        push(warnings, "检测到超时的陈旧睡眠锁文件（将在下次 sleep 时自动恢复）。");
+    }
+    let healthy = l0.over_budget_files == 0
+        && l0.broken_reference_count == 0
+        && l0.duplicate_line_count == 0
+        && !lock_info.locked;
+
+    return StatusSummary {
+        data_dir: status_owned(data_dir),
+        project_root: status_owned(project_root),
+        healthy: healthy,
+        l0_dir: profile_l0_dir(data_dir),
+        l0_exists: is_dir(profile_l0_dir(data_dir)),
+        global_path: profile_global_path(data_dir),
+        global_exists: exists(profile_global_path(data_dir)),
+        l0_file_count: len(profile_l0_files(data_dir)),
+        l0_max_lines: l0.max_file_lines,
+        l0_line_limit: line_limit,
+        l0_over_budget_files: l0.over_budget_files,
+        l0_duplicate_count: l0.duplicate_line_count,
+        l0_broken_reference_count: l0.broken_reference_count,
+        l0_issues: l0.issues,
+        l0_warnings: l0_warnings,
+        l1_dir: child(data_dir, "l1"),
+        l1_exists: is_dir(child(data_dir, "l1")),
+        l1_index_path: status_owned(l1_path),
+        l1_index_exists: exists(l1_path),
+        l1_indexed_events: indexed_lines,
+        l1_indexed_unique: indexed_unique,
+        l1_unindexed_events: unindexed,
+        l1_index_fresh: index_fresh,
+        stale_count: stale_count,
+        stale_ratio: stale_ratio,
+        l2_dir: l2_dir(data_dir),
+        l2_exists: is_dir(l2_dir(data_dir)),
+        l2_events_path: l2_events_path(data_dir),
+        l2_events_exists: exists(l2_events_path(data_dir)),
+        l2_offsets_path: l2_offsets_path(data_dir),
+        l2_offsets_exists: exists(l2_offsets_path(data_dir)),
+        l2_event_count: event_count,
+        l2_session_count: session_count,
+        l2_project_count: project_count,
+        sleep_lock_path: sleep_lock_path(data_dir),
+        sleep_locked: lock_info.locked,
+        sleep_lock_stale: lock_info.stale,
+        sleep_lock_timestamp: lock_info.timestamp,
+        sleep_state_path: sleep_state_path(data_dir),
+        sleep_state_exists: exists(sleep_state_path(data_dir)),
+        last_shallow_ts: state.last_shallow_ts,
+        last_deep_ts: state.last_deep_ts,
+        last_sleep_event_count: state.last_event_count,
+        last_sleep_session_count: state.last_session_count,
+        warnings: warnings,
+        recommendations: recommendations,
+    };
+}
+
+pub fn status_to_json(summary: &StatusSummary) -> string {
+    let l0_json = "{\"dir\":" + json_quote(summary.l0_dir)
+        + ",\"exists\":" + status_json_bool(summary.l0_exists)
+        + ",\"global_path\":" + json_quote(summary.global_path)
+        + ",\"global_exists\":" + status_json_bool(summary.global_exists)
+        + ",\"files\":" + to_string(summary.l0_file_count)
+        + ",\"file_count\":" + to_string(summary.l0_file_count)
+        + ",\"max_lines\":" + to_string(summary.l0_max_lines)
+        + ",\"line_limit\":" + to_string(summary.l0_line_limit)
+        + ",\"budget_lines\":" + to_string(summary.l0_line_limit)
+        + ",\"over_budget_files\":" + to_string(summary.l0_over_budget_files)
+        + ",\"duplicate_count\":" + to_string(summary.l0_duplicate_count)
+        + ",\"broken_reference_count\":" + to_string(summary.l0_broken_reference_count)
+        + ",\"issues\":" + to_string(summary.l0_issues) + "}";
+    let l1_json = "{\"dir\":" + json_quote(summary.l1_dir)
+        + ",\"exists\":" + status_json_bool(summary.l1_exists)
+        + ",\"index_path\":" + json_quote(summary.l1_index_path)
+        + ",\"exists_index\":" + status_json_bool(summary.l1_index_exists)
+        + ",\"indexed_events\":" + to_string(summary.l1_indexed_unique)
+        + ",\"index_entries\":" + to_string(summary.l1_indexed_events)
+        + ",\"unindexed_events\":" + to_string(summary.l1_unindexed_events)
+        + ",\"fresh\":" + status_json_bool(summary.l1_index_fresh)
+        + ",\"stale_count\":" + to_string(summary.stale_count)
+        + ",\"stale_ratio\":" + to_string(summary.stale_ratio) + "}";
+    let l2_json = "{\"dir\":" + json_quote(summary.l2_dir)
+        + ",\"exists\":" + status_json_bool(summary.l2_exists)
+        + ",\"events_path\":" + json_quote(summary.l2_events_path)
+        + ",\"events_exists\":" + status_json_bool(summary.l2_events_exists)
+        + ",\"offsets_path\":" + json_quote(summary.l2_offsets_path)
+        + ",\"offsets_exists\":" + status_json_bool(summary.l2_offsets_exists)
+        + ",\"event_count\":" + to_string(summary.l2_event_count)
+        + ",\"events\":" + to_string(summary.l2_event_count)
+        + ",\"session_count\":" + to_string(summary.l2_session_count)
+        + ",\"sessions\":" + to_string(summary.l2_session_count)
+        + ",\"project_count\":" + to_string(summary.l2_project_count)
+        + ",\"projects\":" + to_string(summary.l2_project_count) + "}";
+    let lock_json = "{\"path\":" + json_quote(summary.sleep_lock_path)
+        + ",\"locked\":" + status_json_bool(summary.sleep_locked)
+        + ",\"stale\":" + status_json_bool(summary.sleep_lock_stale)
+        + ",\"timestamp\":" + to_string(summary.sleep_lock_timestamp) + "}";
+    let lock_json_nested = status_owned(lock_json);
+    let lock_json_root = status_owned(lock_json);
+    let sleep_json = "{\"lock_path\":" + json_quote(summary.sleep_lock_path)
+        + ",\"locked\":" + status_json_bool(summary.sleep_locked)
+        + ",\"lock\":" + lock_json_nested
+        + ",\"state_path\":" + json_quote(summary.sleep_state_path)
+        + ",\"state_exists\":" + status_json_bool(summary.sleep_state_exists)
+        + ",\"last_shallow_ts\":" + to_string(summary.last_shallow_ts)
+        + ",\"last_deep_ts\":" + to_string(summary.last_deep_ts)
+        + ",\"last_event_count\":" + to_string(summary.last_sleep_event_count)
+        + ",\"last_session_count\":" + to_string(summary.last_sleep_session_count) + "}";
+
+    return "{"
+        + "\"healthy\":" + status_json_bool(summary.healthy)
+        + ",\"data_dir\":" + json_quote(summary.data_dir)
+        + ",\"project_root\":" + json_quote(summary.project_root)
+        + ",\"l0\":" + l0_json
+        + ",\"l1\":" + l1_json
+        + ",\"l2\":" + l2_json
+        + ",\"sleep\":" + sleep_json
+        + ",\"lock\":" + lock_json_root
+        + ",\"event_count\":" + to_string(summary.l2_event_count)
+        + ",\"session_count\":" + to_string(summary.l2_session_count)
+        + ",\"project_count\":" + to_string(summary.l2_project_count)
+        + ",\"stale_count\":" + to_string(summary.stale_count)
+        + ",\"stale_ratio\":" + to_string(summary.stale_ratio)
+        + ",\"broken_reference_count\":" + to_string(summary.l0_broken_reference_count)
+        + ",\"l0_line_limit\":" + to_string(summary.l0_line_limit)
+        + ",\"over_budget_files\":" + to_string(summary.l0_over_budget_files)
+        + ",\"warnings\":" + status_str_array(&summary.warnings)
+        + ",\"recommendations\":" + status_str_array(&summary.recommendations)
+        + "}";
+}
+
+pub fn status_to_text(summary: &StatusSummary, doctor_mode: bool) -> string {
+    var health_label = "ok";
+    if !summary.healthy {
+        health_label = "needs-attention";
+    }
+    var out = "memlog " + if_doctor_label(doctor_mode) + ": " + health_label + "\n";
+    out += "data_dir: " + summary.data_dir + "\n";
+    out += "L0: dir=" + summary.l0_dir + " exists=" + status_json_bool(summary.l0_exists)
+        + " files=" + to_string(summary.l0_file_count)
+        + " max_lines=" + to_string(summary.l0_max_lines)
+        + " budget=" + to_string(summary.l0_line_limit)
+        + " over_budget_files=" + to_string(summary.l0_over_budget_files) + "\n";
+    out += "L1: index=" + summary.l1_index_path
+        + " exists=" + status_json_bool(summary.l1_index_exists)
+        + " indexed_unique=" + to_string(summary.l1_indexed_unique)
+        + " unindexed=" + to_string(summary.l1_unindexed_events)
+        + " fresh=" + status_json_bool(summary.l1_index_fresh)
+        + " stale_count=" + to_string(summary.stale_count)
+        + " stale_ratio=" + to_string(summary.stale_ratio) + "\n";
+    out += "L2: events=" + summary.l2_events_path
+        + " exists=" + status_json_bool(summary.l2_events_exists)
+        + " event_count=" + to_string(summary.l2_event_count)
+        + " session_count=" + to_string(summary.l2_session_count)
+        + " project_count=" + to_string(summary.l2_project_count) + "\n";
+    out += "sleep: lock=" + summary.sleep_lock_path
+        + " locked=" + status_json_bool(summary.sleep_locked)
+        + " state_exists=" + status_json_bool(summary.sleep_state_exists)
+        + " last_shallow_ts=" + to_string(summary.last_shallow_ts)
+        + " last_deep_ts=" + to_string(summary.last_deep_ts) + "\n";
+    out += "broken_references: " + to_string(summary.l0_broken_reference_count)
+        + " duplicate_rules: " + to_string(summary.l0_duplicate_count) + "\n";
+    if len(summary.warnings) > 0 {
+        out += "warnings:\n";
+        var i = 0;
+        while i < len(summary.warnings) {
+            out += "  - " + summary.warnings[i] + "\n";
+            i += 1;
+        }
+    }
+    if doctor_mode && len(summary.recommendations) > 0 {
+        out += "recommendations:\n";
+        var j = 0;
+        while j < len(summary.recommendations) {
+            out += "  - " + summary.recommendations[j] + "\n";
+            j += 1;
+        }
+    }
+    return out;
+}
+
+fn if_doctor_label(doctor_mode: bool) -> string {
+    if doctor_mode {
+        return "doctor";
+    }
+    return "status";
+}

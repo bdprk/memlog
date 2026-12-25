@@ -1,22 +1,129 @@
 # memlog
 
-本地优先（Local-First）、Agent 无关的长期记忆引擎，使用 [AE](https://github.com/trevv731-hue/ae) 1.0.2 原生语言实现。
+本地优先、Agent 无关的长期记忆引擎，使用 AE 1.0.2 原生语法与标准库实现，编译为单个 `memlog.exe`。
 
-## 核心设计
-- **L0（高频画像与约束）**：`l0/global.md` 与 `l0/projects/<key>.md`，纯 Markdown，人工可读可编辑。
-- **L1（可重建多维索引，无摘要）**：中文 Bigram/Trigram + 英文/代码 `camelCase`/`snake_case` 混合分词，BM25 排序 + 时间衰减 + Git `stale` 降权。
-- **L2（原始对话与事件日志）**：Append-Only `events.jsonl` 作为唯一权威源，支持外部 Agent 日志增量采集（内置 `pi` JSONL 适配器）与带字节预算的上下文窗口回溯。
-- **三态生命周期**：活跃期只读/追加；浅层睡眠零 LLM 增量索引与 Git `stale` 检测；深层睡眠 L0 重复规则与失效路径体检。
-- **离线评估（Eval）**：内置 `eval` 命令与标注基准集，持续量化 `Recall@5`、`Recall@10`、`MRR`、`nDCG@10`、`stale_accuracy`。
+## 核心能力
 
-## 构建与运行
+- **L0 可编辑画像**：`l0/global.md` 与项目级 Markdown 画像，人工可读可改；内置 200 行预算、重复规则与失效文件引用检查。
+- **L1 可重建索引**：中英与代码混合分词、BM25、时间衰减和 Git `stale` 降权；不保存有损摘要，可从 L2 全量重建。
+- **L2 权威原始日志**：`l2/events.jsonl` 严格只追加，保留原始上下文；`read` 可按字节预算回溯前后 N 轮原文。
+- **多 Agent 增量采集**：支持 Pi、Claude Code、Codex JSONL，默认自动识别格式；支持单文件或递归目录，并通过 `l2/offsets.json` 续传。
+- **三态生命周期**：活跃期只追加；浅层睡眠增量更新 L1 与 `stale`；深层睡眠执行 L0 体检与 L1 压缩重建；`sleep --auto` 按事件、时间和会话阈值门控。
+- **产品化诊断与接入**：提供 `status`、`doctor`、`doctor --deep`、`explain`、`setup`、OKF 导出与 MCP stdio 服务。
+- **Eval 驱动与回归门禁**：内置评测输出逐用例归因、支持基线保存/对比与 `--threshold`，回归时返回退出码 `2` 供 CI 直接门禁。
+
+## 构建
 
 ```powershell
-ae build src\main.ae -o memlog.exe
-.\memlog.exe eval
-.\memlog.exe init
-.\memlog.exe ingest --source "$env:USERPROFILE\.pi\agent\sessions"
-.\memlog.exe search --query "中文分词"
-.\memlog.exe sleep --mode shallow
-.\memlog.exe mcp-serve
+& 'D:\DevTools\ae-target\release\ae.exe' build src\main.ae -o memlog.exe
 ```
+
+## 快速开始
+
+```powershell
+.\memlog.exe init --data-dir .\data
+.\memlog.exe record --data-dir .\data --project-root D:\repo\demo --content "采用本地优先架构"
+.\memlog.exe ingest --data-dir .\data --source "$env:USERPROFILE\.codex\sessions" --format auto
+.\memlog.exe search --data-dir .\data "本地优先" --json
+.\memlog.exe explain --data-dir .\data "本地优先" --json
+.\memlog.exe sleep --data-dir .\data --auto --json
+.\memlog.exe status --data-dir .\data
+.\memlog.exe doctor --data-dir .\data --json
+.\memlog.exe doctor --data-dir .\data --deep --json
+.\memlog.exe export --data-dir .\data --format okf --out .\knowledge
+.\memlog.exe mcp-serve --data-dir .\data
+```
+
+未传 `--data-dir` 时，优先使用环境变量 `MEMLOG_DATA_DIR`，否则使用当前目录下的 `.memlog`。
+
+## 日志采集
+
+`ingest` 支持以下格式：
+
+- `pi`：Pi JSONL 会话日志。
+- `claude`：Claude Code `user`、`assistant`、`tool_use`、`tool_result` 消息及文件路径。
+- `codex`：Codex `session_meta`、`response_item`、`event_msg`、消息与工具调用。
+- `jsonl`：通用 JSONL 规范化适配器。
+- `auto`：默认值，逐行按结构自动识别。
+
+`--source` 可传单个文件或目录；目录会递归扫描 `.jsonl`，并根据 `l2/offsets.json` 只读取新增内容。`project_root` 会统一路径分隔符、去除尾斜杠，并在可用时从 Git worktree 解析到主仓库根目录。
+
+## 睡眠与健康检查
+
+```powershell
+.\memlog.exe sleep --shallow
+.\memlog.exe sleep --deep
+.\memlog.exe sleep --auto
+.\memlog.exe sleep --auto --force
+```
+
+- 浅层睡眠：零 LLM，增量索引新增 L2 事件并检测 Git `stale`。
+- 深层睡眠：执行 L0 行数/重复/失效引用体检，并压缩重建 L1；不会改写 L2。
+- 自动睡眠：有新增事件时执行浅层睡眠；距上次深层睡眠超过 24 小时且新增会话数至少为 3 时执行深层睡眠；`--force` 可强制深层睡眠。
+- 互斥锁：`l1/sleep.lock` 保存时间戳与 token，配合进程内核文件锁；默认 600 秒超时后可自动恢复陈旧锁。
+- 睡眠状态：`l1/sleep_state.json` 保存 `last_shallow_ts`、`last_deep_ts`、`last_event_count`、`last_session_count`。
+
+`status` 与 `doctor` 会报告 L0/L1/L2 路径与存在性、事件/会话/项目数量、索引新鲜度、`stale` 占比、L0 预算与引用问题、睡眠状态、锁状态及建议；两者均支持 `--json`、`--project-root` 与 `--max-lines`。
+
+## 检索可解释诊断
+
+`explain` 与 `search` 共用 `src/index.ae` 的单一评分核，保证同一 `now_ts` 下 `final_score` 完全一致：
+
+```powershell
+.\memlog.exe explain --data-dir .\data "本地优先 架构" --json
+.\memlog.exe explain --data-dir .\data "本地优先" --event evt_123 --project-root D:\repo\demo --json
+.\memlog.exe explain --data-dir .\data "本地优先" --file-filter src/main.ae --limit 5 --now 1734940000
+```
+
+输出包含查询分词 `query_tokens`、语料统计（`total_docs`/`candidate_docs`/`matched_docs`/`avgdl`）、Top-K 每条文档的逐项拆解（`bm25_raw`、`raw_weight`、`role_factor`、`tool_len_factor`、`effective_weight`、`stale`、`stale_factor`、`age_days`、`decay_factor`、`final_score`）、每个命中词项的 `tf`/`df`/`idf`/`bm25_contrib` 与未命中词项；每条文档同时提供展平字段与 `score` 子对象，便于直接读取。指定 `--event ID` 时即使被过滤或零词项命中也会给出明确 `filter_reason`（`project_root_mismatch` / `file_filter_mismatch` / `zero_term_match` / `event_not_found`）、完整目标分数拆解与 `unmatched_terms`，做到“为什么搜不到”一眼定位。
+
+`doctor --deep` 在常规状态报告之上追加只读深度体检：按原始文本逐行记录 L2 `events.jsonl` 的 1-based 行号与字节偏移量，检测非法 JSON、缺失必填字段、非法 `role`/`weight`、重复 `event_id`；检测 `offsets.json` 的 `source_missing`、`offset_ahead_of_eof`、`pending_bytes`；校验 L1/L2 同步（`l1_missing`、`l1_behind_l2`、`l1_orphan_event`）并给出 `memlog sleep` / `memlog sleep --deep` 修复命令。任何 `error` 级问题返回退出码 `1`，健康库返回 `0`；绝不修改 L2。
+
+## Agent 接入
+
+`setup` 会输出当前 `memlog.exe` 绝对路径和 `--data-dir` 对应的可粘贴配置：
+
+```powershell
+.\memlog.exe setup claude-code --data-dir .\data
+.\memlog.exe setup codex --data-dir .\data --json
+.\memlog.exe setup all --data-dir .\data
+```
+
+支持目标：`claude-code`、`codex`、`cursor`、`antigravity`、`gemini-cli`、`pi`、`all`。
+
+## OKF 导出
+
+```powershell
+.\memlog.exe export --data-dir .\data --format okf --out .\knowledge --project-root D:\repo\demo
+```
+
+导出目录包含 UTF-8 Markdown、YAML frontmatter 与交叉引用 `INDEX.md`，组织为 `profiles/`、`decisions/` 和 `sessions/`。导出只读取 L0/L2，不会修改 `l2/events.jsonl`。
+
+## MCP 服务
+
+`mcp-serve` 通过 stdin/stdout 提供 JSON-RPC 2.0 服务，工具包括：
+
+1. `memory_profile_get`
+2. `memory_profile_update`
+3. `memory_search`（结果包含 `age_days` 与 `stale_hint`）
+4. `memory_read_context`
+5. `memory_record`
+6. `memory_status`
+
+## 验证
+
+```powershell
+.\memlog.exe eval --json --save-baseline .\eval_baseline.json
+.\memlog.exe eval --json --baseline .\eval_baseline.json --threshold 0.01
+pwsh -NoProfile -File tests\e2e_test.ps1
+```
+
+`eval` 对每条 golden 用例输出归因分类（`miss_recall` / `low_rank` / `forbidden_hit` / `stale_mismatch`）与 `missing_ids`、`forbidden_hit_ids`、`stale_mismatch_ids`、`low_rank_ids`、`unexpected_hit_ids`、`hit_ids`。常用参数：
+
+- `--json`：仅输出单个合法 JSON 对象（`--out FILE` 可用 `write_atomic` 落盘）。
+- `--only-failed`：仅过滤展示/JSON 中的 `cases`，汇总指标仍基于全部用例。
+- `--save-baseline FILE`：保存五项浮点指标与 `forbidden_cases`。
+- `--baseline FILE --threshold N`：检测 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases` 回归；存在回归返回退出码 `2`，无回归返回 `0`。
+- `--no-fail`：未指定基线时跳过硬阈值失败；默认硬阈值仍要求 `recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
+
+端到端测试使用真实 `memlog.exe`，覆盖全部 CLI、`explain` 命中与过滤归因、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。

@@ -4,24 +4,39 @@
 // Subcommands:
 //   init      create the L0/L1/L2 directory layout
 //   record    append an explicit decision event to L2
-//   ingest    incrementally import a pi-style JSONL transcript
+//   ingest    incrementally import pi/claude/codex/generic JSONL logs
 //   search    BM25 search over L2 with project/file filters
 //   read      print a budgeted context window around an event
 //   profile   get or update the L0 global/project profile
-//   sleep     shallow (index + stale) or deep (L0 health + rebuild) sleep
+//   sleep     shallow, deep, or gated automatic lifecycle sleep
+//   status    inspect L0/L1/L2, index freshness, stale ratio, and sleep state
+//   doctor    status plus actionable health recommendations
+//   setup     print paste-ready MCP configuration for supported agents
+//   export    export L0 profiles and high-value L2 knowledge as OKF Markdown
 //   eval      run the offline golden-set benchmark
+//   explain   explain BM25 scoring and filter attribution for a query
 //   mcp-serve MCP JSON-RPC 2.0 server over stdio
 
 use "../../ae/ae/std/std/cli_flags.ae";
 use "../../ae/ae/std/std/env.ae";
 use "../../ae/ae/std/std/path.ae";
 use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
 use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/core/json_value.ae";
 use "./mcp.ae";
 use "./types.ae";
 use "./store.ae";
 use "./profile.ae";
 use "./ingest.ae";
+use "./sleep.ae";
+use "./status.ae";
+use "./setup.ae";
+use "./export.ae";
+use "./index.ae";
+use "./explain.ae";
+use "./eval.ae";
+use "./doctor.ae";
 
 fn main_usage() {
     print("memlog - local-first long-term memory engine (AE 1.0.2)");
@@ -31,13 +46,23 @@ fn main_usage() {
     print("  init      [--data-dir DIR]");
     print("  record    [--content TEXT] [--project-root DIR] [--session ID]");
     print("            [--touched-files a,b] [--role decision] [--weight 1.5]");
-    print("  ingest    --source FILE [--project-root DIR]");
+    print("  ingest    --source FILE_OR_DIR [--format auto|pi|claude|codex|jsonl] [--project-root DIR]");
     print("  search    QUERY [--query TEXT] [--project-root DIR]");
-    print("            [--file-filter PATH] [--limit N] [--json]");
+    print("            [--file-filter PATH] [--limit N] [--now TS] [--json]");
     print("  read      --event ID [--session ID] [--before N] [--after N] [--max-bytes N]");
     print("  profile   get|update [--project-root DIR] [--content TEXT]");
-    print("  sleep     [--deep]");
-    print("  eval      [--golden FILE] [--events FILE]");
+    print("  sleep     [--shallow | --deep | --auto | --mode shallow|deep|auto] [--force]");
+    print("            [--project-root DIR] [--json]");
+    print("  status    [--json] [--project-root DIR] [--max-lines N]");
+    print("  doctor    [--json] [--project-root DIR] [--max-lines N]");
+    print("            [--deep]");
+    print("  setup     <claude-code|codex|cursor|antigravity|gemini-cli|pi|all> [--json]");
+    print("  export    --format okf --out DIR [--project-root DIR] [--json]");
+    print("  eval      [--golden FILE] [--events FILE] [--no-fail]");
+    print("            [--json] [--out FILE] [--only-failed] [--threshold N]");
+    print("            [--save-baseline FILE] [--baseline FILE]");
+    print("  explain   QUERY [--query TEXT] [--project-root DIR] [--file-filter PATH]");
+    print("            [--event ID] [--limit 5] [--now TS] [--json]");
     print("  mcp-serve");
     print("");
     print("global: --data-dir DIR (default: MEMLOG_DATA_DIR or .memlog)");
@@ -94,6 +119,15 @@ fn main_option_takes_value(name: &string) -> bool {
     if name == "--action" { return true; }
     if name == "--role" { return true; }
     if name == "--weight" { return true; }
+    if name == "--format" { return true; }
+    if name == "--mode" { return true; }
+    if name == "--out" { return true; }
+    if name == "--max-lines" { return true; }
+    if name == "--event" { return true; }
+    if name == "--now" { return true; }
+    if name == "--threshold" { return true; }
+    if name == "--baseline" { return true; }
+    if name == "--save-baseline" { return true; }
     return false;
 }
 
@@ -277,6 +311,7 @@ fn main_cmd_record(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         exit(2);
     }
     let project_root = main_project_root(argv);
+    let normalized_root = normalize_project_root(project_root);
     let session_id = flag_value_or(argv, "--session", "cli");
     var touched = flag_value_or(argv, "--touched-files", "");
     if len(touched) == 0 {
@@ -289,7 +324,7 @@ fn main_cmd_record(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
     }
     weight = main_f64_option(argv, "--weight", weight);
     var gen = memlog_idgen_new();
-    let event_id = main_record_event(data_dir, project_root, content, touched, session_id, role, weight, &mut gen);
+    let event_id = main_record_event(data_dir, normalized_root, content, touched, session_id, role, weight, &mut gen);
     if len(event_id) == 0 {
         let _err = write_stderr("memlog record: append failed\n");
         exit(1);
@@ -309,9 +344,26 @@ fn main_cmd_ingest(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         let _err = write_stderr("memlog ingest: --source is required\n");
         exit(2);
     }
-    match ingest_pi_sessions(source, data_dir) {
-        Result::Ok(count) => {
-            print("ingested " + to_string(count) + " event(s)");
+    var format = flag_value_or(argv, "--format", "auto");
+    if format == "claude-code" {
+        format = "claude";
+    }
+    if format != "auto" && format != "pi" && format != "claude" && format != "codex" && format != "jsonl" {
+        let _err = write_stderr("memlog ingest: invalid --format '" + main_owned(format) + "' (expected auto|pi|claude|codex|jsonl)\n");
+        exit(2);
+    }
+    let project_root = flag_value_or(argv, "--project-root", "");
+    match ingest_source(source, data_dir, format, project_root) {
+        Result::Ok(summary) => {
+            if has_flag(argv, "--json") {
+                print("{\"events_ingested\":" + to_string(summary.events_ingested)
+                + ",\"files_scanned\":" + to_string(summary.files_scanned)
+                + ",\"files_updated\":" + to_string(summary.files_updated)
+                + ",\"skipped_files\":" + to_string(summary.skipped_files) + "}");
+            } else {
+                print("ingested " + to_string(summary.events_ingested)
+                + " event(s) from " + to_string(summary.files_scanned) + " file(s)");
+            }
         }
         Result::Err(reason) => {
             let message = "memlog ingest: " + reason + "\n";
@@ -334,7 +386,8 @@ fn main_cmd_search(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
     let project_root = flag_value_or(argv, "--project-root", "");
     let file_filter = flag_value_or(argv, "--file-filter", "");
     let limit = main_i64_option(argv, "--limit", 10);
-    let hits = memlog_search(data_dir, query, project_root, file_filter, limit);
+    let now_ts = main_i64_option(argv, "--now", now_seconds());
+    let hits = memlog_search_at(data_dir, query, project_root, file_filter, limit, now_ts);
     if has_flag(argv, "--json") {
         print(memlog_hits_json(&hits));
         return;
@@ -376,7 +429,11 @@ fn main_cmd_profile(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
             content_start = 1;
         }
     }
-    let project_root = main_project_root(argv);
+    var project_root = main_project_root(argv);
+    match flag_value(argv, "--project-root") {
+        ReadResult::Ok(value) => { project_root = main_owned(value); }
+        ReadResult::Err(_) => {}
+    }
     if action == "update" || action == "set" {
         var content = flag_value_or(argv, "--content", "");
         if len(content) == 0 {
@@ -405,16 +462,157 @@ fn main_cmd_profile(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
 }
 
 fn main_cmd_sleep(argv: &Vec[string], data_dir: &string) -> () {
-    var report = MemSleepReport { indexed: 0, stale: 0, issues: 0 };
+    var mode = flag_value_or(argv, "--mode", "");
     if has_flag(argv, "--deep") {
-        report = memlog_sleep_deep(data_dir);
-        print("deep sleep: indexed=" + to_string(report.indexed)
-        + " stale=" + to_string(report.stale)
-        + " issues=" + to_string(report.issues));
+        mode = "deep";
+    } else if has_flag(argv, "--shallow") {
+        mode = "shallow";
+    } else if has_flag(argv, "--auto") {
+        mode = "auto";
+    }
+    if len(mode) == 0 {
+        mode = "shallow";
+    }
+    if mode != "shallow" && mode != "deep" && mode != "auto" {
+        let _err = write_stderr("memlog sleep: invalid mode '" + main_owned(mode) + "' (expected shallow|deep|auto)\n");
+        exit(2);
+    }
+    let force = has_flag(argv, "--force");
+    let project_root = flag_value_or(argv, "--project-root", "");
+    let report = memlog_run_sleep(data_dir, mode, force, project_root);
+    if has_flag(argv, "--json") {
+        print(sleep_run_report_to_json(&report));
     } else {
-        report = memlog_sleep_shallow(data_dir);
-        print("shallow sleep: indexed=" + to_string(report.indexed)
-        + " stale=" + to_string(report.stale));
+        if report.skipped {
+            var locked_text = "false";
+            if report.locked {
+                locked_text = "true";
+            }
+            print("sleep " + mode + " skipped: " + report.reason
+            + " (locked=" + locked_text + ")");
+        } else {
+            print(report.mode + " sleep: indexed=" + to_string(report.indexed)
+            + " stale=" + to_string(report.stale)
+            + " issues=" + to_string(report.l0_issues)
+            + " over_budget_files=" + to_string(report.l0_over_budget_files));
+        }
+        var wi = 0;
+        while wi < len(report.l0_warnings) {
+            print("[l0-warning] " + report.l0_warnings[wi]);
+            wi += 1;
+        }
+    }
+}
+
+fn main_cmd_status_or_doctor(argv: &Vec[string], data_dir: &string, doctor_mode: bool) -> () {
+    let project_root = flag_value_or(argv, "--project-root", "");
+    let max_lines = main_i64_option(argv, "--max-lines", l0_max_lines());
+    let summary = collect_status(data_dir, project_root, max_lines);
+    if doctor_mode && has_flag(argv, "--deep") {
+        let deep = doctor_deep_check(data_dir);
+        if has_flag(argv, "--json") {
+            let base_json = status_to_json(&summary);
+            let trimmed = slice(base_json, 0, len(base_json) - 1);
+            print(trimmed + ",\"deep\":" + doctor_deep_to_json(&deep) + "}");
+        } else {
+            let _w = write_stdout(status_to_text(&summary, doctor_mode));
+            let _d = write_stdout(doctor_deep_to_text(&deep));
+        }
+        if deep.error_count > 0 {
+            exit(1);
+        }
+        return;
+    }
+    if has_flag(argv, "--json") {
+        print(status_to_json(&summary));
+    } else {
+        let _w = write_stdout(status_to_text(&summary, doctor_mode));
+    }
+}
+
+fn main_cmd_setup(argv: &Vec[string], ci: i64) -> () {
+    let data_dir = main_data_dir(argv);
+    var agent = "";
+    if ci + 1 < len(argv) {
+        let candidate = argv[ci + 1];
+        if !starts_with(candidate, "-") {
+            agent = main_owned(candidate);
+        }
+    }
+    if len(agent) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        if len(pos) > 0 {
+            agent = main_owned(pos[0]);
+        }
+    }
+    if len(agent) == 0 {
+        agent = "all";
+    }
+    if !setup_valid_agent(agent) {
+        let _err = write_stderr("memlog setup: unsupported agent '" + main_owned(agent)
+        + "' (expected claude-code|codex|cursor|antigravity|gemini-cli|pi|all)\n");
+        exit(2);
+    }
+    if has_flag(argv, "--json") {
+        if agent == "all" {
+            var names: Vec[string] = Vec[];
+            push(names, "claude-code");
+            push(names, "codex");
+            push(names, "cursor");
+            push(names, "antigravity");
+            push(names, "gemini-cli");
+            push(names, "pi");
+            var items: Vec[string] = Vec[];
+            var i = 0;
+            while i < len(names) {
+                push(items, setup_json(names[i], data_dir));
+                i += 1;
+            }
+            print("{\"agent\":\"all\",\"configs\":[" + join(items, ",") + "]}");
+        } else {
+            print(setup_json(agent, data_dir));
+        }
+    } else {
+        let _w = write_stdout(setup_text(agent, data_dir));
+    }
+}
+
+fn main_cmd_export(argv: &Vec[string], data_dir: &string) -> () {
+    var format = flag_value_or(argv, "--format", "okf");
+    if format != "okf" {
+        let _err = write_stderr("memlog export: unsupported --format '" + format + "' (only okf is supported)\n");
+        exit(2);
+    }
+    var out_dir = flag_value_or(argv, "--out", "");
+    if len(out_dir) == 0 {
+        let pos = main_collect_positionals(argv, 0);
+        var i = 0;
+        while i < len(pos) {
+            if pos[i] != "okf" {
+                out_dir = main_owned(pos[i]);
+                break;
+            }
+            i += 1;
+        }
+    }
+    if len(out_dir) == 0 {
+        let _err = write_stderr("memlog export: --out DIR is required\n");
+        exit(2);
+    }
+    let project_root = flag_value_or(argv, "--project-root", "");
+    match export_okf(data_dir, out_dir, project_root) {
+        Result::Ok(count) => {
+            if has_flag(argv, "--json") {
+                print("{\"format\":\"okf\",\"out\":" + json_quote(out_dir) + ",\"files_written\":" + to_string(count) + "}");
+            } else {
+                print("exported OKF bundle to " + out_dir + " (" + to_string(count) + " files)");
+            }
+        }
+        Result::Err(reason) => {
+            let message = "memlog export: " + reason + "\n";
+            let _err = write_stderr(message);
+            exit(1);
+        }
     }
 }
 
@@ -431,33 +629,170 @@ fn main_cmd_eval(argv: &Vec[string], data_dir: &string) -> () {
     if !exists(golden) {
         let message = "memlog eval: golden file not found: " + main_owned(golden) + "\n";
         let _err = write_stderr(message);
-        exit(2);
+        exit(1);
     }
     var events_path = flag_value_or(argv, "--events", "");
     if len(events_path) == 0 {
-        let existing = load_events_from_data_dir(data_dir);
-        if len(existing) == 0 {
-            var base = ".";
-            match current_dir() {
-                ReadResult::Ok(here) => { base = main_owned(here); }
-                ReadResult::Err(_) => {}
-            }
-            let sample = child(child(child(base, "eval"), "sessions"), "sample_cn_code.jsonl");
-            if exists(sample) {
-                events_path = sample;
+        var base = ".";
+        match current_dir() {
+            ReadResult::Ok(here) => { base = main_owned(here); }
+            ReadResult::Err(_) => {}
+        }
+        let sample = child(child(child(base, "eval"), "sessions"), "sample_cn_code.jsonl");
+        if exists(sample) {
+            events_path = sample;
+        }
+    }
+    if len(events_path) == 0 || !exists(events_path) {
+        let message = "memlog eval: events file not found: " + main_owned(events_path) + "\n";
+        let _err = write_stderr(message);
+        exit(1);
+    }
+    let requested_now = main_i64_option(argv, "--now", 0);
+    let suite = eval_suite_run(events_path, golden, requested_now);
+    if suite.total_cases <= 0 {
+        let _err = write_stderr("memlog eval: no valid cases or events to evaluate\n");
+        exit(1);
+    }
+    let only_failed = has_flag(argv, "--only-failed");
+    let json_mode = has_flag(argv, "--json");
+    let save_baseline = flag_value_or(argv, "--save-baseline", "");
+    let baseline_path = flag_value_or(argv, "--baseline", "");
+    let threshold = main_f64_option(argv, "--threshold", 0.01);
+    if threshold < 0.0 {
+        let _err = write_stderr("memlog eval: --threshold must be >= 0\n");
+        exit(1);
+    }
+
+    var has_baseline = false;
+    var has_regression = false;
+    var regressions_json = "[]";
+    var regressions_text = "";
+    if len(baseline_path) > 0 {
+        let baseline = eval_baseline_load(baseline_path);
+        if !baseline.ok {
+            let _err = write_stderr("memlog eval: " + main_owned(baseline.error) + "\n");
+            exit(1);
+        }
+        has_baseline = true;
+        let regression = eval_check_regression(&suite, &baseline, threshold);
+        has_regression = regression.has_regression;
+        if has_regression {
+            let reg_full = eval_regression_json(&regression);
+            let prefix = "{\"has_regression\":true,\"regressions\":";
+            regressions_json = main_owned(reg_full);
+            regressions_text = eval_regression_text(&regression);
+        }
+    }
+
+    if len(save_baseline) > 0 {
+        match eval_baseline_save(save_baseline, &suite) {
+            StatusResult::Ok => {}
+            StatusResult::Err(reason) => {
+                let _err = write_stderr("memlog eval: save baseline failed: " + main_owned(reason) + "\n");
+                exit(1);
             }
         }
     }
-    var report = memlog_eval(data_dir, golden);
-    if len(events_path) > 0 {
-        report = memlog_eval_file(events_path, golden);
+
+    var body = "";
+    if json_mode {
+        let suite_json = eval_suite_json(&suite, only_failed);
+        let trimmed = slice(suite_json, 0, len(suite_json) - 1);
+        var reg_flag = "false";
+        if has_regression {
+            reg_flag = "true";
+        }
+        body = trimmed + ",\"has_regression\":" + reg_flag
+            + ",\"regressions\":" + main_owned(regressions_json) + "}";
+    } else {
+        body = "cases=" + to_string(suite.total_cases)
+            + " recall@5=" + to_string(suite.recall_at_5)
+            + " recall@10=" + to_string(suite.recall_at_10)
+            + " mrr=" + to_string(suite.mrr)
+            + " ndcg@10=" + to_string(suite.ndcg_at_10)
+            + " stale_acc=" + to_string(suite.stale_accuracy) + "\n"
+            + eval_suite_text(&suite, only_failed);
+        if has_baseline {
+            if has_regression {
+                body += "\nbaseline regressions: yes\n" + main_owned(regressions_text) + "\n";
+            } else {
+                body += "\nbaseline regressions: no\n";
+            }
+        }
     }
-    print("cases=" + to_string(report.total_cases)
-    + " recall@5=" + to_string(report.recall_at_5)
-    + " recall@10=" + to_string(report.recall_at_10)
-    + " mrr=" + to_string(report.mrr)
-    + " ndcg@10=" + to_string(report.ndcg_at_10)
-    + " stale_acc=" + to_string(report.stale_accuracy));
+
+    let out_path = flag_value_or(argv, "--out", "");
+    if len(out_path) > 0 {
+        match write_atomic(out_path, body) {
+            StatusResult::Ok => {}
+            StatusResult::Err(reason) => {
+                let _err = write_stderr("memlog eval: --out write failed: " + main_owned(reason) + "\n");
+                exit(1);
+            }
+        }
+    }
+    print(body);
+
+    if has_baseline {
+        if has_regression {
+            exit(2);
+        }
+        return;
+    }
+    if !has_flag(argv, "--no-fail") {
+        if suite.recall_at_5 < 0.96
+            || suite.recall_at_10 < 1.0
+            || suite.mrr < 0.97
+            || suite.ndcg_at_10 < 0.95
+            || suite.stale_accuracy < 1.0 {
+            let _err = write_stderr("memlog eval: metrics below baseline thresholds\n");
+            exit(1);
+        }
+    }
+}
+
+fn main_cmd_explain(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    var query = flag_value_or(argv, "--query", "");
+    if len(query) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        query = main_join_from(&pos, 0);
+    }
+    if len(query) == 0 {
+        let _err = write_stderr("memlog explain: query is required\n");
+        exit(2);
+    }
+    let project_root = flag_value_or(argv, "--project-root", "");
+    let file_filter = flag_value_or(argv, "--file-filter", "");
+    let target_event_id = flag_value_or(argv, "--event", "");
+    let limit = main_i64_option(argv, "--limit", 5);
+    var now_ts = now_seconds();
+    match flag_value(argv, "--now") {
+        ReadResult::Ok(value) => {
+            match parse_int(value) {
+                IntResult::Ok(ts) => { now_ts = ts; }
+                IntResult::Err(_) => {
+                    let _err = write_stderr("memlog explain: --now must be an integer\n");
+                    exit(2);
+                }
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    let report = memlog_explain(
+        data_dir,
+        main_owned(query),
+        main_owned(project_root),
+        main_owned(file_filter),
+        main_owned(target_event_id),
+        now_ts,
+        limit
+    );
+    if has_flag(argv, "--json") {
+        print(explain_to_json(&report));
+    } else {
+        print(explain_to_text(&report));
+    }
 }
 
 fn main() {
@@ -499,6 +834,10 @@ fn main() {
         main_cmd_search(&argv, ci, data_dir);
         return;
     }
+    if cmd == "explain" {
+        main_cmd_explain(&argv, ci, data_dir);
+        return;
+    }
     if cmd == "read" {
         main_cmd_read(&argv, ci, data_dir);
         return;
@@ -509,6 +848,22 @@ fn main() {
     }
     if cmd == "sleep" {
         main_cmd_sleep(&argv, data_dir);
+        return;
+    }
+    if cmd == "status" {
+        main_cmd_status_or_doctor(&argv, data_dir, false);
+        return;
+    }
+    if cmd == "doctor" {
+        main_cmd_status_or_doctor(&argv, data_dir, true);
+        return;
+    }
+    if cmd == "setup" {
+        main_cmd_setup(&argv, ci);
+        return;
+    }
+    if cmd == "export" {
+        main_cmd_export(&argv, data_dir);
         return;
     }
     if cmd == "eval" {

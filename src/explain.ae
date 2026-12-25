@@ -1,0 +1,288 @@
+// Readable diagnostics for the shared BM25 scoring kernel (src/index.ae).
+
+use "./types.ae";
+use "./store.ae";
+use "./index.ae";
+use "./mcp.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+fn explain_bool(value: bool) -> string {
+    if value { return "true"; }
+    return "false";
+}
+
+fn explain_f64(value: f64) -> string {
+    if value != value {
+        return "0.0";
+    }
+    let text = to_string(value);
+    if text == "inf" || text == "-inf" || text == "nan" || text == "-nan" || len(text) == 0 {
+        return "0.0";
+    }
+    return text;
+}
+
+fn explain_string_array(items: &Vec[string]) -> string {
+    var parts: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(items) {
+        push(parts, json_quote(items[i]));
+        i += 1;
+    }
+    return "[" + join(parts, ",") + "]";
+}
+
+fn explain_term_json(term: &ExplainTerm) -> string {
+    return "{"
+        + json_quote("token") + ":" + json_quote(term.token)
+        + "," + json_quote("tf") + ":" + to_string(term.tf)
+        + "," + json_quote("df") + ":" + to_string(term.df)
+        + "," + json_quote("idf") + ":" + explain_f64(term.idf)
+        + "," + json_quote("bm25_contrib") + ":" + explain_f64(term.bm25_contrib)
+        + "}";
+}
+
+fn explain_score_json(score: &ExplainScore) -> string {
+    var terms: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(score.matched_terms) {
+        push(terms, explain_term_json(&score.matched_terms[i]));
+        i += 1;
+    }
+    return "{"
+        + json_quote("bm25_raw") + ":" + explain_f64(score.bm25_raw)
+        + "," + json_quote("raw_weight") + ":" + explain_f64(score.raw_weight)
+        + "," + json_quote("role_factor") + ":" + explain_f64(score.role_factor)
+        + "," + json_quote("tool_len_factor") + ":" + explain_f64(score.tool_len_factor)
+        + "," + json_quote("effective_weight") + ":" + explain_f64(score.effective_weight)
+        + "," + json_quote("stale") + ":" + explain_bool(score.stale)
+        + "," + json_quote("stale_factor") + ":" + explain_f64(score.stale_factor)
+        + "," + json_quote("age_days") + ":" + explain_f64(score.age_days)
+        + "," + json_quote("decay_factor") + ":" + explain_f64(score.decay_factor)
+        + "," + json_quote("final_score") + ":" + explain_f64(score.final_score)
+        + "," + json_quote("matched_terms") + ":[" + join(terms, ",") + "]"
+        + "," + json_quote("unmatched_terms") + ":" + explain_string_array(&score.unmatched_terms)
+        + "}";
+}
+
+fn explain_doc_json(doc: &ExplainDoc) -> string {
+    var out = "{"
+        + json_quote("event_id") + ":" + json_quote(doc.event_id)
+        + "," + json_quote("session_id") + ":" + json_quote(doc.session_id)
+        + "," + json_quote("project_root") + ":" + json_quote(doc.project_root)
+        + "," + json_quote("timestamp") + ":" + to_string(doc.timestamp)
+        + "," + json_quote("touched_files") + ":" + json_quote(doc.touched_files)
+        + "," + json_quote("snippet") + ":" + json_quote(doc.snippet)
+        + "," + json_quote("score") + ":" + explain_score_json(&doc.score);
+    out += explain_flat_score_fields(&doc.score);
+    return out + "}";
+}
+
+fn explain_flat_score_fields(score: &ExplainScore) -> string {
+    return "," + json_quote("bm25_raw") + ":" + explain_f64(score.bm25_raw)
+        + "," + json_quote("raw_weight") + ":" + explain_f64(score.raw_weight)
+        + "," + json_quote("role_factor") + ":" + explain_f64(score.role_factor)
+        + "," + json_quote("tool_len_factor") + ":" + explain_f64(score.tool_len_factor)
+        + "," + json_quote("effective_weight") + ":" + explain_f64(score.effective_weight)
+        + "," + json_quote("stale") + ":" + explain_bool(score.stale)
+        + "," + json_quote("stale_factor") + ":" + explain_f64(score.stale_factor)
+        + "," + json_quote("age_days") + ":" + explain_f64(score.age_days)
+        + "," + json_quote("decay_factor") + ":" + explain_f64(score.decay_factor)
+        + "," + json_quote("final_score") + ":" + explain_f64(score.final_score)
+        + "," + json_quote("matched_terms") + ":" + explain_matched_terms_json(score)
+        + "," + json_quote("unmatched_terms") + ":" + explain_string_array(&score.unmatched_terms);
+}
+
+fn explain_matched_terms_json(score: &ExplainScore) -> string {
+    var terms: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(score.matched_terms) {
+        push(terms, explain_term_json(&score.matched_terms[i]));
+        i += 1;
+    }
+    return "[" + join(terms, ",") + "]";
+}
+
+fn explain_target_json(target: &ExplainTarget) -> string {
+    var out = "{"
+        + json_quote("requested") + ":" + explain_bool(target.requested)
+        + "," + json_quote("event_id") + ":" + json_quote(target.event_id)
+        + "," + json_quote("found") + ":" + explain_bool(target.found)
+        + "," + json_quote("filter_reason") + ":" + json_quote(target.filter_reason)
+        + "," + json_quote("rank") + ":" + to_string(target.rank)
+        + "," + json_quote("score") + ":" + explain_score_json(&target.score);
+    out += explain_flat_score_fields(&target.score);
+    return out + "}";
+}
+
+pub fn explain_to_json(report: &ExplainResult) -> string {
+    var docs_json: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(report.docs) {
+        push(docs_json, explain_doc_json(&report.docs[i]));
+        i += 1;
+    }
+    var docs_array_a = "[" + join(docs_json, ",") + "]";
+    var docs_array_b = "[" + join(docs_json, ",") + "]";
+    var out = "{"
+        + json_quote("query_tokens") + ":" + explain_string_array(&report.query_tokens)
+        + "," + json_quote("total_docs") + ":" + to_string(report.total_docs)
+        + "," + json_quote("candidate_docs") + ":" + to_string(report.candidate_docs)
+        + "," + json_quote("matched_docs") + ":" + to_string(report.matched_docs)
+        + "," + json_quote("avgdl") + ":" + explain_f64(report.avgdl)
+        + "," + json_quote("docs") + ":" + docs_array_a
+        + "," + json_quote("results") + ":" + docs_array_b
+        + "," + json_quote("target") + ":" + explain_target_json(&report.target);
+    if report.target.requested {
+        out += "," + json_quote("target_event_id") + ":" + json_quote(report.target.event_id)
+            + "," + json_quote("found") + ":" + explain_bool(report.target.found)
+            + "," + json_quote("filter_reason") + ":" + json_quote(report.target.filter_reason)
+            + "," + json_quote("rank") + ":" + to_string(report.target.rank)
+            + "," + json_quote("unmatched_terms") + ":" + explain_string_array(&report.target.score.unmatched_terms);
+    }
+    return out + "}";
+}
+
+fn explain_terms_text(score: &ExplainScore) -> string {
+    var parts: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(score.matched_terms) {
+        push(parts, explain_term_text(&score.matched_terms[i]));
+        i += 1;
+    }
+    return join(parts, " ");
+}
+
+fn explain_term_text(term: &ExplainTerm) -> string {
+    return term.token + "(tf=" + to_string(term.tf)
+        + ",df=" + to_string(term.df)
+        + ",idf=" + explain_f64(term.idf)
+        + ",bm25=" + explain_f64(term.bm25_contrib) + ")";
+}
+
+fn explain_score_text(score: &ExplainScore) -> string {
+    return "bm25_raw=" + explain_f64(score.bm25_raw)
+        + " raw_weight=" + explain_f64(score.raw_weight)
+        + " role_factor=" + explain_f64(score.role_factor)
+        + " tool_len_factor=" + explain_f64(score.tool_len_factor)
+        + " effective_weight=" + explain_f64(score.effective_weight)
+        + " stale=" + explain_bool(score.stale)
+        + " stale_factor=" + explain_f64(score.stale_factor)
+        + " age_days=" + explain_f64(score.age_days)
+        + " decay_factor=" + explain_f64(score.decay_factor)
+        + " final_score=" + explain_f64(score.final_score)
+        + " matched=[" + explain_terms_text(score) + "]"
+        + " unmatched=" + explain_string_array(&score.unmatched_terms);
+}
+
+pub fn explain_to_text(report: &ExplainResult) -> string {
+    var out_lines: Vec[string] = Vec[];
+    push(out_lines, "query_tokens=" + explain_string_array(&report.query_tokens));
+    push(out_lines, "total_docs=" + to_string(report.total_docs)
+        + " candidate_docs=" + to_string(report.candidate_docs)
+        + " matched_docs=" + to_string(report.matched_docs)
+        + " avgdl=" + explain_f64(report.avgdl));
+    var i = 0;
+    while i < len(report.docs) {
+        push(out_lines, explain_doc_line(i + 1, &report.docs[i]));
+        i += 1;
+    }
+    if report.target.requested {
+        if !report.target.found {
+            push(out_lines, "target " + report.target.event_id + " filter_reason=" + report.target.filter_reason);
+        } else {
+            push(out_lines, "target " + report.target.event_id
+                + " rank=" + to_string(report.target.rank)
+                + " filter_reason=" + json_quote(report.target.filter_reason)
+                + " " + explain_score_text(&report.target.score));
+        }
+    }
+    return join(out_lines, "\n");
+}
+
+fn explain_doc_line(rank: i64, doc: &ExplainDoc) -> string {
+    return to_string(rank) + ". " + doc.event_id
+        + " project_root=" + doc.project_root
+        + " touched_files=" + doc.touched_files
+        + " " + explain_score_text(&doc.score);
+}
+
+fn explain_load_stale_flags(data_dir: &string) -> Map[string, i64] {
+    var flags: Map[string, i64] = map_new();
+    let index_lines = jsonl_read_valid(memlog_index_path(data_dir));
+    var i = 0;
+    while i < len(index_lines) {
+        let doc = json_parse(index_lines[i]);
+        if doc.ok && json_kind(&doc, doc.root) == 5 {
+            let id_node = json_member(&doc, doc.root, "id");
+            if id_node >= 0 && json_kind(&doc, id_node) == 3 {
+                let id = json_text(&doc, id_node);
+                let stale_node = json_member(&doc, doc.root, "stale");
+                if stale_node >= 0 && json_kind(&doc, stale_node) == 1 {
+                    if json_boolean(&doc, stale_node) {
+                        flags[id] = 1;
+                    } else {
+                        flags[id] = 0;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return flags;
+}
+
+fn explain_stale_of(flags: &Map[string, i64], event_id: &string) -> bool {
+    match map_get(flags, event_id) {
+        IntResult::Ok(value) => { return value != 0; }
+        IntResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn explain_build_index(data_dir: &string) -> MemoryIndex {
+    var idx = index_new();
+    let events = load_events_from_data_dir(data_dir);
+    let stale_flags = explain_load_stale_flags(data_dir);
+    explain_index_events(&mut idx, &events, stale_flags);
+    return idx;
+}
+
+fn explain_index_events(
+idx: &mut MemoryIndex,
+events: &Vec[Event],
+stale_flags: Map[string, i64]
+) -> () {
+    var i = 0;
+    while i < len(events) {
+        let event_id = slice(events[i].id, 0, len(events[i].id));
+        let stale = explain_stale_of(&stale_flags, event_id);
+        let _added = index_add_event(&mut idx, &events[i], stale);
+        i += 1;
+    }
+}
+
+pub fn memlog_explain(
+data_dir: &string,
+query: string,
+project_root: string,
+file_filter: string,
+target_event_id: string,
+now_ts: i64,
+limit: i64
+) -> ExplainResult {
+    var idx = explain_build_index(data_dir);
+    let trimmed = trim(project_root);
+    var normalized_root = "";
+    if len(trimmed) > 0 {
+        let slashed = replace(trimmed, "\\", "/");
+        normalized_root = normalize(slashed);
+        while len(normalized_root) > 1 && ends_with(normalized_root, "/") && !ends_with(normalized_root, ":/") {
+            normalized_root = slice(normalized_root, 0, len(normalized_root) - 1);
+        }
+    }
+    return index_explain(&idx, query, normalized_root, file_filter, target_event_id, now_ts, limit);
+}

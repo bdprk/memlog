@@ -1,0 +1,154 @@
+use "./paths.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/core/json_value.ae";
+use "../../ae/ae/std/core/string_utils.ae";
+
+fn setup_owned(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn setup_toml_quote(text: &string) -> string {
+    var escaped = replace(text, "\\", "\\\\");
+    escaped = replace(escaped, "\"", "\\\"");
+    return "\"" + escaped + "\"";
+}
+
+fn setup_canonical_agent(agent: &string) -> string {
+    let name = to_lower_ascii(trim(agent));
+    if name == "claude" || name == "claude_code" || name == "claude-code" {
+        return "claude-code";
+    }
+    if name == "gemini" || name == "gemini_cli" || name == "gemini-cli" {
+        return "gemini-cli";
+    }
+    if name == "anti-gravity" || name == "antigravity" {
+        return "antigravity";
+    }
+    if name == "cursor" || name == "codex" || name == "pi" || name == "all" {
+        return name;
+    }
+    return "";
+}
+
+pub fn setup_valid_agent(agent: &string) -> bool {
+    return len(setup_canonical_agent(agent)) > 0;
+}
+
+fn setup_mcp_args_json(data_dir: &string) -> string {
+    return "[\"mcp-serve\",\"--data-dir\"," + json_quote(data_dir) + "]";
+}
+
+fn setup_json_snippet(data_dir: &string) -> string {
+    let exe = memlog_exe_path();
+    return "{\n"
+    + "  \"mcpServers\": {\n"
+    + "    \"memlog\": {\n"
+    + "      \"command\": " + json_quote(exe) + ",\n"
+    + "      \"args\": [\"mcp-serve\", \"--data-dir\", " + json_quote(data_dir) + "]\n"
+    + "    }\n"
+    + "  }\n"
+    + "}";
+}
+
+fn setup_toml_snippet(data_dir: &string) -> string {
+    let exe = memlog_exe_path();
+    return "[mcp_servers.memlog]\n"
+    + "command = " + setup_toml_quote(exe) + "\n"
+    + "args = [\"mcp-serve\", \"--data-dir\", " + setup_toml_quote(data_dir) + "]\n"
+    + "enabled = true";
+}
+
+fn setup_block(lang: &string, body: &string) -> string {
+    return "```" + lang + "\n" + body + "\n```";
+}
+
+fn setup_single_section(agent: &string, data_dir: &string) -> string {
+    let abs_data = memlog_abs_dir(data_dir);
+    let json_snip = setup_json_snippet(abs_data);
+    let toml_snip = setup_toml_snippet(abs_data);
+    let common_note = "当前 memlog.exe 绝对路径：" + memlog_exe_path()
+        + "\n当前 --data-dir 绝对路径：" + abs_data + "（原始传入值：" + data_dir + "）\n";
+    if agent == "claude-code" {
+        return "## Claude Code\n"
+        + "接入说明：将以下 JSON 合并到用户配置 `~/.claude.json` 的 `mcpServers`，或项目根目录 `.mcp.json`；也可执行 `claude mcp add --scope user memlog -- <memlog.exe> mcp-serve --data-dir <data_dir>`。\n"
+        + "配置文件位置：`~/.claude.json`（用户级）或 `.mcp.json`（项目级）\n"
+        + common_note
+        + setup_block("json", json_snip) + "\n";
+    }
+    if agent == "codex" {
+        return "## Codex\n"
+        + "接入说明：将以下 TOML 片段追加到 `~/.codex/config.toml`（重启 Codex 后生效），或在 JSON 配置场景使用下方等价 JSON。\n"
+        + "配置文件位置：`~/.codex/config.toml`\n"
+        + common_note
+        + setup_block("toml", toml_snip) + "\n"
+        + "等价 JSON 片段（如使用 JSON MCP 配置文件）：\n"
+        + setup_block("json", json_snip) + "\n";
+    }
+    if agent == "cursor" {
+        return "## Cursor\n"
+        + "接入说明：将以下 JSON 合并到全局 `~/.cursor/mcp.json` 或项目 `.cursor/mcp.json` 的 `mcpServers` 字段，然后在 Cursor Settings -> MCP 中启用 memlog。\n"
+        + "配置文件位置：`~/.cursor/mcp.json` 或 `.cursor/mcp.json`\n"
+        + common_note
+        + setup_block("json", json_snip) + "\n";
+    }
+    if agent == "antigravity" {
+        return "## Antigravity\n"
+        + "接入说明：将以下 JSON 合并到 Antigravity 的 MCP 配置文件 `~/.gemini/antigravity/mcp_config.json`（或 IDE 设置中的 MCP 配置 `mcpServers`）中。\n"
+        + "配置文件位置：`~/.gemini/antigravity/mcp_config.json`\n"
+        + common_note
+        + setup_block("json", json_snip) + "\n";
+    }
+    if agent == "gemini-cli" {
+        return "## Gemini CLI\n"
+        + "接入说明：将以下 JSON 合并到 `~/.gemini/settings.json` 的 `mcpServers` 字段，或在项目 `.gemini/settings.json` 中配置。\n"
+        + "配置文件位置：`~/.gemini/settings.json`\n"
+        + common_note
+        + setup_block("json", json_snip) + "\n";
+    }
+    if agent == "pi" {
+        return "## Pi\n"
+        + "接入说明：将以下 JSON 合并到 `~/.pi/agent/mcp.json` 的 `mcpServers` 字段；若使用 stdio 配置扩展，也可按 `command` + `args` 直接挂载 `mcp-serve`。\n"
+        + "配置文件位置：`~/.pi/agent/mcp.json`\n"
+        + common_note
+        + setup_block("json", json_snip) + "\n";
+    }
+    return "";
+}
+
+pub fn setup_text(agent: &string, data_dir: &string) -> string {
+    let canonical = setup_canonical_agent(agent);
+    if canonical == "all" {
+        var out = "# memlog MCP 接入配置\n\n";
+        out += "以下配置已填入当前可执行文件绝对路径 `" + memlog_exe_path() + "` 与数据目录 `" + memlog_abs_dir(data_dir) + "`。\n";
+        out += "可用工具：`memory_profile_get`、`memory_profile_update`、`memory_search`、`memory_read_context`、`memory_record`、`memory_status`。\n\n";
+        out += setup_single_section("claude-code", data_dir) + "\n";
+        out += setup_single_section("codex", data_dir) + "\n";
+        out += setup_single_section("cursor", data_dir) + "\n";
+        out += setup_single_section("antigravity", data_dir) + "\n";
+        out += setup_single_section("gemini-cli", data_dir) + "\n";
+        out += setup_single_section("pi", data_dir) + "\n";
+        return out;
+    }
+    return setup_single_section(canonical, data_dir);
+}
+
+pub fn setup_json(agent: &string, data_dir: &string) -> string {
+    let canonical = setup_canonical_agent(agent);
+    let abs_data = memlog_abs_dir(data_dir);
+    var format = "json";
+    var snippet = setup_json_snippet(abs_data);
+    if canonical == "codex" {
+        format = "toml";
+        snippet = setup_toml_snippet(abs_data);
+    }
+    return "{"
+    + "\"agent\":" + json_quote(canonical)
+    + ",\"format\":" + json_quote(format)
+    + ",\"command\":" + json_quote(memlog_exe_path())
+    + ",\"data_dir\":" + json_quote(abs_data)
+    + ",\"snippet\":" + json_quote(snippet)
+    + ",\"json_snippet\":" + json_quote(setup_json_snippet(abs_data))
+    + ",\"toml_snippet\":" + json_quote(setup_toml_snippet(abs_data))
+    + ",\"markdown\":" + json_quote(setup_text(canonical, data_dir))
+    + "}";
+}

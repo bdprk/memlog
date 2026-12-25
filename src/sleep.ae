@@ -7,6 +7,10 @@ use "./ingest.ae";
 use "./index.ae";
 use "../../ae/ae/std/core/json_value.ae";
 use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
+use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/std/env.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
 use "../../ae/ae/std/std/path.ae";
 use "../../ae/ae/std/core/utf8.ae";
 use "../../ae/ae/std/core/string_utils.ae";
@@ -1727,4 +1731,1077 @@ fn deep_looks_like_path(token: &string) -> bool {
 
 pub fn deep_sleep_run_with_cursor(data_dir: &string, project_root: &string) -> DeepSleepResult {
     return deep_sleep_run(data_dir, project_root);
+}
+
+// ---------------------------------------------------------------------------
+// L0 budget / anti-bloat health, sleep mutex, state file, and gated auto sleep
+// ---------------------------------------------------------------------------
+
+fn lifecycle_positive_env(name: &string, fallback: i64) -> i64 {
+    match env(name) {
+        ReadResult::Ok(raw) => {
+            match parse_int(trim(raw)) {
+                IntResult::Ok(value) => {
+                    if value > 0 {
+                        return value;
+                    }
+                }
+                IntResult::Err(_) => {}
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return fallback;
+}
+
+pub fn l0_default_max_lines() -> i64 {
+    return 200;
+}
+
+pub fn l0_max_lines() -> i64 {
+    return lifecycle_positive_env("MEMLOG_L0_MAX_LINES", l0_default_max_lines());
+}
+
+pub fn sleep_default_lock_timeout() -> i64 {
+    return lifecycle_positive_env("MEMLOG_SLEEP_LOCK_TIMEOUT", 600);
+}
+
+pub struct L0FileHealth {
+    path: string,
+    exists: bool,
+    lines: i64,
+    max_lines: i64,
+    over_budget: bool,
+    duplicate_count: i64,
+    broken_reference_count: i64,
+    issues: i64,
+}
+
+pub struct L0HealthReport {
+    healthy: bool,
+    max_lines: i64,
+    files_checked: i64,
+    total_lines: i64,
+    max_file_lines: i64,
+    over_budget_files: i64,
+    duplicate_count: i64,
+    duplicate_line_count: i64,
+    broken_reference_count: i64,
+    broken_path_count: i64,
+    issues: i64,
+    warnings: Vec[string],
+    file_reports: Vec[L0FileHealth],
+}
+
+fn lifecycle_json_bool(value: bool) -> string {
+    if value {
+        return "true";
+    }
+    return "false";
+}
+
+fn lifecycle_json_str_array(items: &Vec[string]) -> string {
+    var out = "[";
+    var i = 0;
+    while i < len(items) {
+        if i > 0 {
+            out += ",";
+        }
+        out += json_quote(items[i]);
+        i += 1;
+    }
+    return out + "]";
+}
+
+fn lifecycle_shorten(text: &string, max_len: i64) -> string {
+    if len(text) <= max_len {
+        return sleep_copy(text);
+    }
+    return truncate_utf8(text, max_len) + "...";
+}
+
+pub fn check_l0_health(data_dir: &string, project_root: &string, max_lines: i64) -> L0HealthReport {
+    var limit = max_lines;
+    if limit <= 0 {
+        limit = l0_max_lines();
+    }
+    let root_arg = trim(project_root);
+    let files = profile_l0_files(data_dir);
+    var report = L0HealthReport {
+        healthy: true,
+        max_lines: limit,
+        files_checked: 0,
+        total_lines: 0,
+        max_file_lines: 0,
+        over_budget_files: 0,
+        duplicate_count: 0,
+        duplicate_line_count: 0,
+        broken_reference_count: 0,
+        broken_path_count: 0,
+        issues: 0,
+        warnings: Vec[],
+        file_reports: Vec[],
+    };
+    var seen_broken_paths: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(files) {
+        let path = files[i];
+        let path_copy = sleep_copy(path);
+        var text = "";
+        var file_exists = false;
+        match read_text(path_copy) {
+            ReadResult::Ok(value) => {
+                text = sleep_copy(value);
+                file_exists = true;
+            }
+            ReadResult::Err(_) => {}
+        }
+        var line_count = 0;
+        if len(text) > 0 {
+            line_count = len(lines(text));
+        }
+        let over_budget = line_count > limit;
+        let text_copy = sleep_copy(text);
+        let checked = sleep_deep_check(text_copy, sleep_copy(root_arg), path_copy);
+        let duplicates = checked.duplicate_rules;
+        let broken_items = checked.broken_references;
+        var broken: Vec[BrokenReference] = Vec[];
+        var bi = 0;
+        while bi < len(broken_items) {
+            let item = broken_items[bi];
+            var keep = true;
+            if len(root_arg) == 0 {
+                let posix = replace(item.reference, "\\", "/");
+                if !is_absolute(posix) && !contains(posix, "/") {
+                    keep = false;
+                }
+            }
+            if keep && exists(item.resolved_path) {
+                keep = false;
+            }
+            if keep {
+                push(broken, item);
+            }
+            bi += 1;
+        }
+        var duplicate_extra = 0;
+        var di = 0;
+        while di < len(duplicates) {
+            duplicate_extra += duplicates[di].count - 1;
+            di += 1;
+        }
+        var file_issues = duplicate_extra + len(broken);
+        if over_budget {
+            file_issues += 1;
+        }
+        report.files_checked += 1;
+        report.total_lines += line_count;
+        if line_count > report.max_file_lines {
+            report.max_file_lines = line_count;
+        }
+        if over_budget {
+            report.over_budget_files += 1;
+            push(report.warnings,
+                sleep_copy(path) + " exceeds budget: " + to_string(line_count) + " > " + to_string(limit) + " lines");
+        }
+        report.duplicate_count += len(duplicates);
+        report.duplicate_line_count += duplicate_extra;
+        report.broken_reference_count += len(broken);
+        report.issues += file_issues;
+        bi = 0;
+        while bi < len(broken) {
+            let bp = sleep_copy(broken[bi].resolved_path);
+            match map_get(seen_broken_paths, bp) {
+                IntResult::Ok(_) => {}
+                IntResult::Err(_) => {
+                    seen_broken_paths[bp] = 1;
+                    report.broken_path_count += 1;
+                }
+            }
+            push(report.warnings,
+                sleep_copy(path) + ":" + to_string(broken[bi].line) + " broken file reference "
+                + sleep_copy(broken[bi].reference) + " (" + sleep_copy(broken[bi].reason) + ")");
+            bi += 1;
+        }
+        di = 0;
+        while di < len(duplicates) {
+            push(report.warnings,
+                sleep_copy(path) + ":" + to_string(duplicates[di].first_line) + " duplicate rule ("
+                + to_string(duplicates[di].count) + " occurrences): "
+                + lifecycle_shorten(duplicates[di].rule, 80));
+            di += 1;
+        }
+        push(report.file_reports, L0FileHealth {
+            path: sleep_copy(path),
+            exists: file_exists,
+            lines: line_count,
+            max_lines: limit,
+            over_budget: over_budget,
+            duplicate_count: len(duplicates),
+            broken_reference_count: len(broken),
+            issues: file_issues,
+        });
+        i += 1;
+    }
+    report.healthy = report.issues == 0;
+    return report;
+}
+
+pub fn l0_health_to_json(report: &L0HealthReport) -> string {
+    var out = "{\"healthy\":" + lifecycle_json_bool(report.healthy)
+        + ",\"max_lines\":" + to_string(report.max_lines)
+        + ",\"files_checked\":" + to_string(report.files_checked)
+        + ",\"total_lines\":" + to_string(report.total_lines)
+        + ",\"max_file_lines\":" + to_string(report.max_file_lines)
+        + ",\"over_budget_files\":" + to_string(report.over_budget_files)
+        + ",\"duplicate_count\":" + to_string(report.duplicate_count)
+        + ",\"duplicate_line_count\":" + to_string(report.duplicate_line_count)
+        + ",\"broken_reference_count\":" + to_string(report.broken_reference_count)
+        + ",\"broken_path_count\":" + to_string(report.broken_path_count)
+        + ",\"issues\":" + to_string(report.issues)
+        + ",\"warnings\":" + lifecycle_json_str_array(&report.warnings)
+        + ",\"file_reports\":[";
+    var i = 0;
+    while i < len(report.file_reports) {
+        if i > 0 {
+            out += ",";
+        }
+        out += "{\"path\":" + json_quote(report.file_reports[i].path)
+            + ",\"exists\":" + lifecycle_json_bool(report.file_reports[i].exists)
+            + ",\"lines\":" + to_string(report.file_reports[i].lines)
+            + ",\"max_lines\":" + to_string(report.file_reports[i].max_lines)
+            + ",\"over_budget\":" + lifecycle_json_bool(report.file_reports[i].over_budget)
+            + ",\"duplicate_count\":" + to_string(report.file_reports[i].duplicate_count)
+            + ",\"broken_reference_count\":" + to_string(report.file_reports[i].broken_reference_count)
+            + ",\"issues\":" + to_string(report.file_reports[i].issues) + "}";
+        i += 1;
+    }
+    return out + "]}";
+}
+
+pub fn l0_health_json(report: &L0HealthReport) -> string {
+    return l0_health_to_json(report);
+}
+
+pub fn sleep_lock_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "sleep.lock");
+}
+
+pub fn sleep_state_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "sleep_state.json");
+}
+
+fn sleep_guard_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "sleep.lock.guard");
+}
+
+struct SleepLockFileRecord {
+    exists: bool,
+    timestamp: i64,
+    token: string,
+}
+
+fn sleep_lock_optional_i64(doc: &JsonDoc, root: i64, key: &string) -> i64 {
+    let node = json_member(doc, root, key);
+    if node < 0 {
+        return -1;
+    }
+    let kind = json_kind(doc, node);
+    if kind == 2 {
+        match parse_int(json_number_text(doc, node)) {
+            IntResult::Ok(value) => { return value; }
+            IntResult::Err(_) => { return -1; }
+        }
+    }
+    if kind == 3 {
+        match parse_int(trim(json_text(doc, node))) {
+            IntResult::Ok(value) => { return value; }
+            IntResult::Err(_) => { return -1; }
+        }
+    }
+    return -1;
+}
+
+fn sleep_lock_normalize_ts(value: i64) -> i64 {
+    if value > 100000000000 {
+        return value / 1000;
+    }
+    return value;
+}
+
+fn sleep_read_lock_record(path: &string) -> SleepLockFileRecord {
+    var out = SleepLockFileRecord { exists: false, timestamp: 0, token: "" };
+    if !exists(path) {
+        return out;
+    }
+    out.exists = true;
+    match try_file_info(path) {
+        FileResult::Ok(meta) => { out.timestamp = meta.mtime; }
+        FileResult::Err(_) => {}
+    }
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let cleaned = trim(text);
+            if len(cleaned) == 0 {
+                return out;
+            }
+            let doc = json_parse(cleaned);
+            if doc.ok && json_kind(&doc, doc.root) == 5 {
+                var ts = sleep_lock_optional_i64(&doc, doc.root, "timestamp");
+                if ts <= 0 { ts = sleep_lock_optional_i64(&doc, doc.root, "created_at"); }
+                if ts <= 0 { ts = sleep_lock_optional_i64(&doc, doc.root, "started_at"); }
+                if ts <= 0 { ts = sleep_lock_optional_i64(&doc, doc.root, "ts"); }
+                if ts > 0 {
+                    out.timestamp = sleep_lock_normalize_ts(ts);
+                }
+                let token_node = json_member(&doc, doc.root, "token");
+                if token_node >= 0 && json_kind(&doc, token_node) == 3 {
+                    out.token = sleep_copy(json_text(&doc, token_node));
+                }
+            } else {
+                match parse_int(cleaned) {
+                    IntResult::Ok(value) => {
+                        if value > 0 {
+                            out.timestamp = sleep_lock_normalize_ts(value);
+                        }
+                    }
+                    IntResult::Err(_) => {}
+                }
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return out;
+}
+
+fn sleep_effective_timeout(timeout_seconds: i64) -> i64 {
+    if timeout_seconds > 0 {
+        return timeout_seconds;
+    }
+    return sleep_default_lock_timeout();
+}
+
+pub struct SleepLockInfo {
+    locked: bool,
+    stale: bool,
+    path: string,
+    timestamp: i64,
+    age_seconds: i64,
+    timeout_seconds: i64,
+}
+
+pub fn sleep_lock_info(data_dir: &string, timeout_seconds: i64) -> SleepLockInfo {
+    let timeout = sleep_effective_timeout(timeout_seconds);
+    let path = sleep_lock_path(data_dir);
+    let guard_path = sleep_guard_path(data_dir);
+    let rec = sleep_read_lock_record(path);
+    let now = now_seconds();
+    var age = 0;
+    if rec.timestamp > 0 {
+        age = now - rec.timestamp;
+        if age < 0 {
+            age = 0;
+        }
+    }
+    var locked = false;
+    var stale = false;
+    if rec.exists {
+        if age >= timeout {
+            stale = true;
+        } else {
+            locked = true;
+        }
+    }
+    if !locked && is_dir(child(data_dir, "l1")) {
+        let h = lock_file(guard_path, true, false);
+        if h > 0 {
+            let _u = unlock_file(h);
+        } else if h == -2 {
+            locked = true;
+        }
+    }
+    return SleepLockInfo {
+        locked: locked,
+        stale: stale,
+        path: sleep_copy(path),
+        timestamp: rec.timestamp,
+        age_seconds: age,
+        timeout_seconds: timeout,
+    };
+}
+
+pub struct SleepLock {
+    path: string,
+    guard_path: string,
+    handle_ts: i64,
+    token: string,
+    acquired: bool,
+    handle: i64,
+}
+
+pub fn sleep_lock_acquire(data_dir: &string, timeout_seconds: i64) -> SleepLock {
+    let timeout = sleep_effective_timeout(timeout_seconds);
+    let l1 = child(data_dir, "l1");
+    if !is_dir(l1) {
+        let _made = mkdir(l1);
+    }
+    let path = sleep_lock_path(data_dir);
+    let guard_path = sleep_guard_path(data_dir);
+    var out = SleepLock {
+        path: sleep_copy(path),
+        guard_path: sleep_copy(guard_path),
+        handle_ts: 0,
+        token: "",
+        acquired: false,
+        handle: 0,
+    };
+    let deadline_ms = now_millis() + 1500;
+    while true {
+        let handle = lock_file(guard_path, true, false);
+        if handle <= 0 {
+            if now_millis() >= deadline_ms {
+                return out;
+            }
+            let _slept = sleep_millis(100);
+            continue;
+        }
+        out.handle = handle;
+        let rec = sleep_read_lock_record(path);
+        let now = now_seconds();
+        var is_held_file = false;
+        if rec.exists {
+            let age = now - rec.timestamp;
+            if age < timeout {
+                is_held_file = true;
+            }
+        }
+        if is_held_file {
+            let _u = unlock_file(out.handle);
+            out.handle = 0;
+            if now_millis() >= deadline_ms {
+                return out;
+            }
+            let _slept = sleep_millis(100);
+            continue;
+        }
+        let stamp = now_millis();
+        let token = "sleep-" + to_string(now_seconds()) + "-" + to_string(stamp) + "-" + to_string(handle);
+        let body = "{\"timestamp\":" + to_string(now)
+            + ",\"created_at\":" + to_string(now)
+            + ",\"started_at\":" + to_string(now)
+            + ",\"token\":" + json_quote(token)
+            + ",\"timeout_seconds\":" + to_string(timeout) + "}";
+        match write_text(path, body) {
+            WriteResult::Ok(_) => {
+                out.token = token;
+                out.handle_ts = now;
+                out.acquired = true;
+                return out;
+            }
+            WriteResult::Err(_) => {
+                let _u = unlock_file(out.handle);
+                out.handle = 0;
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
+pub fn sleep_lock_release(lock: &mut SleepLock) -> () {
+    if lock.acquired {
+        let rec = sleep_read_lock_record(lock.path);
+        if rec.exists && len(lock.token) > 0 && rec.token == lock.token {
+            let _removed = remove(lock.path);
+        }
+        lock.acquired = false;
+    }
+    if lock.handle > 0 {
+        let _u = unlock_file(lock.handle);
+        lock.handle = 0;
+    }
+    lock.token = "";
+}
+
+pub struct SleepState {
+    last_shallow_ts: i64,
+    last_deep_ts: i64,
+    last_event_count: i64,
+    last_session_count: i64,
+    last_auto_action: string,
+    last_auto_ts: i64,
+    last_deep_session_ids: Vec[string],
+}
+
+fn sleep_state_empty() -> SleepState {
+    return SleepState {
+        last_shallow_ts: 0,
+        last_deep_ts: 0,
+        last_event_count: 0,
+        last_session_count: 0,
+        last_auto_action: "",
+        last_auto_ts: 0,
+        last_deep_session_ids: Vec[],
+    };
+}
+
+fn sleep_state_doc_i64(doc: &JsonDoc, root: i64, key: &string) -> i64 {
+    let node = json_member(doc, root, key);
+    if node < 0 || json_kind(doc, node) != 2 {
+        return 0;
+    }
+    match parse_int(json_number_text(doc, node)) {
+        IntResult::Ok(value) => { return value; }
+        IntResult::Err(_) => { return 0; }
+    }
+}
+
+pub fn sleep_state_load(data_dir: &string) -> SleepState {
+    var state = sleep_state_empty();
+    match read_text(sleep_state_path(data_dir)) {
+        ReadResult::Ok(text) => {
+            let doc = json_parse(trim(text));
+            if !doc.ok || json_kind(&doc, doc.root) != 5 {
+                return sleep_state_empty();
+            }
+            state.last_shallow_ts = sleep_state_doc_i64(&doc, doc.root, "last_shallow_ts");
+            state.last_deep_ts = sleep_state_doc_i64(&doc, doc.root, "last_deep_ts");
+            state.last_event_count = sleep_state_doc_i64(&doc, doc.root, "last_event_count");
+            state.last_session_count = sleep_state_doc_i64(&doc, doc.root, "last_session_count");
+            state.last_auto_ts = sleep_state_doc_i64(&doc, doc.root, "last_auto_ts");
+            let action_node = json_member(&doc, doc.root, "last_auto_action");
+            if action_node >= 0 && json_kind(&doc, action_node) == 3 {
+                state.last_auto_action = sleep_copy(json_text(&doc, action_node));
+            }
+            let ids_node = json_member(&doc, doc.root, "last_deep_session_ids");
+            if ids_node >= 0 && json_kind(&doc, ids_node) == 4 {
+                let count = json_count(&doc, ids_node);
+                var i = 0;
+                while i < count {
+                    let item = json_child(&doc, ids_node, i);
+                    if item >= 0 && json_kind(&doc, item) == 3 {
+                        push(state.last_deep_session_ids, sleep_copy(json_text(&doc, item)));
+                    }
+                    i += 1;
+                }
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return state;
+}
+
+pub fn sleep_state_to_json(state: &SleepState) -> string {
+    return "{\"last_shallow_ts\":" + to_string(state.last_shallow_ts)
+        + ",\"last_deep_ts\":" + to_string(state.last_deep_ts)
+        + ",\"last_event_count\":" + to_string(state.last_event_count)
+        + ",\"last_session_count\":" + to_string(state.last_session_count)
+        + ",\"last_auto_action\":" + json_quote(state.last_auto_action)
+        + ",\"last_auto_ts\":" + to_string(state.last_auto_ts)
+        + ",\"last_deep_session_ids\":" + lifecycle_json_str_array(&state.last_deep_session_ids)
+        + "}";
+}
+
+pub fn sleep_state_save(data_dir: &string, state: &SleepState) -> bool {
+    let l1 = child(data_dir, "l1");
+    if !is_dir(l1) {
+        let _made = mkdir(l1);
+    }
+    match write_atomic(sleep_state_path(data_dir), sleep_state_to_json(state)) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn sleep_count_sessions(events: &Vec[Event]) -> i64 {
+    var seen: Map[string, i64] = map_new();
+    var count = 0;
+    var i = 0;
+    while i < len(events) {
+        let sid = sleep_copy(events[i].session_id);
+        if len(sid) > 0 {
+            match map_get(seen, sid) {
+                IntResult::Ok(_) => {}
+                IntResult::Err(_) => {
+                    seen[sid] = 1;
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sleep_session_ids_of(events: &Vec[Event]) -> Vec[string] {
+    var ids: Vec[string] = Vec[];
+    var seen: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(events) {
+        let sid = sleep_copy(events[i].session_id);
+        if len(sid) > 0 {
+            match map_get(seen, sid) {
+                IntResult::Ok(_) => {}
+                IntResult::Err(_) => {
+                    seen[sid] = 1;
+                    push(ids, sleep_copy(sid));
+                }
+            }
+        }
+        i += 1;
+    }
+    return ids;
+}
+
+fn sleep_new_sessions_since_deep(events: &Vec[Event], state: &SleepState) -> i64 {
+    if state.last_deep_ts > 0 && len(state.last_deep_session_ids) == 0 {
+        let diff = sleep_count_sessions(events) - state.last_session_count;
+        if diff > 0 {
+            return diff;
+        }
+        return 0;
+    }
+    var seen_deep: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(state.last_deep_session_ids) {
+        seen_deep[state.last_deep_session_ids[i]] = 1;
+        i += 1;
+    }
+    var seen_now: Map[string, i64] = map_new();
+    var count = 0;
+    i = 0;
+    while i < len(events) {
+        let sid = sleep_copy(events[i].session_id);
+        if len(sid) > 0 {
+            var already = false;
+            match map_get(seen_now, sid) {
+                IntResult::Ok(_) => { already = true; }
+                IntResult::Err(_) => {}
+            }
+            if !already {
+                seen_now[sid] = 1;
+                var in_deep = false;
+                match map_get(seen_deep, sid) {
+                    IntResult::Ok(_) => { in_deep = true; }
+                    IntResult::Err(_) => {}
+                }
+                if !in_deep {
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+pub struct SleepRunReport {
+    mode: string,
+    executed: bool,
+    skipped: bool,
+    reason: string,
+    locked: bool,
+    indexed: i64,
+    stale: i64,
+    l0_issues: i64,
+    l0_over_budget_files: i64,
+    l0_warnings: Vec[string],
+    event_count: i64,
+    session_count: i64,
+    new_events: i64,
+    new_sessions: i64,
+    last_shallow_ts: i64,
+    last_deep_ts: i64,
+    issues: i64,
+    newly_indexed: i64,
+    action: string,
+    requested_mode: string,
+    new_sessions_since_deep: i64,
+}
+
+pub fn sleep_run_report_to_json(report: &SleepRunReport) -> string {
+    return "{\"mode\":" + json_quote(report.mode)
+        + ",\"requested_mode\":" + json_quote(report.requested_mode)
+        + ",\"action\":" + json_quote(report.action)
+        + ",\"executed\":" + lifecycle_json_bool(report.executed)
+        + ",\"skipped\":" + lifecycle_json_bool(report.skipped)
+        + ",\"reason\":" + json_quote(report.reason)
+        + ",\"locked\":" + lifecycle_json_bool(report.locked)
+        + ",\"indexed\":" + to_string(report.indexed)
+        + ",\"newly_indexed\":" + to_string(report.newly_indexed)
+        + ",\"stale\":" + to_string(report.stale)
+        + ",\"issues\":" + to_string(report.issues)
+        + ",\"l0_issues\":" + to_string(report.l0_issues)
+        + ",\"l0_over_budget_files\":" + to_string(report.l0_over_budget_files)
+        + ",\"l0_warnings\":" + lifecycle_json_str_array(&report.l0_warnings)
+        + ",\"event_count\":" + to_string(report.event_count)
+        + ",\"session_count\":" + to_string(report.session_count)
+        + ",\"new_events\":" + to_string(report.new_events)
+        + ",\"new_sessions\":" + to_string(report.new_sessions)
+        + ",\"new_sessions_since_deep\":" + to_string(report.new_sessions_since_deep)
+        + ",\"last_shallow_ts\":" + to_string(report.last_shallow_ts)
+        + ",\"last_deep_ts\":" + to_string(report.last_deep_ts)
+        + "}";
+}
+
+pub fn sleep_run_report_json(report: &SleepRunReport) -> string {
+    return sleep_run_report_to_json(report);
+}
+
+fn sleep_l1_index_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "index.dat");
+}
+
+fn sleep_index_entry_json(ev: &Event, stale: bool) -> string {
+    var snippet = sleep_copy(ev.content);
+    if len(snippet) > 240 {
+        snippet = truncate_utf8(snippet, 240) + "...";
+    }
+    return "{" + json_quote("id") + ":" + json_quote(ev.id)
+        + "," + json_quote("session_id") + ":" + json_quote(ev.session_id)
+        + "," + json_quote("project_root") + ":" + json_quote(ev.project_root)
+        + "," + json_quote("timestamp") + ":" + to_string(ev.timestamp)
+        + "," + json_quote("stale") + ":" + lifecycle_json_bool(stale)
+        + "," + json_quote("touched_files") + ":" + json_quote(ev.touched_files)
+        + "," + json_quote("snippet") + ":" + json_quote(snippet) + "}";
+}
+
+fn sleep_index_read_existing(path: &string) -> Map[string, i64] {
+    var seen: Map[string, i64] = map_new();
+    var text = "";
+    match read_text(path) {
+        ReadResult::Ok(value) => {
+            text = sleep_copy(value);
+            let rows = lines(text);
+            var i = 0;
+            while i < len(rows) {
+                let row = trim(rows[i]);
+                if len(row) > 0 {
+                    let doc = json_parse(row);
+                    if doc.ok && json_kind(&doc, doc.root) == 5 {
+                        let id_node = json_member(&doc, doc.root, "id");
+                        if id_node >= 0 && json_kind(&doc, id_node) == 3 {
+                            let id = json_text(&doc, id_node);
+                            if len(id) > 0 {
+                                var stale_val = 0;
+                                let stale_node = json_member(&doc, doc.root, "stale");
+                                if stale_node >= 0 && json_kind(&doc, stale_node) == 1 {
+                                    if json_boolean(&doc, stale_node) {
+                                        stale_val = 1;
+                                    }
+                                }
+                                seen[id] = stale_val;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return seen;
+}
+
+fn sleep_run_shallow_locked(
+    data_dir: &string,
+    events: &Vec[Event],
+    project_root: &string,
+    compact: bool
+) -> Vec[i64] {
+    let report = shallow_sleep_report(events, project_root);
+    let table = stale_mark_table(&report.marks);
+    let index_path = sleep_l1_index_path(data_dir);
+    var existing: Map[string, i64] = map_new();
+    existing = sleep_index_read_existing(index_path);
+    var old_text = "";
+    match read_text(index_path) {
+        ReadResult::Ok(value) => { old_text = sleep_copy(value); }
+        ReadResult::Err(_) => {}
+    }
+
+    if compact {
+        var body = "";
+        var i = 0;
+        var changed = 0;
+        while i < len(events) {
+            if i > 0 {
+                body += "\n";
+            }
+            let id = sleep_copy(events[i].id);
+            let stale_now = stale_mark_lookup(&table, id);
+            var stale_int = 0;
+            if stale_now {
+                stale_int = 1;
+            }
+            var known = false;
+            var old_stale = 0;
+            match map_get(existing, id) {
+                IntResult::Ok(value) => {
+                    known = true;
+                    old_stale = value;
+                }
+                IntResult::Err(_) => {}
+            }
+            if !known || old_stale != stale_int {
+                changed += 1;
+            }
+            body += sleep_index_entry_json(&events[i], stale_now);
+            i += 1;
+        }
+        if len(body) > 0 {
+            body += "\n";
+        }
+        match write_atomic(index_path, body) {
+            StatusResult::Ok => {}
+            StatusResult::Err(_) => {}
+        }
+        var stats: Vec[i64] = Vec[];
+        push(stats, report.stale_count);
+        push(stats, changed);
+        return stats;
+    }
+
+    var additions = "";
+    var newly_indexed = 0;
+    var i = 0;
+    while i < len(events) {
+        let id = sleep_copy(events[i].id);
+        let stale_now = stale_mark_lookup(&table, id);
+        var stale_int = 0;
+        if stale_now {
+            stale_int = 1;
+        }
+        var known = false;
+        var old_stale = 0;
+        match map_get(existing, id) {
+            IntResult::Ok(value) => {
+                known = true;
+                old_stale = value;
+            }
+            IntResult::Err(_) => {}
+        }
+        if !known || old_stale != stale_int {
+            additions += sleep_index_entry_json(&events[i], stale_now) + "\n";
+            newly_indexed += 1;
+            existing[id] = stale_int;
+        }
+        i += 1;
+    }
+    if len(additions) > 0 {
+        var append_body = sleep_copy(additions);
+        if len(old_text) > 0 {
+            let raw_bytes = bytes(old_text);
+            let last_byte = raw_bytes[len(raw_bytes) - 1];
+            if last_byte != 10 && last_byte != 13 {
+                append_body = "\n" + sleep_copy(additions);
+            }
+        }
+        match append_text(index_path, append_body) {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(_) => {
+                var merged = sleep_copy(old_text);
+                merged += sleep_copy(append_body);
+                let _w = write_atomic(index_path, merged);
+            }
+        }
+    }
+    var stats: Vec[i64] = Vec[];
+    push(stats, report.stale_count);
+    push(stats, newly_indexed);
+    return stats;
+}
+
+fn sleep_apply_shallow_state(state: &mut SleepState, event_count: i64, session_count: i64, now: i64) -> () {
+    state.last_shallow_ts = now;
+    state.last_event_count = event_count;
+    state.last_session_count = session_count;
+}
+
+fn sleep_apply_deep_state(state: &mut SleepState, events: &Vec[Event], event_count: i64, session_count: i64, now: i64) -> () {
+    state.last_shallow_ts = now;
+    state.last_deep_ts = now;
+    state.last_event_count = event_count;
+    state.last_session_count = session_count;
+    state.last_deep_session_ids = sleep_session_ids_of(events);
+}
+
+fn sleep_fill_report_counts(
+    report: &mut SleepRunReport,
+    events: &Vec[Event],
+    state: &SleepState,
+    event_count: i64,
+    session_count: i64
+) -> () {
+    report.event_count = event_count;
+    report.session_count = session_count;
+    report.new_events = event_count - state.last_event_count;
+    var diff_sessions = session_count - state.last_session_count;
+    if diff_sessions < 0 {
+        diff_sessions = 0;
+    }
+    report.new_sessions = diff_sessions;
+    report.new_sessions_since_deep = sleep_new_sessions_since_deep(events, state);
+    report.last_shallow_ts = state.last_shallow_ts;
+    report.last_deep_ts = state.last_deep_ts;
+}
+
+fn sleep_run_locked(
+    data_dir: &string,
+    mode: &string,
+    force: bool,
+    project_root: &string
+) -> SleepRunReport {
+    let events = load_events_from_data_dir(sleep_copy(data_dir));
+    let event_count = len(events);
+    let session_count = sleep_count_sessions(&events);
+    var state = sleep_state_load(sleep_copy(data_dir));
+    let now = now_seconds();
+    var report = sleep_empty_run_report(mode);
+    report.event_count = event_count;
+    report.session_count = session_count;
+    report.last_shallow_ts = state.last_shallow_ts;
+    report.last_deep_ts = state.last_deep_ts;
+
+    let l2_changed = event_count != state.last_event_count || (state.last_shallow_ts == 0 && event_count > 0);
+    let pre_new_events = event_count - state.last_event_count;
+    var pre_new_sessions = session_count - state.last_session_count;
+    if pre_new_sessions < 0 {
+        pre_new_sessions = 0;
+    }
+    let pre_new_sessions_since_deep = sleep_new_sessions_since_deep(&events, &state);
+    var do_shallow = mode == "shallow";
+    var do_deep = mode == "deep";
+    if mode == "auto" {
+        let need_shallow = force || l2_changed;
+        let deep_interval_ok = state.last_deep_ts == 0 || now - state.last_deep_ts >= 86400;
+        let new_sessions_since_deep = sleep_new_sessions_since_deep(&events, &state);
+        let need_deep = force || (deep_interval_ok && new_sessions_since_deep >= 3);
+        if need_deep {
+            do_deep = true;
+            do_shallow = false;
+        } else if need_shallow {
+            do_shallow = true;
+        } else {
+            do_shallow = false;
+        }
+    }
+
+    if !do_shallow && !do_deep {
+        report.mode = "none";
+        report.action = "none";
+        report.executed = false;
+        report.skipped = true;
+        report.locked = false;
+        report.reason = "auto sleep gates not met";
+        sleep_fill_report_counts(&mut report, &events, &state, event_count, session_count);
+        report.new_sessions = pre_new_sessions_since_deep;
+        state.last_auto_action = "skipped";
+        state.last_auto_ts = now;
+        let _saved = sleep_state_save(data_dir, &state);
+        return report;
+    }
+
+    if do_deep {
+        let shallow_stats = sleep_run_shallow_locked(data_dir, &events, project_root, true);
+        report.stale = shallow_stats[0];
+        report.newly_indexed = shallow_stats[1];
+        report.indexed = event_count;
+        let health = check_l0_health(data_dir, project_root, l0_max_lines());
+        report.l0_issues = health.issues;
+        report.l0_over_budget_files = health.over_budget_files;
+        report.issues = health.issues;
+        var wi = 0;
+        while wi < len(health.warnings) {
+            push(report.l0_warnings, sleep_copy(health.warnings[wi]));
+            wi += 1;
+        }
+        sleep_apply_deep_state(&mut state, &events, event_count, session_count, now);
+        report.mode = "deep";
+        report.action = "deep";
+        if mode == "auto" {
+            state.last_auto_action = "deep";
+        } else {
+            state.last_auto_action = "manual_deep";
+        }
+    } else {
+        let shallow_stats = sleep_run_shallow_locked(data_dir, &events, project_root, false);
+        report.stale = shallow_stats[0];
+        report.newly_indexed = shallow_stats[1];
+        report.indexed = event_count;
+        sleep_apply_shallow_state(&mut state, event_count, session_count, now);
+        report.mode = "shallow";
+        report.action = "shallow";
+        if mode == "auto" {
+            state.last_auto_action = "shallow";
+        } else {
+            state.last_auto_action = "manual_shallow";
+        }
+    }
+    state.last_auto_ts = now;
+    report.executed = true;
+    report.skipped = false;
+    report.reason = "ok";
+    report.new_events = pre_new_events;
+    report.new_sessions = pre_new_sessions;
+    report.new_sessions_since_deep = pre_new_sessions_since_deep;
+    report.last_shallow_ts = state.last_shallow_ts;
+    report.last_deep_ts = state.last_deep_ts;
+    let _saved = sleep_state_save(data_dir, &state);
+    return report;
+}
+
+fn sleep_empty_run_report(mode: &string) -> SleepRunReport {
+    return SleepRunReport {
+        mode: sleep_copy(mode),
+        executed: false,
+        skipped: false,
+        reason: "",
+        locked: false,
+        indexed: 0,
+        stale: 0,
+        l0_issues: 0,
+        l0_over_budget_files: 0,
+        l0_warnings: Vec[],
+        event_count: 0,
+        session_count: 0,
+        new_events: 0,
+        new_sessions: 0,
+        last_shallow_ts: 0,
+        last_deep_ts: 0,
+        issues: 0,
+        newly_indexed: 0,
+        action: "none",
+        requested_mode: sleep_copy(mode),
+        new_sessions_since_deep: 0,
+    };
+}
+
+pub fn memlog_run_sleep(data_dir: &string, mode: &string, force: bool, project_root: &string) -> SleepRunReport {
+    let l1 = child(data_dir, "l1");
+    if !is_dir(l1) {
+        let _made_l1 = mkdir(l1);
+    }
+    let l2 = l2_dir(data_dir);
+    if !is_dir(l2) {
+        let _made_l2 = mkdir(l2);
+    }
+    var run_mode = to_lower_ascii(trim(mode));
+    if len(run_mode) == 0 {
+        run_mode = "shallow";
+    }
+    var lock = sleep_lock_acquire(data_dir, sleep_default_lock_timeout());
+    var report = sleep_empty_run_report(run_mode);
+    if !lock.acquired {
+        report.executed = false;
+        report.skipped = true;
+        report.reason = "sleep lock is held by another process";
+        report.locked = true;
+        report.action = "skipped";
+    } else {
+        report = sleep_run_locked(data_dir, run_mode, force, project_root);
+    }
+    sleep_lock_release(&mut lock);
+    return report;
 }

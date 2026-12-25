@@ -1,0 +1,808 @@
+// Deep read-only integrity diagnostics for L2 JSONL, offsets.json, and L1/L2 sync.
+
+use "./store.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+pub struct DoctorDeepIssue {
+    severity: string,
+    code: string,
+    section: string,
+    line: i64,
+    byte_offset: i64,
+    source: string,
+    event_id: string,
+    field: string,
+    offset: i64,
+    file_size: i64,
+    pending_bytes: i64,
+    message: string,
+    fix: string,
+}
+
+pub struct DoctorDeepReport {
+    ok: bool,
+    error_count: i64,
+    warning_count: i64,
+    l2_total_lines: i64,
+    l2_valid_events: i64,
+    l2_duplicate_event_ids: i64,
+    offsets_entries: i64,
+    offsets_pending_bytes: i64,
+    l1_indexed_events: i64,
+    l1_missing_events: i64,
+    l1_orphan_events: i64,
+    issues: Vec[DoctorDeepIssue],
+    repair_commands: Vec[string],
+}
+
+fn doc_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn doc_json_bool(value: bool) -> string {
+    if value { return "true"; }
+    return "false";
+}
+
+fn doc_json_nullable_i64(value: i64) -> string {
+    if value < 0 { return "null"; }
+    return to_string(value);
+}
+
+fn doc_valid_role(role: &string) -> bool {
+    return role == "user"
+        || role == "assistant"
+        || role == "tool"
+        || role == "decision";
+}
+
+fn doc_valid_lexeme(lexeme: &string) -> bool {
+    if len(lexeme) == 0 { return false; }
+    let raw = bytes(lexeme);
+    var i = 0;
+    var digits = 0;
+    while i < len(raw) {
+        let b = raw[i];
+        if b >= 48 && b <= 57 {
+            digits += 1;
+            i += 1;
+            continue;
+        }
+        if i == 0 && (b == 46 || b == 45 || b == 43) {
+            i += 1;
+            continue;
+        }
+        if b == 46 || b == 101 || b == 69 {
+            i += 1;
+            continue;
+        }
+        if (b == 45 || b == 43) && i > 0 && (raw[i - 1] == 101 || raw[i - 1] == 69) {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    return digits > 0;
+}
+
+fn doc_valid_weight_text(lexeme: &string) -> bool {
+    if !doc_valid_lexeme(lexeme) { return false; }
+    match parse_float(lexeme) {
+        FloatResult::Ok(value) => {
+            if value != value { return false; }
+            if abs(value) > 1.7976931348623157e308 { return false; }
+            return value > 0.0;
+        }
+        FloatResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+fn doc_trim_text(text: &string) -> string {
+    var start = 0;
+    let total = len(text);
+    while start < total {
+        let raw = bytes(slice(text, start, start + 1));
+        let b = raw[0];
+        if b != 32 && b != 9 && b != 13 && b != 10 { break; }
+        start += 1;
+    }
+    var end = total;
+    while end > start {
+        let raw = bytes(slice(text, end - 1, end));
+        let b = raw[0];
+        if b != 32 && b != 9 && b != 13 && b != 10 { break; }
+        end -= 1;
+    }
+    return slice(text, start, end);
+}
+
+fn doc_offset_parse(lexeme: &string) -> i64 {
+    if !doc_valid_lexeme(lexeme) { return -1; }
+    match parse_int(lexeme) {
+        IntResult::Ok(value) => {
+            if value < 0 { return -1; }
+            return value;
+        }
+        IntResult::Err(_) => { return -1; }
+    }
+    return -1;
+}
+
+fn doc_source_exists(source: &string) -> bool {
+    if len(source) == 0 { return false; }
+    if exists(source) { return true; }
+    let normalized = replace(source, "\\", "/");
+    if normalized != source && exists(normalized) {
+        return true;
+    }
+    let raw = bytes(source);
+    var colon = -1;
+    var i = 0;
+    while i < len(raw) {
+        if raw[i] == 58 { colon = i; break; }
+        i += 1;
+    }
+    if colon > 0 && colon + 2 <= len(source) {
+        let tail = slice(source, colon + 1, len(source));
+        if exists(tail) { return true; }
+        let slash_tail = slice(source, colon + 2, len(source));
+        if exists(slash_tail) { return true; }
+        let norm_tail = replace(tail, "\\", "/");
+        if norm_tail != tail && exists(norm_tail) { return true; }
+    }
+    return false;
+}
+
+fn doc_source_size(source: &string) -> i64 {
+    match info(source) {
+        FileResult::Ok(meta) => {
+            if !meta.is_dir { return meta.size; }
+        }
+        FileResult::Err(_) => {}
+    }
+    let normalized = replace(source, "\\", "/");
+    if normalized != source {
+        match info(normalized) {
+            FileResult::Ok(meta) => {
+                if !meta.is_dir { return meta.size; }
+            }
+            FileResult::Err(_) => {}
+        }
+    }
+    let raw = bytes(source);
+    var colon = -1;
+    var i = 0;
+    while i < len(raw) {
+        if raw[i] == 58 { colon = i; break; }
+        i += 1;
+    }
+    if colon > 0 && colon + 2 <= len(source) {
+        let tail = slice(source, colon + 1, len(source));
+        match info(tail) {
+            FileResult::Ok(meta) => {
+                if !meta.is_dir { return meta.size; }
+            }
+            FileResult::Err(_) => {}
+        }
+        let slash_tail = slice(source, colon + 2, len(source));
+        match info(slash_tail) {
+            FileResult::Ok(meta) => {
+                if !meta.is_dir { return meta.size; }
+            }
+            FileResult::Err(_) => {}
+        }
+        let norm_tail = replace(tail, "\\", "/");
+        if norm_tail != tail {
+            match info(norm_tail) {
+                FileResult::Ok(meta) => {
+                    if !meta.is_dir { return meta.size; }
+                }
+                FileResult::Err(_) => {}
+            }
+        }
+    }
+    return -1;
+}
+
+fn doc_new_issue(
+    severity: &string,
+    code: &string,
+    section: &string,
+    message: &string,
+    fix: &string
+) -> DoctorDeepIssue {
+    return DoctorDeepIssue {
+        severity: doc_copy(severity),
+        code: doc_copy(code),
+        section: doc_copy(section),
+        line: -1,
+        byte_offset: -1,
+        source: "",
+        event_id: "",
+        field: "",
+        offset: -1,
+        file_size: -1,
+        pending_bytes: -1,
+        message: doc_copy(message),
+        fix: doc_copy(fix),
+    };
+}
+
+fn doc_push_issue(report: &mut DoctorDeepReport, issue: DoctorDeepIssue) -> () {
+    if issue.severity == "error" {
+        report.error_count += 1;
+    } else {
+        report.warning_count += 1;
+    }
+    push(report.issues, issue);
+}
+
+fn doc_add_repair(report: &mut DoctorDeepReport, command: &string) -> () {
+    var found = false;
+    var i = 0;
+    while i < len(report.repair_commands) {
+        if report.repair_commands[i] == command {
+            found = true;
+            break;
+        }
+        i += 1;
+    }
+    if !found {
+        push(report.repair_commands, doc_copy(command));
+    }
+}
+
+fn doc_audit_l2(report: &mut DoctorDeepReport, events_path: &string) -> Vec[string] {
+    var l2_ids: Vec[string] = Vec[];
+    var seen_vec: Vec[string] = Vec[];
+    var text = "";
+    match read_text(events_path) {
+        ReadResult::Ok(value) => { text = doc_copy(value); }
+        ReadResult::Err(_) => { return l2_ids; }
+    }
+    let total = len(text);
+    var cursor = 0;
+    var line_no = 0;
+    while cursor < total {
+        let nl = find(slice(text, cursor, total), "\n");
+        var line_end = total;
+        var next = total;
+        match nl {
+            IntResult::Ok(pos) => {
+                line_end = cursor + pos;
+                next = line_end + 1;
+            }
+            IntResult::Err(_) => {}
+        }
+        line_no += 1;
+        var content_end = line_end;
+        if content_end > cursor {
+            let before = bytes(slice(text, content_end - 1, content_end));
+            if before[0] == 13 {
+                content_end -= 1;
+            }
+        }
+        let raw_line = slice(text, cursor, content_end);
+        let line = doc_trim_text(raw_line);
+        report.l2_total_lines += 1;
+        if len(line) == 0 {
+            cursor = next;
+            continue;
+        }
+
+        let parsed = json_parse(line);
+        if !parsed.ok || json_kind(&parsed, parsed.root) != 5 {
+            var issue = doc_new_issue(
+                "error",
+                "invalid_json",
+                "l2",
+                "L2 line is not a valid JSON object",
+                "repair the malformed JSONL line or remove the corrupt trailing write"
+            );
+            issue.line = line_no;
+            issue.byte_offset = cursor;
+            if !parsed.ok {
+                issue.message = "L2 line has invalid JSON: " + doc_copy(parsed.error);
+            }
+            doc_push_issue(report, issue);
+            cursor = next;
+            continue;
+        }
+
+        var id = "";
+        var id_ok = false;
+        let id_node = json_member(&parsed, parsed.root, "id");
+        if id_node >= 0 && json_kind(&parsed, id_node) == 3 {
+            id = json_text(&parsed, id_node);
+            id_ok = len(id) > 0;
+        }
+        var sid_ok = false;
+        let sid_node = json_member(&parsed, parsed.root, "session_id");
+        if sid_node >= 0 && json_kind(&parsed, sid_node) == 3 {
+            sid_ok = len(json_text(&parsed, sid_node)) > 0;
+        }
+        var content_ok = false;
+        let content_node = json_member(&parsed, parsed.root, "content");
+        if content_node >= 0 && json_kind(&parsed, content_node) == 3 {
+            content_ok = true;
+        }
+        let ts_node = json_member(&parsed, parsed.root, "timestamp");
+        let ts_ok = ts_node >= 0
+            && json_kind(&parsed, ts_node) == 2
+            && doc_offset_parse(json_number_text(&parsed, ts_node)) >= 0;
+
+        var missing_fields = "";
+        if !id_ok { missing_fields += " id"; }
+        if !sid_ok { missing_fields += " session_id"; }
+        if !content_ok { missing_fields += " content"; }
+        if !ts_ok { missing_fields += " timestamp"; }
+        if len(missing_fields) > 0 {
+            var issue = doc_new_issue(
+                "error",
+                "missing_required_field",
+                "l2",
+                "L2 line is missing required fields:" + missing_fields,
+                "restore the required Event fields (id/session_id/content/timestamp)"
+            );
+            issue.line = line_no;
+            issue.byte_offset = cursor;
+            if id_ok { issue.event_id = doc_copy(id); }
+            doc_push_issue(report, issue);
+        }
+
+        let role_node = json_member(&parsed, parsed.root, "role");
+        var role_ok = false;
+        if role_node >= 0 && json_kind(&parsed, role_node) == 3 {
+            role_ok = doc_valid_role(json_text(&parsed, role_node));
+        }
+        if !role_ok {
+            var issue = doc_new_issue(
+                "error",
+                "invalid_role",
+                "l2",
+                "L2 line has invalid role (expected user, assistant, tool, or decision)",
+                "correct the role field to a valid Event role"
+            );
+            issue.line = line_no;
+            issue.byte_offset = cursor;
+            issue.field = "role";
+            if id_ok { issue.event_id = doc_copy(id); }
+            doc_push_issue(report, issue);
+        }
+
+        let weight_node = json_member(&parsed, parsed.root, "weight");
+        var weight_ok = true;
+        if weight_node >= 0 {
+            weight_ok = json_kind(&parsed, weight_node) == 2
+                && doc_valid_weight_text(json_number_text(&parsed, weight_node));
+        }
+        if !weight_ok {
+            var issue = doc_new_issue(
+                "error",
+                "invalid_weight",
+                "l2",
+                "L2 line has invalid weight (expected a positive finite number)",
+                "correct the weight field to a positive finite number"
+            );
+            issue.line = line_no;
+            issue.byte_offset = cursor;
+            issue.field = "weight";
+            if id_ok { issue.event_id = doc_copy(id); }
+            doc_push_issue(report, issue);
+        }
+
+        if !(id_ok && sid_ok && content_ok && ts_ok && role_ok && weight_ok) {
+            cursor = next;
+            continue;
+        }
+        push(l2_ids, doc_copy(id));
+        var is_duplicate = false;
+        var si = 0;
+        while si < len(seen_vec) {
+            if seen_vec[si] == id {
+                is_duplicate = true;
+                break;
+            }
+            si += 1;
+        }
+        if is_duplicate {
+                var issue = doc_new_issue(
+                    "error",
+                    "duplicate_event_id",
+                    "l2",
+                    "L2 line repeats event_id",
+                    "keep only one authoritative event per id in the append-only log"
+                );
+                issue.line = line_no;
+                issue.byte_offset = cursor;
+                issue.event_id = doc_copy(id);
+                report.l2_duplicate_event_ids += 1;
+                doc_push_issue(report, issue);
+        } else {
+            push(seen_vec, id);
+            report.l2_valid_events += 1;
+        }
+        cursor = next;
+    }
+    return l2_ids;
+}
+
+fn doc_audit_offset_entry(
+    report: &mut DoctorDeepReport,
+    source: &string,
+    offset: i64
+) -> () {
+    var issue = doc_new_issue(
+        "error",
+        "invalid_offset",
+        "offsets",
+        "offsets.json entry has a negative or non-integer offset",
+        "correct the offset in offsets.json to a non-negative integer"
+    );
+    issue.source = doc_copy(source);
+    issue.offset = offset;
+    if offset < 0 {
+        doc_push_issue(report, issue);
+        return;
+    }
+    if !doc_source_exists(source) {
+        var missing = doc_new_issue(
+            "error",
+            "source_missing",
+            "offsets",
+            "offset source file does not exist",
+            "restore the source log or remove its stale offsets.json entry"
+        );
+        missing.source = doc_copy(source);
+        missing.offset = offset;
+        doc_push_issue(report, missing);
+        return;
+    }
+    let size = doc_source_size(source);
+    if size < 0 {
+        var unreadable = doc_new_issue(
+            "error",
+            "source_missing",
+            "offsets",
+            "offset source file cannot be inspected",
+            "fix file permissions or remove the stale offsets.json entry"
+        );
+        unreadable.source = doc_copy(source);
+        unreadable.offset = offset;
+        doc_push_issue(report, unreadable);
+        return;
+    }
+    if offset > size {
+        var ahead = doc_new_issue(
+            "error",
+            "offset_ahead_of_eof",
+            "offsets",
+            "offset is ahead of source EOF",
+            "rewind the offset in offsets.json to the source file size or smaller"
+        );
+        ahead.source = doc_copy(source);
+        ahead.offset = offset;
+        ahead.file_size = size;
+        doc_push_issue(report, ahead);
+        return;
+    }
+    if offset < size {
+        let pending = size - offset;
+        var warning = doc_new_issue(
+            "warning",
+            "pending_bytes",
+            "offsets",
+            "source has uncollected bytes after the recorded offset",
+            "run memlog ingest --source <path> to collect pending bytes"
+        );
+        warning.source = doc_copy(source);
+        warning.offset = offset;
+        warning.file_size = size;
+        warning.pending_bytes = pending;
+        report.offsets_pending_bytes += pending;
+        doc_push_issue(report, warning);
+    }
+}
+
+fn doc_audit_offsets(report: &mut DoctorDeepReport, offsets_path: &string) -> () {
+    var text = "";
+    match read_text(offsets_path) {
+        ReadResult::Ok(value) => { text = doc_copy(value); }
+        ReadResult::Err(_) => { return; }
+    }
+    let doc = json_parse(text);
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        var issue = doc_new_issue(
+            "error",
+            "invalid_offsets_json",
+            "offsets",
+            "offsets.json is not a valid JSON object",
+            "restore offsets.json as a valid source-path to byte-offset map"
+        );
+        if !doc.ok {
+            issue.message = "offsets.json has invalid JSON: " + doc_copy(doc.error);
+        }
+        doc_push_issue(report, issue);
+        return;
+    }
+    var root = doc.root;
+    let nested = json_member(&doc, root, "offsets");
+    if nested >= 0 && json_kind(&doc, nested) == 5 {
+        root = nested;
+    }
+    let count = json_count(&doc, root);
+    var i = 0;
+    while i < count {
+        let item = json_child(&doc, root, i);
+        let source = json_key(&doc, item);
+        if json_kind(&doc, item) == 2 {
+            report.offsets_entries += 1;
+            let lexeme = json_number_text(&doc, item);
+            let offset = doc_offset_parse(lexeme);
+            doc_audit_offset_entry(report, source, offset);
+        } else {
+            var invalid = doc_new_issue(
+                "error",
+                "invalid_offset",
+                "offsets",
+                "offsets.json entry is not an integer offset",
+                "correct the offset value to a non-negative integer"
+            );
+            invalid.source = doc_copy(source);
+            doc_push_issue(report, invalid);
+        }
+        i += 1;
+    }
+}
+
+fn doc_read_l1_ids(index_path: &string) -> Vec[string] {
+    var ids: Vec[string] = Vec[];
+    var text = "";
+    match read_text(index_path) {
+        ReadResult::Ok(value) => { text = doc_copy(value); }
+        ReadResult::Err(_) => { return ids; }
+    }
+    let rows = lines(text);
+    var i = 0;
+    while i < len(rows) {
+        let row = trim(rows[i]);
+        if len(row) > 0 {
+            let parsed = json_parse(row);
+            if parsed.ok && json_kind(&parsed, parsed.root) == 5 {
+                let id_node = json_member(&parsed, parsed.root, "id");
+                if id_node >= 0 && json_kind(&parsed, id_node) == 3 {
+                    let id = json_text(&parsed, id_node);
+                    if len(id) > 0 {
+                        push(ids, doc_copy(id));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return ids;
+}
+
+fn doc_audit_l1_sync(
+    report: &mut DoctorDeepReport,
+    data_dir: &string,
+    l2_ids: &Vec[string]
+) -> () {
+    let index_path = child(child(data_dir, "l1"), "index.dat");
+    let l1_ids = doc_read_l1_ids(index_path);
+    let valid_l2 = len(l2_ids);
+    report.l1_indexed_events = len(l1_ids);
+    if !exists(index_path) {
+        if valid_l2 > 0 {
+            var issue = doc_new_issue(
+                "error",
+                "l1_missing",
+                "l1_l2",
+                "L1 index.dat is missing while L2 has valid events",
+                "memlog sleep --deep"
+            );
+            doc_push_issue(report, issue);
+            doc_add_repair(report, "memlog sleep --deep");
+        }
+        return;
+    }
+    var i = 0;
+    while i < len(l2_ids) {
+        i += 1;
+    }
+    i = 0;
+    while i < len(l1_ids) {
+        var in_l2 = false;
+        var j = 0;
+        while j < len(l2_ids) {
+            if l2_ids[j] == l1_ids[i] {
+                in_l2 = true;
+                break;
+            }
+            j += 1;
+        }
+        if !in_l2 {
+                var issue = doc_new_issue(
+                    "error",
+                    "l1_orphan_event",
+                    "l1_l2",
+                    "L1 index contains an event id absent from L2",
+                    "memlog sleep --deep"
+                );
+                issue.event_id = doc_copy(l1_ids[i]);
+                report.l1_orphan_events += 1;
+                doc_push_issue(report, issue);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < len(l2_ids) {
+        var in_l1 = false;
+        var j = 0;
+        while j < len(l1_ids) {
+            if l1_ids[j] == l2_ids[i] {
+                in_l1 = true;
+                break;
+            }
+            j += 1;
+        }
+        if !in_l1 {
+                var issue = doc_new_issue(
+                    "error",
+                    "l1_behind_l2",
+                    "l1_l2",
+                    "L2 event id is not indexed in L1",
+                    "memlog sleep"
+                );
+                issue.event_id = doc_copy(l2_ids[i]);
+                report.l1_missing_events += 1;
+                doc_push_issue(report, issue);
+        }
+        i += 1;
+    }
+    if report.l1_missing_events > 0 {
+        doc_add_repair(report, "memlog sleep");
+    }
+    if report.l1_orphan_events > 0 {
+        doc_add_repair(report, "memlog sleep --deep");
+    }
+}
+
+pub fn doctor_deep_check(data_dir: &string) -> DoctorDeepReport {
+    var report = DoctorDeepReport {
+        ok: true,
+        error_count: 0,
+        warning_count: 0,
+        l2_total_lines: 0,
+        l2_valid_events: 0,
+        l2_duplicate_event_ids: 0,
+        offsets_entries: 0,
+        offsets_pending_bytes: 0,
+        l1_indexed_events: 0,
+        l1_missing_events: 0,
+        l1_orphan_events: 0,
+        issues: Vec[],
+        repair_commands: Vec[],
+    };
+    let events_path = l2_events_path(data_dir);
+    let offsets_path = l2_offsets_path(data_dir);
+    let l2_ids = doc_audit_l2(&mut report, events_path);
+    doc_audit_offsets(&mut report, offsets_path);
+    doc_audit_l1_sync(&mut report, data_dir, &l2_ids);
+    report.ok = report.error_count == 0;
+    return report;
+}
+
+fn doc_issue_to_json(issue: &DoctorDeepIssue) -> string {
+    return "{"
+        + "\"severity\":" + json_quote(issue.severity)
+        + ",\"code\":" + json_quote(issue.code)
+        + ",\"section\":" + json_quote(issue.section)
+        + ",\"line\":" + doc_json_nullable_i64(issue.line)
+        + ",\"byte_offset\":" + doc_json_nullable_i64(issue.byte_offset)
+        + ",\"source\":" + json_quote(issue.source)
+        + ",\"event_id\":" + json_quote(issue.event_id)
+        + ",\"field\":" + json_quote(issue.field)
+        + ",\"offset\":" + doc_json_nullable_i64(issue.offset)
+        + ",\"file_size\":" + doc_json_nullable_i64(issue.file_size)
+        + ",\"pending_bytes\":" + doc_json_nullable_i64(issue.pending_bytes)
+        + ",\"message\":" + json_quote(issue.message)
+        + ",\"fix\":" + json_quote(issue.fix)
+        + "}";
+}
+
+pub fn doctor_deep_to_json(report: &DoctorDeepReport) -> string {
+    var items: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(report.issues) {
+        push(items, doc_issue_to_json(&report.issues[i]));
+        i += 1;
+    }
+    var repairs: Vec[string] = Vec[];
+    i = 0;
+    while i < len(report.repair_commands) {
+        push(repairs, json_quote(report.repair_commands[i]));
+        i += 1;
+    }
+    return "{"
+        + "\"ok\":" + doc_json_bool(report.ok)
+        + ",\"error_count\":" + to_string(report.error_count)
+        + ",\"warning_count\":" + to_string(report.warning_count)
+        + ",\"l2\":{\"total_lines\":" + to_string(report.l2_total_lines)
+        + ",\"valid_events\":" + to_string(report.l2_valid_events)
+        + ",\"duplicate_event_ids\":" + to_string(report.l2_duplicate_event_ids) + "}"
+        + ",\"offsets\":{\"entries\":" + to_string(report.offsets_entries)
+        + ",\"pending_bytes\":" + to_string(report.offsets_pending_bytes) + "}"
+        + ",\"l1_l2\":{\"indexed_events\":" + to_string(report.l1_indexed_events)
+        + ",\"missing_events\":" + to_string(report.l1_missing_events)
+        + ",\"orphan_events\":" + to_string(report.l1_orphan_events) + "}"
+        + ",\"issues\":[" + join(items, ",") + "]"
+        + ",\"repair_commands\":[" + join(repairs, ",") + "]"
+        + "}";
+}
+
+pub fn doctor_deep_to_text(report: &DoctorDeepReport) -> string {
+    var out = "doctor --deep: ";
+    if report.ok {
+        out += "ok";
+    } else {
+        out += "errors=" + to_string(report.error_count);
+    }
+    out += " (errors=" + to_string(report.error_count)
+        + ", warnings=" + to_string(report.warning_count) + ")\n";
+    out += "L2 JSONL: lines=" + to_string(report.l2_total_lines)
+        + " valid_events=" + to_string(report.l2_valid_events)
+        + " duplicate_event_ids=" + to_string(report.l2_duplicate_event_ids) + "\n";
+    out += "offsets.json: entries=" + to_string(report.offsets_entries)
+        + " pending_bytes=" + to_string(report.offsets_pending_bytes) + "\n";
+    out += "L1/L2 sync: indexed_events=" + to_string(report.l1_indexed_events)
+        + " missing_events=" + to_string(report.l1_missing_events)
+        + " orphan_events=" + to_string(report.l1_orphan_events) + "\n";
+    var i = 0;
+    while i < len(report.issues) {
+        let severity = doc_copy(report.issues[i].severity);
+        let code = doc_copy(report.issues[i].code);
+        let section = doc_copy(report.issues[i].section);
+        let source = doc_copy(report.issues[i].source);
+        let event_id = doc_copy(report.issues[i].event_id);
+        let message = doc_copy(report.issues[i].message);
+        let issue_line = report.issues[i].line;
+        let issue_byte_offset = report.issues[i].byte_offset;
+        let issue_offset = report.issues[i].offset;
+        let issue_file_size = report.issues[i].file_size;
+        let issue_pending = report.issues[i].pending_bytes;
+        out += "  [" + severity + "] " + code + " (" + section + ")";
+        if issue_line >= 0 {
+            out += " line=" + to_string(issue_line)
+                + " byte_offset=" + to_string(issue_byte_offset);
+        }
+        if len(source) > 0 {
+            out += " source=" + source;
+        }
+        if len(event_id) > 0 {
+            out += " event_id=" + event_id;
+        }
+        if issue_offset >= 0 {
+            out += " offset=" + to_string(issue_offset);
+        }
+        if issue_file_size >= 0 {
+            out += " file_size=" + to_string(issue_file_size);
+        }
+        if issue_pending >= 0 {
+            out += " pending_bytes=" + to_string(issue_pending);
+        }
+        out += ": " + message + "\n";
+        i += 1;
+    }
+    if len(report.repair_commands) > 0 {
+        out += "repair commands:\n";
+        i = 0;
+        while i < len(report.repair_commands) {
+            out += "  - " + report.repair_commands[i] + "\n";
+            i += 1;
+        }
+    }
+    return out;
+}

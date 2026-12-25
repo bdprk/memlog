@@ -27,6 +27,20 @@ pub struct PiReadResult {
     skipped_lines: i64,
 }
 
+pub struct IngestSummary {
+    events_ingested: i64,
+    files_scanned: i64,
+    files_updated: i64,
+    skipped_files: i64,
+}
+
+struct IngestFileResult {
+    events_ingested: i64,
+    next_offset: i64,
+    bytes_consumed: i64,
+    skipped_lines: i64,
+}
+
 struct PiToolCallInfo {
     id: string,
     name: string,
@@ -42,12 +56,15 @@ struct PiContentBag {
     texts: Vec[string],
     thoughts: Vec[string],
     calls: Vec[PiToolCallInfo],
+    call_ref: string,
+    is_tool_result: bool,
 }
 
 struct PiReadState {
     events: Vec[Event],
     call_paths: Map[string, string],
     call_names: Map[string, string],
+    project_cache: Map[string, string],
     skipped_lines: i64,
 }
 
@@ -186,6 +203,93 @@ pub fn save_offsets(
     offsets: &Map[string, i64]
 ) -> StatusResult {
     return offsets_save(path, offsets);
+}
+
+fn ingest_normalize_path_text(raw: &string) -> string {
+    let cleaned = trim(raw);
+    if len(cleaned) == 0 {
+        return "";
+    }
+    let slashed = replace(cleaned, "\\", "/");
+    var normalized = normalize(slashed);
+    while len(normalized) > 1
+        && ends_with(normalized, "/")
+        && !ends_with(normalized, ":/") {
+        normalized = slice(normalized, 0, len(normalized) - 1);
+    }
+    return normalized;
+}
+
+fn ingest_git_main_root(path: &string) -> string {
+    var command: Vec[string] = strvec_new();
+    push(command, "-C");
+    push(command, ingest_copy(path));
+    push(command, "rev-parse");
+    push(command, "--git-common-dir");
+    match run_command("git", command) {
+        CommandResult::Ok(finished) => {
+            if finished.status != 0 {
+                return "";
+            }
+            let rows = lines(finished.output);
+            var common = "";
+            var i = 0;
+            while i < len(rows) && len(common) == 0 {
+                common = trim(rows[i]);
+                i += 1;
+            }
+            if len(common) == 0 {
+                return "";
+            }
+            let slashed = replace(common, "\\", "/");
+            var resolved = slashed;
+            if !is_absolute(resolved) {
+                resolved = child(path, resolved);
+            }
+            resolved = ingest_normalize_path_text(resolved);
+            if name(resolved) == ".git" {
+                return ingest_normalize_path_text(parent(resolved));
+            }
+            return "";
+        }
+        CommandResult::Err(_) => { return ""; }
+    }
+    return "";
+}
+
+pub fn normalize_project_root(raw: &string) -> string {
+    var normalized = ingest_normalize_path_text(raw);
+    if len(normalized) == 0 {
+        return "";
+    }
+    if is_dir(normalized) {
+        match try_real_path(normalized) {
+            ReadResult::Ok(real_path) => {
+                normalized = ingest_normalize_path_text(real_path);
+            }
+            ReadResult::Err(_) => {}
+        }
+        let main_root = ingest_git_main_root(normalized);
+        if len(main_root) > 0 {
+            return main_root;
+        }
+    }
+    return normalized;
+}
+
+fn ingest_state_project(state: &mut PiReadState, raw: &string) -> string {
+    let cleaned = trim(raw);
+    if len(cleaned) == 0 {
+        return "";
+    }
+    match map_get(state.project_cache, cleaned) {
+        ReadResult::Ok(value) => { return ingest_copy(value); }
+        ReadResult::Err(_) => {}
+    }
+    let normalized = normalize_project_root(cleaned);
+    let cache_key = ingest_copy(cleaned);
+    state.project_cache[cache_key] = normalized;
+    return ingest_copy(normalized);
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +518,33 @@ fn ingest_extract_paths_from_args(
     ingest_extract_paths_json(doc, node, out);
 }
 
+fn ingest_add_prefixed_path(
+    row: &string,
+    prefix: &string,
+    out: &mut PiStringBag
+) -> () {
+    if starts_with(row, prefix) {
+        let value = trim(slice(row, len(prefix), len(row)));
+        ingest_bag_add(out, value);
+    }
+}
+
+fn ingest_extract_patch_paths(
+    text: &string,
+    out: &mut PiStringBag
+) -> () {
+    let rows = lines(text);
+    var i = 0;
+    while i < len(rows) {
+        let row = trim(rows[i]);
+        ingest_add_prefixed_path(row, "*** Update File:", out);
+        ingest_add_prefixed_path(row, "*** Add File:", out);
+        ingest_add_prefixed_path(row, "*** Delete File:", out);
+        ingest_add_prefixed_path(row, "*** Move to:", out);
+        i += 1;
+    }
+}
+
 fn ingest_content_empty(bag: &mut PiContentBag) -> bool {
     return len(bag.texts) == 0
         && len(bag.thoughts) == 0
@@ -466,7 +597,8 @@ fn ingest_collect_content(
 
     if block_type == "toolCall"
         || block_type == "tool_call"
-        || block_type == "toolUse" {
+        || block_type == "toolUse"
+        || block_type == "tool_use" {
         var call_id = ingest_doc_string(doc, root, "id");
         if len(call_id) == 0 {
             call_id = ingest_doc_string(doc, root, "toolCallId");
@@ -504,6 +636,7 @@ fn ingest_collect_content(
         }
         var paths = PiStringBag { items: Vec[] };
         ingest_extract_paths_from_args(doc, args_node, &mut paths);
+        ingest_extract_patch_paths(args_json, &mut paths);
         var call_paths: Vec[string] = Vec[];
         var path_index = 0;
         while path_index < len(paths.items) {
@@ -516,6 +649,34 @@ fn ingest_collect_content(
             args_json: args_json,
             paths: call_paths,
         });
+        return;
+    }
+
+    if block_type == "toolResult"
+        || block_type == "tool_result"
+        || block_type == "tool-result" {
+        bag.is_tool_result = true;
+        if len(bag.call_ref) == 0 {
+            bag.call_ref = ingest_doc_string(doc, root, "tool_use_id");
+        }
+        if len(bag.call_ref) == 0 {
+            bag.call_ref = ingest_doc_string(doc, root, "toolUseId");
+        }
+        if len(bag.call_ref) == 0 {
+            bag.call_ref = ingest_doc_string(doc, root, "tool_call_id");
+        }
+        if len(bag.call_ref) == 0 {
+            bag.call_ref = ingest_doc_string(doc, root, "call_id");
+        }
+        let content_node = json_member(doc, root, "content");
+        if content_node >= 0 {
+            ingest_collect_content(doc, content_node, bag);
+        } else {
+            let output_node = json_member(doc, root, "output");
+            if output_node >= 0 {
+                ingest_collect_content(doc, output_node, bag);
+            }
+        }
         return;
     }
 
@@ -834,6 +995,75 @@ fn ingest_line_timestamp(doc: &JsonDoc, root: i64, message: i64) -> i64 {
     return now_seconds();
 }
 
+pub fn ingest_detect_format_line(line: &string) -> string {
+    let doc = json_parse(trim(line));
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return "jsonl";
+    }
+    let root = doc.root;
+    let kind = ingest_doc_string(&doc, root, "type");
+    if kind == "session" {
+        return "pi";
+    }
+    if kind == "session_meta" || kind == "response_item"
+        || kind == "event_msg" {
+        return "codex";
+    }
+    let payload_kind = ingest_payload_type(&doc, root);
+    if payload_kind == "message" || payload_kind == "agent_message"
+        || payload_kind == "user_message"
+        || ingest_is_payload_call(payload_kind)
+        || ingest_is_payload_output(payload_kind) {
+        return "codex";
+    }
+    if len(ingest_doc_string(&doc, root, "sessionId")) > 0 {
+        return "claude";
+    }
+    if kind == "user" || kind == "assistant" {
+        return "claude";
+    }
+    if kind == "message" {
+        let nested = json_member(&doc, root, "message");
+        if nested >= 0 && json_kind(&doc, nested) == 5 {
+            return "pi";
+        }
+    }
+    return "jsonl";
+}
+
+fn ingest_detect_file_format(source_path: &string) -> string {
+    match try_read_file_bytes(source_path, 0, 1048576) {
+        BytesResult::Ok(raw) => {
+            var pos = 0;
+            while pos < len(raw) {
+                var scan = pos;
+                while scan < len(raw) && raw[scan] != 10 {
+                    scan += 1;
+                }
+                var end = scan;
+                if end > pos && raw[end - 1] == 13 {
+                    end -= 1;
+                }
+                match ingest_decode_bytes(&raw, pos, end) {
+                    Result::Ok(line) => {
+                        let text = trim(line);
+                        if len(text) > 0 {
+                            return ingest_detect_format_line(text);
+                        }
+                    }
+                    Result::Err(_) => {}
+                }
+                if scan >= len(raw) {
+                    break;
+                }
+                pos = scan + 1;
+            }
+        }
+        BytesResult::Err(_) => {}
+    }
+    return "jsonl";
+}
+
 // ---------------------------------------------------------------------------
 // Pi session headers
 // ---------------------------------------------------------------------------
@@ -918,6 +1148,138 @@ pub fn read_pi_session_meta(source_path: &string) -> PiSessionMeta {
     return ingest_pi_failure_meta(source_path);
 }
 
+pub fn ingest_session_meta_from_line(
+    line: &string
+) -> Result[PiSessionMeta, string] {
+    let doc = json_parse(trim(line));
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return Result[PiSessionMeta, string]::Err(
+            "metadata line is not a JSON object"
+        );
+    }
+    let root = doc.root;
+    let kind = ingest_doc_string(&doc, root, "type");
+    var session_id = "";
+    var project_root = "";
+    if kind == "session" {
+        session_id = ingest_doc_string(&doc, root, "id");
+        if len(session_id) == 0 {
+            session_id = ingest_doc_string(&doc, root, "session_id");
+        }
+        project_root = ingest_doc_string(&doc, root, "cwd");
+        if len(project_root) == 0 {
+            project_root = ingest_doc_string(&doc, root, "project_root");
+        }
+    } else if kind == "session_meta" {
+        let payload = json_member(&doc, root, "payload");
+        if payload >= 0 && json_kind(&doc, payload) == 5 {
+            session_id = ingest_doc_string(&doc, payload, "id");
+            if len(session_id) == 0 {
+                session_id = ingest_doc_string(&doc, payload, "session_id");
+            }
+            project_root = ingest_doc_string(&doc, payload, "cwd");
+            if len(project_root) == 0 {
+                project_root = ingest_doc_string(
+                    &doc,
+                    payload,
+                    "project_root"
+                );
+            }
+        }
+        if len(session_id) == 0 {
+            session_id = ingest_doc_string(&doc, root, "session_id");
+        }
+        if len(project_root) == 0 {
+            project_root = ingest_doc_string(&doc, root, "cwd");
+        }
+    } else {
+        session_id = ingest_doc_string(&doc, root, "sessionId");
+        if len(session_id) == 0 {
+            session_id = ingest_doc_string(&doc, root, "session_id");
+        }
+        project_root = ingest_doc_string(&doc, root, "project_root");
+        if len(project_root) == 0 {
+            project_root = ingest_doc_string(&doc, root, "cwd");
+        }
+    }
+    if len(session_id) == 0 {
+        return Result[PiSessionMeta, string]::Err(
+            "metadata line has no session id"
+        );
+    }
+    return Result[PiSessionMeta, string]::Ok(PiSessionMeta {
+        session_id: ingest_copy(session_id),
+        project_root: normalize_project_root(project_root),
+    });
+}
+
+pub fn read_ingest_session_meta(
+    source_path: &string,
+    format: &string
+) -> PiSessionMeta {
+    var read_size = 4194304;
+    match try_file_info(source_path) {
+        FileResult::Ok(meta) => {
+            if meta.size > 0 && meta.size < read_size {
+                read_size = meta.size;
+            }
+        }
+        FileResult::Err(_) => {}
+    }
+    if read_size > 0 {
+        match try_read_file_bytes(source_path, 0, read_size) {
+            BytesResult::Ok(raw) => {
+                var pos = 0;
+                while pos < len(raw) {
+                    var scan = pos;
+                    while scan < len(raw) && raw[scan] != 10 {
+                        scan += 1;
+                    }
+                    var end = scan;
+                    if end > pos && raw[end - 1] == 13 {
+                        end -= 1;
+                    }
+                    match ingest_decode_bytes(&raw, pos, end) {
+                        Result::Ok(line) => {
+                            let text = trim(line);
+                            if len(text) > 0 {
+                                let detected = ingest_detect_format_line(text);
+                                var accepted = true;
+                                if format != "auto" && format != "jsonl"
+                                    && detected != format {
+                                    accepted = false;
+                                }
+                                if accepted {
+                                    match ingest_session_meta_from_line(text) {
+                                        Result::Ok(meta) => {
+                                            return PiSessionMeta {
+                                                session_id: ingest_copy(
+                                                    meta.session_id
+                                                ),
+                                                project_root: ingest_copy(
+                                                    meta.project_root
+                                                ),
+                                            };
+                                        }
+                                        Result::Err(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                        Result::Err(_) => {}
+                    }
+                    if scan >= len(raw) {
+                        break;
+                    }
+                    pos = scan + 1;
+                }
+            }
+            BytesResult::Err(_) => {}
+        }
+    }
+    return ingest_pi_failure_meta(source_path);
+}
+
 fn ingest_path_session_fallback(source_path: &string) -> string {
     let value = stem(source_path);
     if len(value) == 0 {
@@ -935,7 +1297,33 @@ fn ingest_message_node(doc: &JsonDoc, root: i64) -> i64 {
     if node >= 0 && json_kind(doc, node) == 5 {
         return node;
     }
+    let payload = json_member(doc, root, "payload");
+    if payload >= 0 && json_kind(doc, payload) == 5 {
+        return payload;
+    }
     return -1;
+}
+
+fn ingest_payload_type(doc: &JsonDoc, root: i64) -> string {
+    let payload = json_member(doc, root, "payload");
+    if payload < 0 || json_kind(doc, payload) != 5 {
+        return "";
+    }
+    return ingest_doc_string(doc, payload, "type");
+}
+
+fn ingest_is_payload_call(kind: &string) -> bool {
+    return kind == "function_call"
+        || kind == "custom_tool_call"
+        || kind == "tool_search_call"
+        || kind == "local_shell_call";
+}
+
+fn ingest_is_payload_output(kind: &string) -> bool {
+    return kind == "function_call_output"
+        || kind == "custom_tool_call_output"
+        || kind == "tool_search_output"
+        || kind == "local_shell_call_output";
 }
 
 fn ingest_raw_role(doc: &JsonDoc, root: i64, message: i64) -> string {
@@ -951,6 +1339,18 @@ fn ingest_raw_role(doc: &JsonDoc, root: i64, message: i64) -> string {
             role = kind;
         }
     }
+    if len(role) == 0 {
+        let payload_kind = ingest_payload_type(doc, root);
+        if ingest_is_payload_call(payload_kind)
+            || payload_kind == "agent_message" {
+            role = "assistant";
+        } else if ingest_is_payload_output(payload_kind)
+            || payload_kind == "tool_result" {
+            role = "tool";
+        } else if payload_kind == "user_message" {
+            role = "user";
+        }
+    }
     return role;
 }
 
@@ -958,8 +1358,17 @@ fn ingest_map_role(raw: &string) -> string {
     if raw == "user" || raw == "assistant" || raw == "decision" {
         return ingest_copy(raw);
     }
+    if raw == "agent_message" || raw == "function_call"
+        || raw == "custom_tool_call" || raw == "tool_search_call"
+        || raw == "local_shell_call" {
+        return "assistant";
+    }
     if raw == "tool" || raw == "toolResult"
-        || raw == "tool_result" || raw == "tool-result" {
+        || raw == "tool_result" || raw == "tool-result"
+        || raw == "function_call_output"
+        || raw == "custom_tool_call_output"
+        || raw == "tool_search_output"
+        || raw == "local_shell_call_output" {
         return "tool";
     }
     if raw == "system" {
@@ -974,8 +1383,20 @@ fn ingest_is_message_candidate(
     message: i64
 ) -> bool {
     let kind = ingest_doc_string(doc, root, "type");
-    if kind == "session" {
+    if kind == "session" || kind == "session_meta" {
         return false;
+    }
+    let payload_kind = ingest_payload_type(doc, root);
+    if payload_kind == "reasoning" || payload_kind == "token_count"
+        || payload_kind == "task_started"
+        || payload_kind == "thread_settings_applied" {
+        return false;
+    }
+    if payload_kind == "message" || payload_kind == "agent_message"
+        || payload_kind == "user_message"
+        || ingest_is_payload_call(payload_kind)
+        || ingest_is_payload_output(payload_kind) {
+        return true;
     }
     if kind == "message" {
         return true;
@@ -1017,6 +1438,18 @@ fn ingest_line_session(
         value = ingest_doc_string(doc, message, "sessionId");
     }
     if len(value) == 0 {
+        let payload = json_member(doc, root, "payload");
+        if payload >= 0 && json_kind(doc, payload) == 5 {
+            value = ingest_doc_string(doc, payload, "session_id");
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "sessionId");
+            }
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "thread_id");
+            }
+        }
+    }
+    if len(value) == 0 {
         value = ingest_copy(hint);
     }
     if len(value) == 0 {
@@ -1042,6 +1475,15 @@ fn ingest_line_project(
         value = ingest_doc_string(doc, message, "cwd");
     }
     if len(value) == 0 {
+        let payload = json_member(doc, root, "payload");
+        if payload >= 0 && json_kind(doc, payload) == 5 {
+            value = ingest_doc_string(doc, payload, "project_root");
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "cwd");
+            }
+        }
+    }
+    if len(value) == 0 {
         value = ingest_copy(hint);
     }
     return value;
@@ -1057,6 +1499,21 @@ fn ingest_line_id(
     var value = ingest_doc_string(doc, root, "id");
     if len(value) == 0 {
         value = ingest_doc_string(doc, root, "event_id");
+    }
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "uuid");
+    }
+    if len(value) == 0 {
+        let payload = json_member(doc, root, "payload");
+        if payload >= 0 && json_kind(doc, payload) == 5 {
+            value = ingest_doc_string(doc, payload, "event_id");
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "id");
+            }
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "uuid");
+            }
+        }
     }
     if len(value) == 0 {
         value = ingest_copy(fallback_id);
@@ -1101,6 +1558,9 @@ fn ingest_call_reference(
     if len(value) == 0 {
         value = ingest_doc_string(doc, root, "call_id");
     }
+    if len(value) == 0 {
+        value = ingest_doc_string(doc, root, "tool_use_id");
+    }
     if len(value) == 0 && message >= 0 {
         value = ingest_doc_string(doc, message, "toolCallId");
     }
@@ -1109,6 +1569,18 @@ fn ingest_call_reference(
     }
     if len(value) == 0 && message >= 0 {
         value = ingest_doc_string(doc, message, "call_id");
+    }
+    if len(value) == 0 && message >= 0 {
+        value = ingest_doc_string(doc, message, "tool_use_id");
+    }
+    if len(value) == 0 {
+        let payload = json_member(doc, root, "payload");
+        if payload >= 0 && json_kind(doc, payload) == 5 {
+            value = ingest_doc_string(doc, payload, "call_id");
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "tool_use_id");
+            }
+        }
     }
     return value;
 }
@@ -1181,6 +1653,18 @@ fn ingest_explicit_tool_name(
     if len(value) == 0 && message >= 0 {
         value = ingest_doc_string(doc, message, "toolName");
     }
+    if len(value) == 0 {
+        let payload = json_member(doc, root, "payload");
+        if payload >= 0 && json_kind(doc, payload) == 5 {
+            value = ingest_doc_string(doc, payload, "tool_name");
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "toolName");
+            }
+            if len(value) == 0 {
+                value = ingest_doc_string(doc, payload, "name");
+            }
+        }
+    }
     return value;
 }
 
@@ -1189,10 +1673,127 @@ fn ingest_line_weight(doc: &JsonDoc, root: i64, role: &string) -> f64 {
     if node >= 0 && json_kind(doc, node) == 2 {
         return json_number(doc, node);
     }
+    let payload = json_member(doc, root, "payload");
+    if payload >= 0 && json_kind(doc, payload) == 5 {
+        let nested = json_member(doc, payload, "weight");
+        if nested >= 0 && json_kind(doc, nested) == 2 {
+            return json_number(doc, nested);
+        }
+    }
     if role == "decision" {
         return 1.5;
     }
     return 1.0;
+}
+
+fn ingest_args_text(doc: &JsonDoc, node: i64) -> string {
+    if node < 0 {
+        return "{}";
+    }
+    if json_kind(doc, node) == 3 {
+        let text = json_text(doc, node);
+        if len(text) == 0 {
+            return "{}";
+        }
+        return ingest_copy(text);
+    }
+    return ingest_json_node_text(doc, node);
+}
+
+fn ingest_payload_call(
+    doc: &JsonDoc,
+    payload: i64,
+    bag: &mut PiContentBag
+) -> () {
+    var call_id = ingest_doc_string(doc, payload, "call_id");
+    if len(call_id) == 0 {
+        call_id = ingest_doc_string(doc, payload, "tool_use_id");
+    }
+    if len(call_id) == 0 {
+        call_id = ingest_doc_string(doc, payload, "id");
+    }
+    var call_name = ingest_doc_string(doc, payload, "name");
+    if len(call_name) == 0 {
+        call_name = ingest_doc_string(doc, payload, "tool_name");
+    }
+    var args_node = json_member(doc, payload, "arguments");
+    if args_node < 0 {
+        args_node = json_member(doc, payload, "input");
+    }
+    if args_node < 0 {
+        args_node = json_member(doc, payload, "args");
+    }
+    let args_json = ingest_args_text(doc, args_node);
+    var path_bag = PiStringBag { items: Vec[] };
+    ingest_extract_paths_from_args(doc, args_node, &mut path_bag);
+    ingest_extract_patch_paths(args_json, &mut path_bag);
+    var paths: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(path_bag.items) {
+        push(paths, ingest_copy(path_bag.items[i]));
+        i += 1;
+    }
+    if len(bag.call_ref) == 0 {
+        bag.call_ref = ingest_copy(call_id);
+    }
+    push(bag.calls, PiToolCallInfo {
+        id: call_id,
+        name: call_name,
+        args_json: args_json,
+        paths: paths,
+    });
+}
+
+fn ingest_payload_output(
+    doc: &JsonDoc,
+    payload: i64,
+    bag: &mut PiContentBag
+) -> () {
+    bag.is_tool_result = true;
+    if len(bag.call_ref) == 0 {
+        bag.call_ref = ingest_doc_string(doc, payload, "call_id");
+    }
+    if len(bag.call_ref) == 0 {
+        bag.call_ref = ingest_doc_string(doc, payload, "tool_use_id");
+    }
+    var output_node = json_member(doc, payload, "output");
+    if output_node < 0 {
+        output_node = json_member(doc, payload, "content");
+    }
+    if output_node < 0 {
+        output_node = json_member(doc, payload, "result");
+    }
+    if output_node >= 0 {
+        ingest_collect_content(doc, output_node, bag);
+    }
+}
+
+fn ingest_collect_payload(
+    doc: &JsonDoc,
+    payload: i64,
+    bag: &mut PiContentBag
+) -> () {
+    let kind = ingest_doc_string(doc, payload, "type");
+    if ingest_is_payload_call(kind) {
+        ingest_payload_call(doc, payload, bag);
+        return;
+    }
+    if ingest_is_payload_output(kind) {
+        ingest_payload_output(doc, payload, bag);
+        return;
+    }
+    let message_node = json_member(doc, payload, "message");
+    if message_node >= 0 {
+        ingest_collect_content(doc, message_node, bag);
+    }
+    let text_node = json_member(doc, payload, "text");
+    if text_node >= 0 {
+        ingest_collect_content(doc, text_node, bag);
+    }
+    let content_node = json_member(doc, payload, "content");
+    if content_node >= 0 {
+        ingest_collect_content(doc, content_node, bag);
+    }
 }
 
 fn ingest_content_nodes(
@@ -1201,8 +1802,12 @@ fn ingest_content_nodes(
     message: i64,
     bag: &mut PiContentBag
 ) -> () {
+    let payload = json_member(doc, root, "payload");
+    if payload >= 0 && json_kind(doc, payload) == 5 {
+        ingest_collect_payload(doc, payload, bag);
+    }
     let root_content = json_member(doc, root, "content");
-    if root_content >= 0 {
+    if ingest_content_empty(bag) && root_content >= 0 {
         ingest_collect_content(doc, root_content, bag);
     }
     if message >= 0 && ingest_content_empty(bag) {
@@ -1242,18 +1847,25 @@ fn ingest_event_from_doc(
         return Result[i64, string]::Ok(0);
     }
 
-    let raw_role = ingest_raw_role(doc, root, message);
-    let role = ingest_map_role(raw_role);
-    if len(role) == 0 || role == "system" {
-        return Result[i64, string]::Ok(2);
-    }
-
     var content_bag = PiContentBag {
         texts: Vec[],
         thoughts: Vec[],
         calls: Vec[],
+        call_ref: "",
+        is_tool_result: false,
     };
     ingest_content_nodes(doc, root, message, &mut content_bag);
+    let raw_role = ingest_raw_role(doc, root, message);
+    var role = ingest_map_role(raw_role);
+    if content_bag.is_tool_result {
+        role = "tool";
+    }
+    if len(role) == 0 && len(content_bag.calls) > 0 {
+        role = "assistant";
+    }
+    if len(role) == 0 || role == "system" {
+        return Result[i64, string]::Ok(2);
+    }
     let content = ingest_render_content(&content_bag);
     if len(content) == 0 {
         return Result[i64, string]::Ok(2);
@@ -1261,10 +1873,14 @@ fn ingest_event_from_doc(
 
     ingest_remember_calls(&content_bag.calls, state);
 
-    let call_ref = ingest_call_reference(doc, root, message);
+    var call_ref = ingest_call_reference(doc, root, message);
+    if len(call_ref) == 0 {
+        call_ref = ingest_copy(content_bag.call_ref);
+    }
     var touched = PiStringBag { items: Vec[] };
     ingest_collect_doc_fields(doc, root, &mut touched);
     ingest_collect_doc_fields(doc, message, &mut touched);
+    ingest_extract_paths_json(doc, root, &mut touched);
     var ci = 0;
     while ci < len(content_bag.calls) {
         var pi = 0;
@@ -1280,8 +1896,14 @@ fn ingest_event_from_doc(
     }
 
     var tool_name = "";
+    if len(tool_name) == 0 && len(content_bag.calls) > 0 {
+        tool_name = ingest_copy(content_bag.calls[0].name);
+    }
     if role == "tool" {
-        tool_name = ingest_explicit_tool_name(doc, root, message);
+        let explicit_name = ingest_explicit_tool_name(doc, root, message);
+        if len(tool_name) == 0 {
+            tool_name = explicit_name;
+        }
         if len(tool_name) == 0 {
             tool_name = ingest_lookup_name(state, call_ref);
         }
@@ -1295,12 +1917,13 @@ fn ingest_event_from_doc(
         session_hint,
         source_path
     );
-    let project_root = ingest_line_project(
+    let raw_project = ingest_line_project(
         doc,
         root,
         message,
         project_hint
     );
+    let project_root = ingest_state_project(state, raw_project);
     let event_id = ingest_line_id(
         doc,
         root,
@@ -1337,10 +1960,12 @@ pub fn pi_line_to_event(
     }
     var call_paths: Map[string, string] = strmap_new();
     var call_names: Map[string, string] = strmap_new();
+    var project_cache: Map[string, string] = strmap_new();
     var state = PiReadState {
         events: Vec[],
         call_paths: call_paths,
         call_names: call_names,
+        project_cache: project_cache,
         skipped_lines: 0,
     };
     match ingest_event_from_doc(
@@ -1359,6 +1984,75 @@ pub fn pi_line_to_event(
             }
             return Result[Event, string]::Err(
                 "line is not a supported pi message"
+            );
+        }
+        Result::Err(reason) => {
+            return Result[Event, string]::Err(ingest_copy(reason));
+        }
+    }
+    return Result[Event, string]::Err("line conversion failed");
+}
+
+pub fn ingest_line_as(
+    line: &string,
+    format: &string,
+    session_id: &string,
+    project_root: &string,
+    fallback_id: &string
+) -> Result[Event, string] {
+    var requested = trim(format);
+    if len(requested) == 0 {
+        requested = "auto";
+    }
+    if requested != "auto" && requested != "pi"
+        && requested != "claude" && requested != "codex"
+        && requested != "jsonl" {
+        return Result[Event, string]::Err(
+            "unsupported ingest format: " + ingest_copy(requested)
+        );
+    }
+    let text = trim(line);
+    let doc = json_parse(text);
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return Result[Event, string]::Err("line is not a JSON object");
+    }
+    let detected = ingest_detect_format_line(text);
+    var compatible = detected == requested;
+    if requested == "pi" && detected == "jsonl" {
+        compatible = true;
+    }
+    if requested != "auto" && requested != "jsonl"
+        && !compatible {
+        return Result[Event, string]::Err(
+            "line format " + detected + " does not match " + requested
+        );
+    }
+    var call_paths: Map[string, string] = strmap_new();
+    var call_names: Map[string, string] = strmap_new();
+    var project_cache: Map[string, string] = strmap_new();
+    var state = PiReadState {
+        events: Vec[],
+        call_paths: call_paths,
+        call_names: call_names,
+        project_cache: project_cache,
+        skipped_lines: 0,
+    };
+    match ingest_event_from_doc(
+        &doc,
+        "",
+        session_id,
+        project_root,
+        fallback_id,
+        &mut state
+    ) {
+        Result::Ok(code) => {
+            if code == 1 && len(state.events) > 0 {
+                return Result[Event, string]::Ok(
+                    copy_event(&state.events[0])
+                );
+            }
+            return Result[Event, string]::Err(
+                "line is not a supported " + ingest_copy(requested) + " message"
             );
         }
         Result::Err(reason) => {
@@ -1532,6 +2226,8 @@ fn ingest_prime_call_state(
                                         texts: Vec[],
                                         thoughts: Vec[],
                                         calls: Vec[],
+                                        call_ref: "",
+                                        is_tool_result: false,
                                     };
                                     ingest_content_nodes(
                                         &doc,
@@ -1601,10 +2297,12 @@ pub fn pi_read_new_events(
                 BytesResult::Ok(raw) => {
                     var call_paths: Map[string, string] = strmap_new();
                     var call_names: Map[string, string] = strmap_new();
+                    var project_cache: Map[string, string] = strmap_new();
                     var state = PiReadState {
                         events: Vec[],
                         call_paths: call_paths,
                         call_names: call_names,
+                        project_cache: project_cache,
                         skipped_lines: 0,
                     };
                     ingest_prime_call_state(source_path, start, &mut state);
@@ -1650,6 +2348,266 @@ pub fn pi_read_new_events(
 // ---------------------------------------------------------------------------
 // High-level ingestion API
 // ---------------------------------------------------------------------------
+
+fn ingest_source_key(source_path: &string) -> string {
+    match try_real_path(source_path) {
+        ReadResult::Ok(real_path) => {
+            return ingest_normalize_path_text(real_path);
+        }
+        ReadResult::Err(_) => {}
+    }
+    let normalized = ingest_normalize_path_text(source_path);
+    if len(normalized) == 0 || is_absolute(normalized) {
+        return normalized;
+    }
+    match current_dir() {
+        ReadResult::Ok(here) => {
+            return ingest_normalize_path_text(child(here, normalized));
+        }
+        ReadResult::Err(_) => {}
+    }
+    return normalized;
+}
+
+fn ingest_file_with_paths(
+    source_path: &string,
+    events_path: &string,
+    offsets_path: &string,
+    format: &string,
+    project_root: &string
+) -> Result[IngestFileResult, string] {
+    let info = try_file_info(source_path);
+    match info {
+        FileResult::Ok(meta) => {
+            if meta.is_dir {
+                return Result[IngestFileResult, string]::Err(
+                    "source path is a directory: " + ingest_copy(source_path)
+                );
+            }
+            let size = meta.size;
+            if format != "auto" && format != "jsonl" {
+                let detected = ingest_detect_file_format(source_path);
+                var compatible = detected == format;
+                if format == "pi" && detected == "jsonl" {
+                    compatible = true;
+                }
+                if !compatible {
+                    return Result[IngestFileResult, string]::Err(
+                        "source format " + detected
+                            + " does not match requested format " + format
+                    );
+                }
+            }
+            let offsets = offsets_load(offsets_path);
+            let key = ingest_source_key(source_path);
+            var offset_key = ingest_copy(key);
+            var start = offset_get(&offsets, key);
+            if start == 0 {
+                let raw_key = ingest_copy(source_path);
+                let raw_start = offset_get(&offsets, raw_key);
+                if raw_start > 0 {
+                    start = raw_start;
+                    offset_key = raw_key;
+                }
+            }
+            if start == 0 {
+                let normalized_key = ingest_normalize_path_text(source_path);
+                let normalized_start = offset_get(
+                    &offsets,
+                    normalized_key
+                );
+                if normalized_start > 0 {
+                    start = normalized_start;
+                    offset_key = normalized_key;
+                }
+            }
+            if start > size {
+                start = 0;
+            }
+            if start == size {
+                return Result[IngestFileResult, string]::Ok(IngestFileResult {
+                    events_ingested: 0,
+                    next_offset: start,
+                    bytes_consumed: 0,
+                    skipped_lines: 0,
+                });
+            }
+            let meta_header = read_ingest_session_meta(source_path, format);
+            var project = ingest_copy(meta_header.project_root);
+            let override_root = trim(project_root);
+            if len(override_root) > 0 {
+                project = normalize_project_root(override_root);
+            }
+            match pi_read_new_events(
+                source_path,
+                start,
+                meta_header.session_id,
+                project
+            ) {
+                Result::Ok(read) => {
+                    if len(read.events) > 0 {
+                        match try_append_events(events_path, &read.events) {
+                            WriteResult::Ok(_) => {}
+                            WriteResult::Err(reason) => {
+                                ingest_note_error("ingest", reason);
+                                return Result[IngestFileResult, string]::Err(
+                                    "cannot append L2 events: "
+                                        + ingest_copy(reason)
+                                );
+                            }
+                        }
+                    }
+                    if read.bytes_consumed > 0
+                        || read.next_offset != start {
+                        var next_offsets = offsets;
+                        next_offsets[offset_key] = read.next_offset;
+                        match offsets_save(offsets_path, &next_offsets) {
+                            StatusResult::Ok => {}
+                            StatusResult::Err(reason) => {
+                                ingest_note_error("ingest", reason);
+                                return Result[IngestFileResult, string]::Err(
+                                    "cannot save offsets: "
+                                        + ingest_copy(reason)
+                                );
+                            }
+                        }
+                    }
+                    return Result[IngestFileResult, string]::Ok(
+                        IngestFileResult {
+                            events_ingested: len(read.events),
+                            next_offset: read.next_offset,
+                            bytes_consumed: read.bytes_consumed,
+                            skipped_lines: read.skipped_lines,
+                        }
+                    );
+                }
+                Result::Err(reason) => {
+                    return Result[IngestFileResult, string]::Err(
+                        ingest_copy(reason)
+                    );
+                }
+            }
+        }
+        FileResult::Err(reason) => {
+            ingest_note_error("ingest", reason);
+            return Result[IngestFileResult, string]::Err(
+                "cannot inspect source: " + ingest_copy(reason)
+            );
+        }
+    }
+    return Result[IngestFileResult, string]::Err("cannot inspect source");
+}
+
+fn ingest_path_is_within(path: &string, root: &string) -> bool {
+    if len(root) == 0 {
+        return false;
+    }
+    let normalized_path = ingest_source_key(path);
+    let normalized_root = ingest_source_key(root);
+    return normalized_path == normalized_root
+        || starts_with(normalized_path, normalized_root + "/");
+}
+
+/// Incrementally ingest one source file or a recursive JSONL directory.
+pub fn ingest_source(
+    source: &string,
+    data_dir: &string,
+    format: &string,
+    project_root: &string
+) -> Result[IngestSummary, string] {
+    var selected_format = trim(format);
+    if len(selected_format) == 0 {
+        selected_format = "auto";
+    }
+    if selected_format == "claude-code" {
+        selected_format = "claude";
+    }
+    if selected_format != "auto" && selected_format != "pi"
+        && selected_format != "claude" && selected_format != "codex"
+        && selected_format != "jsonl" {
+        return Result[IngestSummary, string]::Err(
+            "unsupported ingest format: " + ingest_copy(selected_format)
+        );
+    }
+    if !exists(source) {
+        return Result[IngestSummary, string]::Err(
+            "source path does not exist: " + ingest_copy(source)
+        );
+    }
+    let events_path = l2_events_path(data_dir);
+    let offsets_path = l2_offsets_path(data_dir);
+    if !is_dir(source) {
+        match ingest_file_with_paths(
+            source,
+            events_path,
+            offsets_path,
+            selected_format,
+            project_root
+        ) {
+            Result::Ok(result) => {
+                var updated = 0;
+                var skipped = 1;
+                if result.bytes_consumed > 0 {
+                    updated = 1;
+                    skipped = 0;
+                }
+                return Result[IngestSummary, string]::Ok(IngestSummary {
+                    events_ingested: result.events_ingested,
+                    files_scanned: 1,
+                    files_updated: updated,
+                    skipped_files: skipped,
+                });
+            }
+            Result::Err(reason) => {
+                return Result[IngestSummary, string]::Err(
+                    ingest_copy(reason)
+                );
+            }
+        }
+    }
+
+    let files = walk_files(source, 64);
+    var total_events = 0;
+    var scanned = 0;
+    var updated = 0;
+    var skipped = 0;
+    var i = 0;
+    while i < len(files) {
+        let file = files[i];
+        if ends_with(file, ".jsonl")
+            && !ingest_path_is_within(file, data_dir) {
+            scanned += 1;
+            match ingest_file_with_paths(
+                file,
+                events_path,
+                offsets_path,
+                selected_format,
+                project_root
+            ) {
+                Result::Ok(result) => {
+                    total_events += result.events_ingested;
+                    if result.bytes_consumed > 0 {
+                        updated += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                Result::Err(reason) => {
+                    return Result[IngestSummary, string]::Err(
+                        ingest_copy(reason)
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+    return Result[IngestSummary, string]::Ok(IngestSummary {
+        events_ingested: total_events,
+        files_scanned: scanned,
+        files_updated: updated,
+        skipped_files: skipped,
+    });
+}
 
 /// Incrementally ingest one Pi JSONL file using explicit L2 file paths.
 pub fn ingest_pi_file_with_paths(

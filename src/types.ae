@@ -39,4 +39,5 @@ pub struct EvalReport {
     mrr: f64,
     ndcg_at_10: f64,
     stale_accuracy: f64,
+    forbidden_cases: i64,
 }

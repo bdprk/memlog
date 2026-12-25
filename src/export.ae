@@ -1,0 +1,648 @@
+use "./types.ae";
+use "./store.ae";
+use "./profile.ae";
+use "./ingest.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/path.ae";
+use "../../ae/ae/std/std/checksum.ae";
+use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+struct ExportLink {
+    title: string,
+    rel_path: string,
+    kind: string,
+}
+
+struct ExportState {
+    links: Vec[ExportLink],
+    written: i64,
+}
+
+struct ExportEventData {
+    session_ids: Vec[string],
+    session_decision_ids: Map[string, string],
+    session_counts: Map[string, i64],
+    decision_events: Vec[Event],
+}
+
+struct SessionAggregate {
+    project_root: string,
+    timestamp: i64,
+    max_weight: f64,
+    count: i64,
+    body: string,
+}
+
+fn exp_owned(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn exp_yaml_quote(text: &string) -> string {
+    return json_quote(trim(text));
+}
+
+fn exp_safe_stem(raw: &string) -> string {
+    var out = "";
+    let raw_bytes = bytes(raw);
+    var i = 0;
+    while i < len(raw_bytes) && len(out) < 48 {
+        let byte_value = raw_bytes[i];
+        let keep = (byte_value >= 48 && byte_value <= 57)
+            || (byte_value >= 65 && byte_value <= 90)
+            || (byte_value >= 97 && byte_value <= 122)
+            || byte_value == 45
+            || byte_value == 95;
+        if keep {
+            out += to_string(byte_value as u32 as char);
+        } else {
+            out += "_";
+        }
+        i += 1;
+    }
+    while starts_with(out, "_") {
+        out = slice(out, 1, len(out));
+    }
+    if len(out) == 0 {
+        out = "item";
+    }
+    return out + "-" + to_string(fnv1a32(raw));
+}
+
+fn exp_ensure_dir(path: &string) -> Result[i64, string] {
+    if is_dir(path) {
+        return Result[i64, string]::Ok(1);
+    }
+    match mkdir(path) {
+        StatusResult::Ok => { return Result[i64, string]::Ok(1); }
+        StatusResult::Err(reason) => {
+            return Result[i64, string]::Err("cannot create directory " + path + ": " + reason);
+        }
+    }
+    return Result[i64, string]::Err("cannot create directory " + path);
+}
+
+fn exp_strip_frontmatter(text: &string) -> string {
+    if !starts_with(text, "---\n") && !starts_with(text, "---\r\n") {
+        return slice(text, 0, len(text));
+    }
+    let rows = lines(text);
+    var end_line = -1;
+    var i = 1;
+    while i < len(rows) {
+        if trim(rows[i]) == "---" {
+            end_line = i;
+            break;
+        }
+        i += 1;
+    }
+    if end_line < 0 {
+        return slice(text, 0, len(text));
+    }
+    var out = "";
+    i = end_line + 1;
+    while i < len(rows) {
+        out += rows[i];
+        out += "\n";
+        i += 1;
+    }
+    return out;
+}
+
+fn exp_write_file(path: &string, text: &string) -> Result[i64, string] {
+    match write_text(path, text) {
+        WriteResult::Ok(_) => { return Result[i64, string]::Ok(1); }
+        WriteResult::Err(reason) => {
+            return Result[i64, string]::Err("cannot write " + path + ": " + reason);
+        }
+    }
+    return Result[i64, string]::Err("cannot write " + path);
+}
+
+fn exp_project_matches(event_project: &string, filter_project: &string) -> bool {
+    if len(filter_project) == 0 {
+        return true;
+    }
+    let target = normalize_project_root(filter_project);
+    let actual = normalize_project_root(event_project);
+    return target == actual;
+}
+
+fn exp_is_decision(ev: &Event) -> bool {
+    return ev.role == "decision" || ev.weight >= 1.2;
+}
+
+fn exp_vec_contains(items: &Vec[string], target: &string) -> bool {
+    var i = 0;
+    while i < len(items) {
+        if items[i] == target {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn exp_count_kind(links: &Vec[ExportLink], kind: &string) -> i64 {
+    var count = 0;
+    var i = 0;
+    while i < len(links) {
+        if links[i].kind == kind {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn exp_summary_inline(text: &string) -> string {
+    var out = "";
+    let rows = lines(text);
+    var i = 0;
+    while i < len(rows) && len(out) == 0 {
+        let row = trim(rows[i]);
+        if len(row) > 0 {
+            out = row;
+        }
+        i += 1;
+    }
+    out = replace(out, "[", "(");
+    out = replace(out, "]", ")");
+    if len(out) > 60 {
+        return truncate_utf8(out, 60) + "...";
+    }
+    return out;
+}
+
+fn exp_md_link_text(text: &string) -> string {
+    var out = replace(text, "[", "(");
+    return replace(out, "]", ")");
+}
+
+fn exp_write_profiles(
+    data_dir: &string,
+    profiles_dir: &string,
+    projects_dir: &string,
+    project_filter_norm: &string,
+    state: &mut ExportState
+) -> Result[i64, string] {
+    let l0_files = profile_l0_files(data_dir);
+    var fi = 0;
+    while fi < len(l0_files) {
+        let path = exp_owned(l0_files[fi]);
+        let rel_name = name(path);
+        var in_projects = false;
+        if contains(path, "/projects/") || contains(path, "\\projects\\") {
+            in_projects = true;
+        }
+        var sub_rel = exp_owned(rel_name);
+        var dest = child(profiles_dir, rel_name);
+        if in_projects {
+            sub_rel = "projects/" + exp_owned(rel_name);
+            dest = child(projects_dir, rel_name);
+        }
+        match read_text(path) {
+            ReadResult::Ok(text) => {
+                let body = exp_strip_frontmatter(text);
+                let title = "L0 Profile " + exp_owned(rel_name);
+                var fm = "---\n";
+                fm += "title: " + exp_yaml_quote(title) + "\n";
+                fm += "type: profile\n";
+                fm += "format: okf\n";
+                fm += "source: " + exp_yaml_quote(replace(path, "\\", "/")) + "\n";
+                if len(project_filter_norm) > 0 {
+                    fm += "project_root: " + exp_yaml_quote(project_filter_norm) + "\n";
+                }
+                fm += "---\n\n";
+                fm += "# " + exp_owned(title) + "\n\n";
+                fm += body;
+                if !ends_with(fm, "\n") {
+                    fm += "\n";
+                }
+                fm += "\n## Cross References\n\n";
+                fm += "- [Memory Index](../INDEX.md)\n";
+                match exp_write_file(dest, fm) {
+                    Result::Ok(_) => {}
+                    Result::Err(reason) => {
+                        return Result[i64, string]::Err(exp_owned(reason));
+                    }
+                }
+                state.written += 1;
+                push(state.links, ExportLink {
+                    title: exp_owned(title),
+                    rel_path: "profiles/" + exp_owned(sub_rel),
+                    kind: "profile",
+                });
+            }
+            ReadResult::Err(_) => {}
+        }
+        fi += 1;
+    }
+    return Result[i64, string]::Ok(1);
+}
+
+fn exp_collect_event_data(
+    events: &Vec[Event],
+    project_filter: &string,
+    data: &mut ExportEventData
+) -> () {
+    var i = 0;
+    while i < len(events) {
+        let ev = copy_event(&events[i]);
+        if exp_project_matches(ev.project_root, project_filter) {
+            let sid = exp_owned(ev.session_id);
+            var next_count = 1;
+            match map_get(data.session_counts, sid) {
+                IntResult::Ok(count) => { next_count = count + 1; }
+                IntResult::Err(_) => {}
+            }
+            data.session_counts[exp_owned(sid)] = next_count;
+            if next_count == 1 {
+                push(data.session_ids, exp_owned(sid));
+            }
+            if exp_is_decision(&ev) {
+                push(data.decision_events, copy_event(&ev));
+                var joined = exp_owned(ev.id);
+                match map_get(data.session_decision_ids, sid) {
+                    ReadResult::Ok(existing) => {
+                        joined = exp_owned(existing) + "," + exp_owned(ev.id);
+                    }
+                    ReadResult::Err(_) => {}
+                }
+                data.session_decision_ids[exp_owned(sid)] = joined;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn exp_select_sessions(data: &ExportEventData) -> Vec[string] {
+    var exported: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(data.session_ids) && i < 100 {
+        let sid = exp_owned(data.session_ids[i]);
+        var should_export = false;
+        match map_get(data.session_decision_ids, sid) {
+            ReadResult::Ok(_) => { should_export = true; }
+            ReadResult::Err(_) => {
+                match map_get(data.session_counts, sid) {
+                    IntResult::Ok(count) => {
+                        if count >= 3 {
+                            should_export = true;
+                        }
+                    }
+                    IntResult::Err(_) => {}
+                }
+            }
+        }
+        if should_export {
+            push(exported, exp_owned(sid));
+        }
+        i += 1;
+    }
+    return exported;
+}
+
+fn exp_decision_doc(
+    ev: &Event,
+    session_included: bool,
+    session_rel: &string
+) -> string {
+    let ev_id = exp_owned(ev.id);
+    let ev_session_id = exp_owned(ev.session_id);
+    let ev_project_root = exp_owned(ev.project_root);
+    let ev_role = exp_owned(ev.role);
+    let ev_touched_files = exp_owned(ev.touched_files);
+    let ev_content = exp_owned(ev.content);
+    var doc = "---\n";
+    doc += "title: " + exp_yaml_quote("Decision " + exp_owned(ev_id)) + "\n";
+    doc += "type: decision\n";
+    doc += "format: okf\n";
+    doc += "event_id: " + exp_yaml_quote(ev_id) + "\n";
+    doc += "session_id: " + exp_yaml_quote(ev_session_id) + "\n";
+    doc += "project_root: " + exp_yaml_quote(ev_project_root) + "\n";
+    doc += "timestamp: " + to_string(ev.timestamp) + "\n";
+    doc += "role: " + exp_yaml_quote(ev_role) + "\n";
+    doc += "weight: " + to_string(ev.weight) + "\n";
+    doc += "touched_files: " + exp_yaml_quote(ev_touched_files) + "\n";
+    doc += "source: l2/events.jsonl\n";
+    doc += "---\n\n";
+    doc += "# Decision " + exp_owned(ev_id) + "\n\n";
+    doc += "- Session: `" + exp_owned(ev_session_id) + "`\n";
+    doc += "- Project: `" + exp_owned(ev_project_root) + "`\n";
+    doc += "- Timestamp: `" + to_string(ev.timestamp) + "`\n";
+    doc += "- Weight: `" + to_string(ev.weight) + "`\n";
+    if len(ev_touched_files) > 0 {
+        doc += "- Touched files: `" + exp_owned(ev_touched_files) + "`\n";
+    }
+    doc += "\n## Content\n\n" + exp_owned(ev_content) + "\n\n## Related\n\n";
+    doc += "- [Memory Index](../INDEX.md)\n";
+    doc += "- [Global Profile](../profiles/global.md)\n";
+    if session_included {
+        doc += "- [Session Transcript](../" + exp_owned(session_rel) + ")\n";
+    }
+    return doc;
+}
+
+fn exp_write_decisions(
+    target_root: &string,
+    data: &ExportEventData,
+    exported_sessions: &Vec[string],
+    state: &mut ExportState
+) -> Result[i64, string] {
+    var i = 0;
+    while i < len(data.decision_events) {
+        let ev = copy_event(&data.decision_events[i]);
+        let ev_id = exp_owned(ev.id);
+        let ev_session_id = exp_owned(ev.session_id);
+        let ev_content = exp_owned(ev.content);
+        let stem = exp_safe_stem(ev_id);
+        let rel = "decisions/" + stem + ".md";
+        let session_stem = exp_safe_stem(ev_session_id);
+        let session_rel = "sessions/" + session_stem + ".md";
+        let session_included = exp_vec_contains(exported_sessions, ev_session_id);
+        let doc = exp_decision_doc(&ev, session_included, session_rel);
+        let dest = child(target_root, replace(rel, "/", "\\"));
+        match exp_write_file(dest, doc) {
+            Result::Ok(_) => {}
+            Result::Err(reason) => {
+                return Result[i64, string]::Err(exp_owned(reason));
+            }
+        }
+        state.written += 1;
+        let summary = exp_summary_inline(ev_content);
+        push(state.links, ExportLink {
+            title: "Decision " + exp_owned(ev_id) + " (" + exp_owned(summary) + ")",
+            rel_path: exp_owned(rel),
+            kind: "decision",
+        });
+        i += 1;
+    }
+    return Result[i64, string]::Ok(1);
+}
+
+fn exp_session_aggregate(events: &Vec[Event], sid: &string) -> SessionAggregate {
+    var aggregate = SessionAggregate {
+        project_root: "",
+        timestamp: 0,
+        max_weight: 0.0,
+        count: 0,
+        body: "",
+    };
+    var i = 0;
+    while i < len(events) {
+        if events[i].session_id == sid {
+            let ev = copy_event(&events[i]);
+            if len(aggregate.project_root) == 0 {
+                aggregate.project_root = exp_owned(ev.project_root);
+                aggregate.timestamp = ev.timestamp;
+            }
+            if ev.weight > aggregate.max_weight {
+                aggregate.max_weight = ev.weight;
+            }
+            aggregate.count += 1;
+            aggregate.body += "### [" + exp_owned(ev.id) + "] " + exp_owned(ev.role);
+            if len(ev.tool_name) > 0 {
+                aggregate.body += " (" + exp_owned(ev.tool_name) + ")";
+            }
+            aggregate.body += "\n\n";
+            if len(ev.touched_files) > 0 {
+                aggregate.body += "touched_files: `" + exp_owned(ev.touched_files) + "`\n\n";
+            }
+            aggregate.body += exp_owned(ev.content) + "\n\n";
+        }
+        i += 1;
+    }
+    return aggregate;
+}
+
+fn exp_session_doc(
+    sid: &string,
+    aggregate: &SessionAggregate,
+    decision_ids: &Map[string, string]
+) -> string {
+    let sid_copy = exp_owned(sid);
+    let project_root = exp_owned(aggregate.project_root);
+    let body = exp_owned(aggregate.body);
+    var doc = "---\n";
+    doc += "title: " + exp_yaml_quote("Session " + exp_owned(sid_copy)) + "\n";
+    doc += "type: session\n";
+    doc += "format: okf\n";
+    doc += "session_id: " + exp_yaml_quote(sid_copy) + "\n";
+    doc += "project_root: " + exp_yaml_quote(project_root) + "\n";
+    doc += "timestamp: " + to_string(aggregate.timestamp) + "\n";
+    doc += "event_count: " + to_string(aggregate.count) + "\n";
+    doc += "max_weight: " + to_string(aggregate.max_weight) + "\n";
+    doc += "source: l2/events.jsonl\n";
+    doc += "---\n\n";
+    doc += "# Session " + exp_owned(sid_copy) + "\n\n";
+    doc += body;
+    doc += "## Related\n\n";
+    doc += "- [Memory Index](../INDEX.md)\n";
+    var dids = "";
+    match map_get(decision_ids, sid_copy) {
+        ReadResult::Ok(value) => { dids = exp_owned(value); }
+        ReadResult::Err(_) => {}
+    }
+    let decision_parts = split(dids, ",");
+    var di = 0;
+    while di < len(decision_parts) {
+        let did = trim(decision_parts[di]);
+        if len(did) > 0 {
+            let drel = "../decisions/" + exp_safe_stem(did) + ".md";
+            doc += "- [Decision " + exp_owned(did) + "](" + exp_owned(drel) + ")\n";
+        }
+        di += 1;
+    }
+    doc += "- [Global Profile](../profiles/global.md)\n";
+    return doc;
+}
+
+fn exp_write_sessions(
+    target_root: &string,
+    exported_sessions: &Vec[string],
+    events: &Vec[Event],
+    decision_ids: &Map[string, string],
+    state: &mut ExportState
+) -> Result[i64, string] {
+    var si = 0;
+    while si < len(exported_sessions) {
+        let sid = exp_owned(exported_sessions[si]);
+        let stem = exp_safe_stem(sid);
+        let rel = "sessions/" + stem + ".md";
+        let aggregate = exp_session_aggregate(events, sid);
+        let event_count = aggregate.count;
+        let doc = exp_session_doc(sid, &aggregate, decision_ids);
+        let dest = child(target_root, replace(rel, "/", "\\"));
+        match exp_write_file(dest, doc) {
+            Result::Ok(_) => {}
+            Result::Err(reason) => {
+                return Result[i64, string]::Err(exp_owned(reason));
+            }
+        }
+        state.written += 1;
+        push(state.links, ExportLink {
+            title: "Session " + exp_owned(sid) + " (" + to_string(event_count) + " events)",
+            rel_path: exp_owned(rel),
+            kind: "session",
+        });
+        si += 1;
+    }
+    return Result[i64, string]::Ok(1);
+}
+
+fn exp_index_doc(
+    links: &Vec[ExportLink],
+    generated: i64,
+    project_filter_norm: &string
+) -> string {
+    var index = "---\n";
+    index += "title: 'memlog Knowledge Index'\n";
+    index += "type: index\n";
+    index += "format: okf\n";
+    index += "generated_at: " + to_string(generated) + "\n";
+    index += "project_root: " + exp_yaml_quote(project_filter_norm) + "\n";
+    index += "profile_count: " + to_string(exp_count_kind(links, "profile")) + "\n";
+    index += "decision_count: " + to_string(exp_count_kind(links, "decision")) + "\n";
+    index += "session_count: " + to_string(exp_count_kind(links, "session")) + "\n";
+    index += "---\n\n";
+    index += "# memlog Knowledge Index\n\n";
+    index += "Exported in Open Knowledge Format (OKF) from L0 profiles and L2 append-only event log. L2 was not modified.\n\n";
+    var kinds: Vec[string] = Vec[];
+    push(kinds, "profile");
+    push(kinds, "decision");
+    push(kinds, "session");
+    var headings: Vec[string] = Vec[];
+    push(headings, "Profiles (L0)");
+    push(headings, "Decisions (High Weight)");
+    push(headings, "Sessions");
+    var ki = 0;
+    while ki < len(kinds) {
+        index += "## " + exp_owned(headings[ki]) + "\n\n";
+        var any_item = false;
+        var li = 0;
+        while li < len(links) {
+            if links[li].kind == kinds[ki] {
+                any_item = true;
+                index += "- [" + exp_md_link_text(links[li].title) + "]("
+                    + exp_owned(links[li].rel_path) + ")\n";
+            }
+            li += 1;
+        }
+        if !any_item {
+            index += "- (none)\n";
+        }
+        index += "\n";
+        ki += 1;
+    }
+    return index;
+}
+
+pub fn export_okf(
+    data_dir: &string,
+    out_dir: &string,
+    project_root: &string
+) -> Result[i64, string] {
+    let target_root = memlog_abs_dir(out_dir);
+    match exp_ensure_dir(target_root) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+    let profiles_dir = child(target_root, "profiles");
+    let projects_dir = child(profiles_dir, "projects");
+    let decisions_dir = child(target_root, "decisions");
+    let sessions_dir = child(target_root, "sessions");
+    match exp_ensure_dir(profiles_dir) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+    match exp_ensure_dir(projects_dir) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+    match exp_ensure_dir(decisions_dir) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+    match exp_ensure_dir(sessions_dir) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+
+    var state = ExportState {
+        links: Vec[],
+        written: 0,
+    };
+    let project_filter = trim(project_root);
+    var project_filter_norm = "";
+    if len(project_filter) > 0 {
+        project_filter_norm = normalize_project_root(project_filter);
+    }
+    match exp_write_profiles(
+        data_dir,
+        profiles_dir,
+        projects_dir,
+        project_filter_norm,
+        &mut state
+    ) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+
+    let events = load_events_from_data_dir(data_dir);
+    var data = ExportEventData {
+        session_ids: Vec[],
+        session_decision_ids: strmap_new(),
+        session_counts: map_new(),
+        decision_events: Vec[],
+    };
+    exp_collect_event_data(&events, project_filter, &mut data);
+    let exported_sessions = exp_select_sessions(&data);
+    match exp_write_decisions(
+        target_root,
+        &data,
+        &exported_sessions,
+        &mut state
+    ) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+    match exp_write_sessions(
+        target_root,
+        &exported_sessions,
+        &events,
+        &data.session_decision_ids,
+        &mut state
+    ) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+    let generated = now_seconds();
+    let index = exp_index_doc(&state.links, generated, project_filter_norm);
+    let index_path = child(target_root, "INDEX.md");
+    match exp_write_file(index_path, index) {
+        Result::Ok(_) => {}
+        Result::Err(reason) => {
+            return Result[i64, string]::Err(exp_owned(reason));
+        }
+    }
+    state.written += 1;
+    return Result[i64, string]::Ok(state.written);
+}

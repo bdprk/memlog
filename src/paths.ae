@@ -1,0 +1,69 @@
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/env.ae";
+use "../../ae/ae/std/std/path.ae";
+
+fn paths_owned(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+pub fn memlog_exe_path() -> string {
+    let raw = program_args();
+    if len(raw) > 0 {
+        let arg0 = trim(raw[0]);
+        if len(arg0) > 0 {
+            match try_real_path(arg0) {
+                ReadResult::Ok(full) => { return paths_owned(full); }
+                ReadResult::Err(_) => {}
+            }
+            match current_dir() {
+                ReadResult::Ok(here) => {
+                    let candidate = child(here, arg0);
+                    match try_real_path(candidate) {
+                        ReadResult::Ok(full) => { return paths_owned(full); }
+                        ReadResult::Err(_) => {}
+                    }
+                    if exists(candidate) {
+                        return normalize(candidate);
+                    }
+                }
+                ReadResult::Err(_) => {}
+            }
+        }
+    }
+    var where_args: Vec[string] = Vec[];
+    push(where_args, "memlog.exe");
+    match run_command("where", where_args) {
+        CommandResult::Ok(finished) => {
+            if finished.status == 0 {
+                let rows = lines(finished.output);
+                if len(rows) > 0 {
+                    let first = trim(rows[0]);
+                    if len(first) > 0 {
+                        return paths_owned(first);
+                    }
+                }
+            }
+        }
+        CommandResult::Err(_) => {}
+    }
+    return "memlog.exe";
+}
+
+pub fn memlog_abs_dir(path: &string) -> string {
+    let cleaned = trim(path);
+    if len(cleaned) == 0 {
+        return cleaned;
+    }
+    match try_real_path(cleaned) {
+        ReadResult::Ok(full) => { return paths_owned(full); }
+        ReadResult::Err(_) => {}
+    }
+    if is_absolute(cleaned) {
+        return normalize(cleaned);
+    }
+    match current_dir() {
+        ReadResult::Ok(here) => { return normalize(child(here, cleaned)); }
+        ReadResult::Err(_) => { return normalize(cleaned); }
+    }
+    return normalize(cleaned);
+}

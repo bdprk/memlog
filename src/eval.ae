@@ -2,20 +2,20 @@
 //
 // It loads the standard L2 Event JSONL, rebuilds an in-memory L1 index with
 // index_add_event, runs every golden query through index_search, and reports
-// Recall@5 / Recall@10 / MRR / nDCG@10 / stale accuracy.
-//
-// Usage:
-//   ae run src/eval.ae
-//   ae run src/eval.ae -- --events eval/sessions/sample_cn_code.jsonl --golden eval/golden.jsonl
+// Recall@5 / Recall@10 / MRR / nDCG@10 / stale accuracy, forbidden cases,
+// and per-case failure attribution.
 
 use "./types.ae";
 use "./index.ae";
 use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
 use "../../ae/ae/std/core/json_value.ae";
 
-struct EvalCaseResult {
+pub struct EvalCaseResult {
     case_id: string,
     category: string,
+    query: string,
+    project_root: string,
     recall5: f64,
     recall10: f64,
     reciprocal_rank: f64,
@@ -26,10 +26,63 @@ struct EvalCaseResult {
     top1_stale: bool,
     stale_correct: i64,
     stale_total: i64,
+    attribution: string,
+    attributions_csv: string,
+    missing_ids_csv: string,
+    forbidden_hit_ids_csv: string,
+    unexpected_ids_csv: string,
+    stale_mismatch_ids_csv: string,
+    low_rank_ids_csv: string,
+    hit_ids_csv: string,
+    passed: bool,
 }
 
-// Flattened golden case: id lists stay as comma-separated strings so the
-// evaluation loop never moves a vector field out of a borrowed case.
+pub struct EvalSuite {
+    total_cases: i64,
+    failed_cases: i64,
+    recall_at_5: f64,
+    recall_at_10: f64,
+    mrr: f64,
+    ndcg_at_10: f64,
+    stale_accuracy: f64,
+    forbidden_cases: i64,
+    stale_correct: i64,
+    stale_total: i64,
+    events_count: i64,
+    sessions_count: i64,
+    stale_events_count: i64,
+    cases: Vec[EvalCaseResult],
+    warnings: Vec[string],
+}
+
+pub struct EvalBaseline {
+    ok: bool,
+    error: string,
+    recall_at_5: f64,
+    recall_at_10: f64,
+    mrr: f64,
+    ndcg_at_10: f64,
+    stale_accuracy: f64,
+    forbidden_cases: i64,
+}
+
+pub struct EvalRegression {
+    metric: string,
+    baseline: f64,
+    current: f64,
+    delta: f64,
+}
+
+pub struct EvalRegressionReport {
+    has_regression: bool,
+    regressions: Vec[EvalRegression],
+}
+
+struct EvalEventsLoaded {
+    events: Vec[Event],
+    warnings: Vec[string],
+}
+
 struct EvalCaseRow {
     id: string,
     category: string,
@@ -37,6 +90,11 @@ struct EvalCaseRow {
     project_root: string,
     expected_csv: string,
     forbidden_csv: string,
+}
+
+struct EvalCasesLoaded {
+    cases: Vec[EvalCaseRow],
+    warnings: Vec[string],
 }
 
 fn eval_copy(text: &string) -> string {
@@ -84,8 +142,9 @@ fn eval_json_string_array(doc: &JsonDoc, key: &string) -> Vec[string] {
     return out;
 }
 
-fn eval_load_events(path: &string) -> Vec[Event] {
+fn eval_load_events(path: &string) -> EvalEventsLoaded {
     var events: Vec[Event] = Vec[];
+    var warnings: Vec[string] = Vec[];
     match read_text(path) {
         ReadResult::Ok(text) => {
             let raw_lines = lines(text);
@@ -109,21 +168,22 @@ fn eval_load_events(path: &string) -> Vec[Event] {
                             weight: eval_json_f64(&doc, "weight", 1.0),
                         });
                     } else {
-                        print("警告: 事件文件第 " + to_string(line_no) + " 行不是合法 JSON，已跳过");
+                        push(warnings, "错误: 事件文件第 " + to_string(line_no) + " 行不是合法 JSON，已跳过");
                     }
                 }
                 i += 1;
             }
         }
         ReadResult::Err(reason) => {
-            print("错误: 无法读取事件文件 " + path + ": " + reason);
+            push(warnings, "错误: 无法读取事件文件 " + path + ": " + reason);
         }
     }
-    return events;
+    return EvalEventsLoaded { events: events, warnings: warnings };
 }
 
-fn eval_load_cases(path: &string) -> Vec[EvalCaseRow] {
+fn eval_load_cases(path: &string) -> EvalCasesLoaded {
     var cases: Vec[EvalCaseRow] = Vec[];
+    var warnings: Vec[string] = Vec[];
     match read_text(path) {
         ReadResult::Ok(text) => {
             let raw_lines = lines(text);
@@ -146,17 +206,17 @@ fn eval_load_cases(path: &string) -> Vec[EvalCaseRow] {
                             forbidden_csv: join(forbidden, ","),
                         });
                     } else {
-                        print("警告: 金标文件第 " + to_string(line_no) + " 行不是合法 JSON，已跳过");
+                        push(warnings, "错误: 金标文件第 " + to_string(line_no) + " 行不是合法 JSON，已跳过");
                     }
                 }
                 i += 1;
             }
         }
         ReadResult::Err(reason) => {
-            print("错误: 无法读取金标文件 " + path + ": " + reason);
+            push(warnings, "错误: 无法读取金标文件 " + path + ": " + reason);
         }
     }
-    return cases;
+    return EvalCasesLoaded { cases: cases, warnings: warnings };
 }
 
 fn eval_file_list(csv: &string) -> Vec[string] {
@@ -249,6 +309,15 @@ fn eval_contains(ids: &Vec[string], target: &string) -> bool {
     return false;
 }
 
+fn eval_rank_of(hits: &Vec[SearchHit], target: &string) -> i64 {
+    var i = 0;
+    while i < len(hits) {
+        if hits[i].event_id == target { return i + 1; }
+        i += 1;
+    }
+    return 0;
+}
+
 fn eval_csv_contains(csv: &string, target: &string) -> bool {
     let ids = eval_file_list(csv);
     return eval_contains(&ids, target);
@@ -306,9 +375,45 @@ fn eval_fmt_pct(value: f64) -> string {
     return eval_fmt_fixed(value * 100.0, 2) + "%";
 }
 
+fn eval_json_num(value: f64) -> string {
+    return eval_fmt_fixed(value, 6);
+}
+
+fn eval_json_bool(value: bool) -> string {
+    if value { return "true"; }
+    return "false";
+}
+
+fn eval_json_strings_csv(csv: &string) -> string {
+    let parts = eval_file_list(csv);
+    var encoded: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(parts) {
+        push(encoded, json_quote(parts[i]));
+        i += 1;
+    }
+    return "[" + join(encoded, ",") + "]";
+}
+
 fn eval_say(text: &string) {
     let _a = write_stdout(text);
     let _b = write_stdout("\n");
+}
+
+fn eval_warn(text: &string) {
+    let _a = write_stderr(text);
+    let _b = write_stderr("\n");
+}
+
+fn eval_append_label(labels: &Vec[string], label: &string) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(labels) {
+        push(out, eval_copy(labels[i]));
+        i += 1;
+    }
+    push(out, eval_copy(label));
+    return out;
 }
 
 fn eval_case_of(
@@ -320,8 +425,14 @@ fn eval_case_of(
 ) -> EvalCaseResult {
     let query = slice(case.query, 0, len(case.query));
     let project = slice(case.project_root, 0, len(case.project_root));
-    let hits = index_search(idx, query, project, "", now_ts, 10);
+    let hits = index_search(idx, eval_copy(query), eval_copy(project), "", now_ts, 10);
     let relevant = eval_csv_count(case.expected_csv);
+    let expected = eval_file_list(case.expected_csv);
+    let forbidden = eval_file_list(case.forbidden_csv);
+    var found_expected: Vec[string] = Vec[];
+    var forbidden_hit_ids: Vec[string] = Vec[];
+    var stale_mismatch_ids: Vec[string] = Vec[];
+    var labels: Vec[string] = Vec[];
     var found5 = 0;
     var found10 = 0;
     var reciprocal_rank = 0.0;
@@ -333,6 +444,7 @@ fn eval_case_of(
     while hi < len(hits) {
         let hid = slice(hits[hi].event_id, 0, len(hits[hi].event_id));
         if eval_csv_contains(case.expected_csv, hid) {
+            push(found_expected, eval_copy(hid));
             if hi < 5 { found5 += 1; }
             found10 += 1;
             if reciprocal_rank == 0.0 {
@@ -344,13 +456,53 @@ fn eval_case_of(
         }
         if eval_csv_contains(case.forbidden_csv, hid) {
             forbidden_hits += 1;
+            push(forbidden_hit_ids, eval_copy(hid));
         }
         let truth = eval_stale_of(events, stale_flags, hid);
         if (hits[hi].stale && truth == 1) || (!hits[hi].stale && truth == 0) {
             stale_correct += 1;
+        } else {
+            push(stale_mismatch_ids, eval_copy(hid));
         }
         stale_total += 1;
         hi += 1;
+    }
+
+    var missing_ids: Vec[string] = Vec[];
+    var unexpected_ids: Vec[string] = Vec[];
+    var ei = 0;
+    while ei < len(expected) {
+        if !eval_contains(&found_expected, expected[ei]) {
+            push(missing_ids, eval_copy(expected[ei]));
+        }
+        ei += 1;
+    }
+    ei = 0;
+    while ei < len(hits) {
+        let hid = slice(hits[ei].event_id, 0, len(hits[ei].event_id));
+        if !eval_csv_contains(case.expected_csv, hid) {
+            push(unexpected_ids, eval_copy(hid));
+        }
+        ei += 1;
+    }
+
+    var low_rank_ids: Vec[string] = Vec[];
+    var li = 0;
+    while li < len(found_expected) {
+        let rank = eval_rank_of(&hits, found_expected[li]);
+        if rank > 5 { push(low_rank_ids, eval_copy(found_expected[li])); }
+        li += 1;
+    }
+
+    if len(missing_ids) > 0 { labels = eval_append_label(&labels, "miss_recall"); }
+    if len(low_rank_ids) > 0 { labels = eval_append_label(&labels, "low_rank"); }
+    if len(forbidden_hit_ids) > 0 { labels = eval_append_label(&labels, "forbidden_hit"); }
+    if len(stale_mismatch_ids) > 0 { labels = eval_append_label(&labels, "stale_mismatch"); }
+
+    var attribution = "pass";
+    if len(labels) > 0 {
+        attribution = eval_copy(labels[0]);
+        if len(stale_mismatch_ids) > 0 { attribution = "stale_mismatch"; }
     }
 
     var recall5 = 1.0;
@@ -372,9 +524,12 @@ fn eval_case_of(
     var top1_stale = false;
     if len(hits) > 0 && hits[0].stale { top1_stale = true; }
 
+    let hit_ids = eval_hit_ids_of(&hits);
     return EvalCaseResult {
         case_id: slice(case.id, 0, len(case.id)),
         category: slice(case.category, 0, len(case.category)),
+        query: query,
+        project_root: project,
         recall5: recall5,
         recall10: recall10,
         reciprocal_rank: reciprocal_rank,
@@ -385,7 +540,26 @@ fn eval_case_of(
         top1_stale: top1_stale,
         stale_correct: stale_correct,
         stale_total: stale_total,
+        attribution: attribution,
+        attributions_csv: join(labels, ","),
+        missing_ids_csv: join(missing_ids, ","),
+        forbidden_hit_ids_csv: join(forbidden_hit_ids, ","),
+        unexpected_ids_csv: join(unexpected_ids, ","),
+        stale_mismatch_ids_csv: join(stale_mismatch_ids, ","),
+        low_rank_ids_csv: join(low_rank_ids, ","),
+        hit_ids_csv: join(hit_ids, ","),
+        passed: len(labels) == 0,
     };
+}
+
+fn eval_hit_ids_of(hits: &Vec[SearchHit]) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(hits) {
+        push(out, eval_copy(hits[i].event_id));
+        i += 1;
+    }
+    return out;
 }
 
 fn eval_count_sessions(events: &Vec[Event]) -> i64 {
@@ -413,6 +587,34 @@ fn eval_empty_report(total_cases: i64) -> EvalReport {
         mrr: 0.0,
         ndcg_at_10: 0.0,
         stale_accuracy: 0.0,
+        forbidden_cases: 0,
+    };
+}
+
+fn eval_empty_suite(total_cases: i64, warnings: &Vec[string]) -> EvalSuite {
+    var cases: Vec[EvalCaseResult] = Vec[];
+    var copied: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(warnings) {
+        push(copied, eval_copy(warnings[i]));
+        i += 1;
+    }
+    return EvalSuite {
+        total_cases: total_cases,
+        failed_cases: 0,
+        recall_at_5: 0.0,
+        recall_at_10: 0.0,
+        mrr: 0.0,
+        ndcg_at_10: 0.0,
+        stale_accuracy: 0.0,
+        forbidden_cases: 0,
+        stale_correct: 0,
+        stale_total: 0,
+        events_count: 0,
+        sessions_count: 0,
+        stale_events_count: 0,
+        cases: cases,
+        warnings: copied,
     };
 }
 
@@ -427,7 +629,17 @@ fn eval_print_case_line(result: &EvalCaseResult) -> () {
         + " nDCG@10=" + eval_fmt_fixed(result.ndcg10, 3)
         + " hits=" + to_string(result.hit_count) + " expected=" + to_string(result.relevant_count)
         + " forbidden=" + to_string(result.forbidden_hits)
-        + " top1=" + top1);
+        + " top1=" + top1
+        + " attribution=" + result.attribution);
+    if len(result.missing_ids_csv) > 0 {
+        eval_say("  missing_ids=" + result.missing_ids_csv);
+    }
+    if len(result.forbidden_hit_ids_csv) > 0 {
+        eval_say("  forbidden_hit_ids=" + result.forbidden_hit_ids_csv);
+    }
+    if len(result.stale_mismatch_ids_csv) > 0 {
+        eval_say("  stale_mismatch_ids=" + result.stale_mismatch_ids_csv);
+    }
 }
 
 fn eval_print_category_summary(results: &Vec[EvalCaseResult]) -> () {
@@ -477,11 +689,79 @@ pub fn eval_run(events_path: &string, golden_path: &string, requested_now: i64) 
     eval_say("============================================================");
     eval_say(" memlog 离线检索评测 (AE 1.0.2)");
     eval_say("============================================================");
-    let events = eval_load_events(events_path);
-    let cases = eval_load_cases(golden_path);
-    if len(events) == 0 || len(cases) == 0 {
+    let suite = eval_suite_run(events_path, golden_path, requested_now);
+    var wi = 0;
+    while wi < len(suite.warnings) {
+        eval_warn(suite.warnings[wi]);
+        wi += 1;
+    }
+    if suite.events_count == 0 || suite.total_cases == 0 {
         eval_say("错误: 事件或评测用例为空，无法评测。");
         return eval_empty_report(0);
+    }
+
+    eval_say("事件: " + to_string(suite.events_count)
+        + " 条 | 会话: " + to_string(suite.sessions_count)
+        + " 个 | 评测用例: " + to_string(suite.total_cases) + " 条"
+        + " | stale 事件: " + to_string(suite.stale_events_count));
+    eval_say("评分: Recall@5 / Recall@10 / MRR / nDCG@10 / Stale Accuracy");
+    eval_say("------------------------------------------------------------");
+
+    var ci = 0;
+    while ci < len(suite.cases) {
+        eval_print_case_line(&suite.cases[ci]);
+        ci += 1;
+    }
+
+    eval_say("------------------------------------------------------------");
+    eval_say(" 汇总");
+    eval_say("  Recall@5      : " + eval_fmt_fixed(suite.recall_at_5, 4));
+    eval_say("  Recall@10     : " + eval_fmt_fixed(suite.recall_at_10, 4));
+    eval_say("  MRR           : " + eval_fmt_fixed(suite.mrr, 4));
+    eval_say("  nDCG@10       : " + eval_fmt_fixed(suite.ndcg_at_10, 4));
+    eval_say("  Stale Accuracy (stale_accuracy): " + eval_fmt_pct(suite.stale_accuracy)
+        + "  (" + to_string(suite.stale_correct) + "/" + to_string(suite.stale_total) + " stale 标记正确)");
+    eval_say("  Forbidden 命中 : " + to_string(suite.forbidden_cases) + " / " + to_string(suite.total_cases) + " 例");
+    eval_say("------------------------------------------------------------");
+    eval_say(" 分类汇总");
+    eval_print_category_summary(&suite.cases);
+    eval_say("============================================================");
+    eval_say("");
+
+    return EvalReport {
+        total_cases: suite.total_cases,
+        recall_at_5: suite.recall_at_5,
+        recall_at_10: suite.recall_at_10,
+        mrr: suite.mrr,
+        ndcg_at_10: suite.ndcg_at_10,
+        stale_accuracy: suite.stale_accuracy,
+        forbidden_cases: suite.forbidden_cases,
+    };
+}
+
+pub fn eval_suite_run(
+    events_path: &string,
+    golden_path: &string,
+    requested_now: i64
+) -> EvalSuite {
+    let loaded_events = eval_load_events(events_path);
+    let loaded_cases = eval_load_cases(golden_path);
+    var warnings: Vec[string] = Vec[];
+    var wi = 0;
+    while wi < len(loaded_events.warnings) {
+        push(warnings, eval_copy(loaded_events.warnings[wi]));
+        wi += 1;
+    }
+    wi = 0;
+    while wi < len(loaded_cases.warnings) {
+        push(warnings, eval_copy(loaded_cases.warnings[wi]));
+        wi += 1;
+    }
+    let events = loaded_events.events;
+    let cases = loaded_cases.cases;
+    if len(events) == 0 || len(cases) == 0 {
+        push(warnings, "错误: 事件或评测用例为空，无法评测。");
+        return eval_empty_suite(len(cases), &warnings);
     }
 
     let stale_flags = eval_compute_stale(&events);
@@ -502,13 +782,6 @@ pub fn eval_run(events_path: &string, golden_path: &string, requested_now: i64) 
     var now_ts = requested_now;
     if now_ts <= 0 { now_ts = eval_max_timestamp(&events); }
 
-    eval_say("事件: " + to_string(len(events))
-        + " 条 | 会话: " + to_string(eval_count_sessions(&events))
-        + " 个 | 评测用例: " + to_string(len(cases)) + " 条"
-        + " | stale 事件: " + to_string(stale_count));
-    eval_say("评分: Recall@5 / Recall@10 / MRR / nDCG@10 / Stale Accuracy");
-    eval_say("------------------------------------------------------------");
-
     var results: Vec[EvalCaseResult] = Vec[];
     var sum5 = 0.0;
     var sum10 = 0.0;
@@ -517,12 +790,11 @@ pub fn eval_run(events_path: &string, golden_path: &string, requested_now: i64) 
     var stale_correct = 0;
     var stale_total = 0;
     var forbidden_cases = 0;
+    var failed_cases = 0;
 
     var ci = 0;
     while ci < len(cases) {
-        let result = eval_case_of(&cases[ci], &idx, &events, &stale_flags, now_ts);
-        eval_print_case_line(&result);
-        push(results, result);
+        push(results, eval_case_of(&cases[ci], &idx, &events, &stale_flags, now_ts));
         sum5 += results[ci].recall5;
         sum10 += results[ci].recall10;
         sum_rr += results[ci].reciprocal_rank;
@@ -530,6 +802,7 @@ pub fn eval_run(events_path: &string, golden_path: &string, requested_now: i64) 
         stale_correct += results[ci].stale_correct;
         stale_total += results[ci].stale_total;
         if results[ci].forbidden_hits > 0 { forbidden_cases += 1; }
+        if !results[ci].passed { failed_cases += 1; }
         ci += 1;
     }
 
@@ -549,62 +822,336 @@ pub fn eval_run(events_path: &string, golden_path: &string, requested_now: i64) 
         stale_accuracy = to_f64(stale_correct) / to_f64(stale_total);
     }
 
-    eval_say("------------------------------------------------------------");
-    eval_say(" 汇总");
-    eval_say("  Recall@5      : " + eval_fmt_fixed(recall5, 4));
-    eval_say("  Recall@10     : " + eval_fmt_fixed(recall10, 4));
-    eval_say("  MRR           : " + eval_fmt_fixed(mrr, 4));
-    eval_say("  nDCG@10       : " + eval_fmt_fixed(ndcg, 4));
-    eval_say("  Stale Accuracy (stale_accuracy): " + eval_fmt_pct(stale_accuracy)
-        + "  (" + to_string(stale_correct) + "/" + to_string(stale_total) + " stale 标记正确)");
-    eval_say("  Forbidden 命中 : " + to_string(forbidden_cases) + " / " + to_string(n) + " 例");
-    eval_say("------------------------------------------------------------");
-    eval_say(" 分类汇总");
-    eval_print_category_summary(&results);
-    eval_say("============================================================");
-    eval_say("");
-
-    return EvalReport {
+    return EvalSuite {
         total_cases: n,
+        failed_cases: failed_cases,
         recall_at_5: recall5,
         recall_at_10: recall10,
         mrr: mrr,
         ndcg_at_10: ndcg,
         stale_accuracy: stale_accuracy,
+        forbidden_cases: forbidden_cases,
+        stale_correct: stale_correct,
+        stale_total: stale_total,
+        events_count: len(events),
+        sessions_count: eval_count_sessions(&events),
+        stale_events_count: stale_count,
+        cases: results,
+        warnings: warnings,
     };
 }
 
-fn eval_parse_args() -> i64 {
-    var events_path = "eval/sessions/sample_cn_code.jsonl";
-    var golden_path = "eval/golden.jsonl";
-    var now_ts = 0;
-    let argv = args();
-    var i = 1;
-    while i < len(argv) {
-        if argv[i] == "--events" {
-            if i + 1 < len(argv) { events_path = to_string(argv[i + 1]); i += 2; } else { i += 1; }
-        } else if argv[i] == "--golden" {
-            if i + 1 < len(argv) { golden_path = to_string(argv[i + 1]); i += 2; } else { i += 1; }
-        } else if argv[i] == "--now" {
-            if i + 1 < len(argv) {
-                match parse_int(argv[i + 1]) {
-                    IntResult::Ok(value) => { now_ts = value; }
-                    IntResult::Err(_) => { now_ts = 0; }
-                }
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    let report = eval_run(events_path, golden_path, now_ts);
-    if report.total_cases > 0 { return 0; }
-    return 1;
+fn eval_case_json(result: &EvalCaseResult) -> string {
+    var parts: Vec[string] = Vec[];
+    push(parts, json_quote("case_id") + ":" + json_quote(result.case_id));
+    push(parts, json_quote("category") + ":" + json_quote(result.category));
+    push(parts, json_quote("query") + ":" + json_quote(result.query));
+    push(parts, json_quote("project_root") + ":" + json_quote(result.project_root));
+    push(parts, json_quote("recall5") + ":" + eval_json_num(result.recall5));
+    push(parts, json_quote("recall10") + ":" + eval_json_num(result.recall10));
+    push(parts, json_quote("reciprocal_rank") + ":" + eval_json_num(result.reciprocal_rank));
+    push(parts, json_quote("ndcg10") + ":" + eval_json_num(result.ndcg10));
+    push(parts, json_quote("relevant_count") + ":" + to_string(result.relevant_count));
+    push(parts, json_quote("hit_count") + ":" + to_string(result.hit_count));
+    push(parts, json_quote("forbidden_hits") + ":" + to_string(result.forbidden_hits));
+    push(parts, json_quote("top1_stale") + ":" + eval_json_bool(result.top1_stale));
+    push(parts, json_quote("stale_correct") + ":" + to_string(result.stale_correct));
+    push(parts, json_quote("stale_total") + ":" + to_string(result.stale_total));
+    push(parts, json_quote("attribution") + ":" + json_quote(result.attribution));
+    push(parts, json_quote("attributions") + ":" + eval_json_strings_csv(result.attributions_csv));
+    push(parts, json_quote("missing_ids") + ":" + eval_json_strings_csv(result.missing_ids_csv));
+    push(parts, json_quote("forbidden_hit_ids") + ":" + eval_json_strings_csv(result.forbidden_hit_ids_csv));
+    push(parts, json_quote("wrong_ids") + ":" + eval_json_strings_csv(result.forbidden_hit_ids_csv));
+    push(parts, json_quote("unexpected_hit_ids") + ":" + eval_json_strings_csv(result.unexpected_ids_csv));
+    push(parts, json_quote("hit_ids") + ":" + eval_json_strings_csv(result.hit_ids_csv));
+    push(parts, json_quote("stale_mismatch_ids") + ":" + eval_json_strings_csv(result.stale_mismatch_ids_csv));
+    push(parts, json_quote("low_rank_ids") + ":" + eval_json_strings_csv(result.low_rank_ids_csv));
+    push(parts, json_quote("passed") + ":" + eval_json_bool(result.passed));
+    return "{" + join(parts, ",") + "}";
 }
 
-fn main() {
-    let status = eval_parse_args();
-    exit(status);
+fn eval_metrics_json(suite: &EvalSuite) -> string {
+    var parts: Vec[string] = Vec[];
+    push(parts, json_quote("recall_at_5") + ":" + eval_json_num(suite.recall_at_5));
+    push(parts, json_quote("recall_at_10") + ":" + eval_json_num(suite.recall_at_10));
+    push(parts, json_quote("mrr") + ":" + eval_json_num(suite.mrr));
+    push(parts, json_quote("ndcg_at_10") + ":" + eval_json_num(suite.ndcg_at_10));
+    push(parts, json_quote("stale_accuracy") + ":" + eval_json_num(suite.stale_accuracy));
+    push(parts, json_quote("forbidden_cases") + ":" + to_string(suite.forbidden_cases));
+    return "{" + join(parts, ",") + "}";
+}
+
+pub fn eval_suite_json(suite: &EvalSuite, only_failed: bool) -> string {
+    var cases_json: Vec[string] = Vec[];
+    var shown = 0;
+    var i = 0;
+    while i < len(suite.cases) {
+        if !only_failed || !suite.cases[i].passed {
+            push(cases_json, eval_case_json(&suite.cases[i]));
+            shown += 1;
+        }
+        i += 1;
+    }
+    var warnings_json: Vec[string] = Vec[];
+    i = 0;
+    while i < len(suite.warnings) {
+        push(warnings_json, json_quote(suite.warnings[i]));
+        i += 1;
+    }
+    var parts: Vec[string] = Vec[];
+    push(parts, json_quote("total_cases") + ":" + to_string(suite.total_cases));
+    push(parts, json_quote("failed_cases") + ":" + to_string(suite.failed_cases));
+    push(parts, json_quote("shown_cases") + ":" + to_string(shown));
+    push(parts, json_quote("only_failed") + ":" + eval_json_bool(only_failed));
+    push(parts, json_quote("events_count") + ":" + to_string(suite.events_count));
+    push(parts, json_quote("sessions_count") + ":" + to_string(suite.sessions_count));
+    push(parts, json_quote("stale_events_count") + ":" + to_string(suite.stale_events_count));
+    push(parts, json_quote("stale_correct") + ":" + to_string(suite.stale_correct));
+    push(parts, json_quote("stale_total") + ":" + to_string(suite.stale_total));
+    push(parts, json_quote("metrics") + ":" + eval_metrics_json(suite));
+    push(parts, json_quote("recall_at_5") + ":" + eval_json_num(suite.recall_at_5));
+    push(parts, json_quote("recall_at_10") + ":" + eval_json_num(suite.recall_at_10));
+    push(parts, json_quote("mrr") + ":" + eval_json_num(suite.mrr));
+    push(parts, json_quote("ndcg_at_10") + ":" + eval_json_num(suite.ndcg_at_10));
+    push(parts, json_quote("stale_accuracy") + ":" + eval_json_num(suite.stale_accuracy));
+    push(parts, json_quote("forbidden_cases") + ":" + to_string(suite.forbidden_cases));
+    push(parts, json_quote("warnings") + ":[" + join(warnings_json, ",") + "]");
+    push(parts, json_quote("cases") + ":[" + join(cases_json, ",") + "]");
+    return "{" + join(parts, ",") + "}";
+}
+
+pub fn eval_suite_text(suite: &EvalSuite, only_failed: bool) -> string {
+    var parts: Vec[string] = Vec[];
+    push(parts, "cases=" + to_string(suite.total_cases)
+        + " failed=" + to_string(suite.failed_cases)
+        + " recall@5=" + eval_json_num(suite.recall_at_5)
+        + " recall@10=" + eval_json_num(suite.recall_at_10)
+        + " mrr=" + eval_json_num(suite.mrr)
+        + " ndcg@10=" + eval_json_num(suite.ndcg_at_10)
+        + " stale_acc=" + eval_json_num(suite.stale_accuracy)
+        + " forbidden_cases=" + to_string(suite.forbidden_cases));
+
+    var i = 0;
+    while i < len(suite.cases) {
+        if !only_failed || !suite.cases[i].passed {
+            var line = "  " + suite.cases[i].case_id
+                + " [" + suite.cases[i].category + "]"
+                + " attribution=" + suite.cases[i].attribution
+                + " attributions=" + suite.cases[i].attributions_csv
+                + " R@5=" + eval_fmt_fixed(suite.cases[i].recall5, 3)
+                + " R@10=" + eval_fmt_fixed(suite.cases[i].recall10, 3)
+                + " RR=" + eval_fmt_fixed(suite.cases[i].reciprocal_rank, 3)
+                + " nDCG@10=" + eval_fmt_fixed(suite.cases[i].ndcg10, 3)
+                + " forbidden=" + to_string(suite.cases[i].forbidden_hits);
+            if len(suite.cases[i].missing_ids_csv) > 0 {
+                line += " missing_ids=" + suite.cases[i].missing_ids_csv;
+            }
+            if len(suite.cases[i].forbidden_hit_ids_csv) > 0 {
+                line += " forbidden_hit_ids=" + suite.cases[i].forbidden_hit_ids_csv;
+            }
+            if len(suite.cases[i].stale_mismatch_ids_csv) > 0 {
+                line += " stale_mismatch_ids=" + suite.cases[i].stale_mismatch_ids_csv;
+            }
+            push(parts, line);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < len(suite.warnings) {
+        push(parts, "  warning: " + suite.warnings[i]);
+        i += 1;
+    }
+    return join(parts, "\n") + "\n";
+}
+
+pub fn eval_baseline_json(suite: &EvalSuite) -> string {
+    return eval_metrics_json(suite) + "\n";
+}
+
+pub fn eval_baseline_load(path: &string) -> EvalBaseline {
+    let fallback = EvalBaseline {
+        ok: false,
+        error: "",
+        recall_at_5: 0.0,
+        recall_at_10: 0.0,
+        mrr: 0.0,
+        ndcg_at_10: 0.0,
+        stale_accuracy: 0.0,
+        forbidden_cases: 0,
+    };
+    match read_text(path) {
+        ReadResult::Err(reason) => {
+            return EvalBaseline {
+                ok: false,
+                error: "无法读取基线文件 " + path + ": " + reason,
+                recall_at_5: 0.0,
+                recall_at_10: 0.0,
+                mrr: 0.0,
+                ndcg_at_10: 0.0,
+                stale_accuracy: 0.0,
+                forbidden_cases: 0,
+            };
+        }
+        ReadResult::Ok(text) => {
+            let doc = json_parse(text);
+            if !doc.ok || json_kind(&doc, doc.root) != 5 {
+                return EvalBaseline {
+                    ok: false,
+                    error: "基线 JSON 非法: " + doc.error,
+                    recall_at_5: 0.0,
+                    recall_at_10: 0.0,
+                    mrr: 0.0,
+                    ndcg_at_10: 0.0,
+                    stale_accuracy: 0.0,
+                    forbidden_cases: 0,
+                };
+            }
+            let metrics_node = json_member(&doc, doc.root, "metrics");
+            var target = doc.root;
+            if metrics_node >= 0 && json_kind(&doc, metrics_node) == 5 { target = metrics_node; }
+            var target_fields = "recall_at_5,recall_at_10,mrr,ndcg_at_10,stale_accuracy,forbidden_cases";
+            let required_names = split(target_fields, ",");
+            var qi = 0;
+            while qi < len(required_names) {
+                let rnode = json_member(&doc, target, required_names[qi]);
+                if rnode < 0 || json_kind(&doc, rnode) != 2 {
+                    return EvalBaseline {
+                        ok: false,
+                        error: "基线缺少数字指标字段 " + required_names[qi],
+                        recall_at_5: 0.0,
+                        recall_at_10: 0.0,
+                        mrr: 0.0,
+                        ndcg_at_10: 0.0,
+                        stale_accuracy: 0.0,
+                        forbidden_cases: 0,
+                    };
+                }
+                qi += 1;
+            }
+            let r5 = eval_baseline_f64(&doc, target, "recall_at_5");
+            let r10 = eval_baseline_f64(&doc, target, "recall_at_10");
+            let mrr = eval_baseline_f64(&doc, target, "mrr");
+            let ndcg = eval_baseline_f64(&doc, target, "ndcg_at_10");
+            let sacc = eval_baseline_f64(&doc, target, "stale_accuracy");
+            let fnode = json_member(&doc, target, "forbidden_cases");
+            var forbidden = 0;
+            if fnode >= 0 {
+                forbidden = json_number(&doc, fnode) as i64;
+            }
+            return EvalBaseline {
+                ok: true,
+                error: "",
+                recall_at_5: r5,
+                recall_at_10: r10,
+                mrr: mrr,
+                ndcg_at_10: ndcg,
+                stale_accuracy: sacc,
+                forbidden_cases: forbidden,
+            };
+        }
+    }
+    return fallback;
+}
+
+fn eval_baseline_f64(doc: &JsonDoc, target: i64, key: &string) -> f64 {
+    let node = json_member(doc, target, key);
+    if node < 0 || json_kind(doc, node) != 2 { return 0.0; }
+    return json_number(doc, node);
+}
+
+pub fn eval_check_regression(
+    suite: &EvalSuite,
+    baseline: &EvalBaseline,
+    threshold: f64
+) -> EvalRegressionReport {
+    var regressions: Vec[EvalRegression] = Vec[];
+    if !baseline.ok { return EvalRegressionReport { has_regression: false, regressions: regressions }; }
+    let limit = threshold;
+    if baseline.recall_at_5 - suite.recall_at_5 > limit {
+        push(regressions, EvalRegression {
+            metric: "recall_at_5",
+            baseline: baseline.recall_at_5,
+            current: suite.recall_at_5,
+            delta: baseline.recall_at_5 - suite.recall_at_5,
+        });
+    }
+    if baseline.recall_at_10 - suite.recall_at_10 > limit {
+        push(regressions, EvalRegression {
+            metric: "recall_at_10",
+            baseline: baseline.recall_at_10,
+            current: suite.recall_at_10,
+            delta: baseline.recall_at_10 - suite.recall_at_10,
+        });
+    }
+    if baseline.mrr - suite.mrr > limit {
+        push(regressions, EvalRegression {
+            metric: "mrr",
+            baseline: baseline.mrr,
+            current: suite.mrr,
+            delta: baseline.mrr - suite.mrr,
+        });
+    }
+    if baseline.ndcg_at_10 - suite.ndcg_at_10 > limit {
+        push(regressions, EvalRegression {
+            metric: "ndcg_at_10",
+            baseline: baseline.ndcg_at_10,
+            current: suite.ndcg_at_10,
+            delta: baseline.ndcg_at_10 - suite.ndcg_at_10,
+        });
+    }
+    if baseline.stale_accuracy - suite.stale_accuracy > limit {
+        push(regressions, EvalRegression {
+            metric: "stale_accuracy",
+            baseline: baseline.stale_accuracy,
+            current: suite.stale_accuracy,
+            delta: baseline.stale_accuracy - suite.stale_accuracy,
+        });
+    }
+    var baseline_forbidden = baseline.forbidden_cases;
+    var current_forbidden = suite.forbidden_cases;
+    var forbidden_delta = current_forbidden - baseline_forbidden;
+    if to_f64(forbidden_delta) > limit {
+        push(regressions, EvalRegression {
+            metric: "forbidden_cases",
+            baseline: to_f64(baseline_forbidden),
+            current: to_f64(current_forbidden),
+            delta: to_f64(forbidden_delta),
+        });
+    }
+    return EvalRegressionReport {
+        has_regression: len(regressions) > 0,
+        regressions: regressions,
+    };
+}
+
+pub fn eval_regression_json(report: &EvalRegressionReport) -> string {
+    var items: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(report.regressions) {
+        push(items, "{"
+            + json_quote("metric") + ":" + json_quote(report.regressions[i].metric)
+            + "," + json_quote("baseline") + ":" + eval_json_num(report.regressions[i].baseline)
+            + "," + json_quote("current") + ":" + eval_json_num(report.regressions[i].current)
+            + "," + json_quote("delta") + ":" + eval_json_num(report.regressions[i].delta)
+            + "}");
+        i += 1;
+    }
+    return "[" + join(items, ",") + "]";
+}
+
+pub fn eval_regression_text(report: &EvalRegressionReport) -> string {
+    var parts: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(report.regressions) {
+        push(parts, "  " + report.regressions[i].metric
+            + " baseline=" + eval_json_num(report.regressions[i].baseline)
+            + " current=" + eval_json_num(report.regressions[i].current)
+            + " delta=" + eval_json_num(report.regressions[i].delta));
+        i += 1;
+    }
+    return join(parts, "\n");
+}
+
+pub fn eval_baseline_save(path: &string, suite: &EvalSuite) -> StatusResult {
+    return write_atomic(path, eval_baseline_json(suite));
 }

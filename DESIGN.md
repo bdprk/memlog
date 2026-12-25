@@ -1,60 +1,206 @@
-# memlog — 本地优先长期记忆引擎（AE 语言实现）
+# memlog 设计说明（AE 1.0.2 原生实现）
 
-## 1. 架构概览
-`memlog` 是面向 AI 编码代理的独立、本地优先长期记忆引擎，以 **L2 原始对话与事件日志** 为唯一权威源，支持跨 Agent（Pi、Claude Code、Codex 等）共享，通过 CLI 与 MCP stdio 对外服务。
+## 1. 产品目标与不变量
 
-### 三层数据模型
-- **L0（高频画像与约束）**：`<data_dir>/l0/global.md` 与 `<data_dir>/l0/projects/<project_key>.md`，纯 Markdown，人工可读可编辑。
-- **L1（可重建多维索引，无摘要）**：`<data_dir>/l1/index.dat`（纯文本/行式倒排索引 + 文档元数据 + Git `stale` 标记），随时可从 L2 全量重建。
-- **L2（原始对话与事件日志）**：`<data_dir>/l2/events.jsonl`（只追加标准事件流）+ `<data_dir>/l2/offsets.json`（外部 Agent 日志增量采集偏移量）。
+`memlog` 是面向编码 Agent 的本地优先长期记忆引擎。它不依赖远程服务，也不绑定单一 Agent，编译产物为单二进制 `memlog.exe`。
 
-### 三态生命周期
-- **活跃期（Active）**：L0/L1 只读，L2 实时追加。
-- **浅层睡眠（Shallow Sleep，零 LLM）**：增量扫描 L2 更新 L1 倒排索引，调用 `git` 检查关联文件变更并标记 `stale`。
-- **深层睡眠（Deep Sleep）**：检测 L0 重复/失效文件引用，压缩重建 L1 索引，按时间/访问频次调整降权系数（永不删除或改写 L2）。
+系统必须始终满足以下不变量：
 
-## 2. 目录结构与模块契约
-```text
-D:\用户\trevv\桌面\memlog\
-  DESIGN.md
-  src/
-    main.ae          # CLI 入口（init / ingest / record / search / read / profile / sleep / eval / mcp-serve）
-    types.ae         # 核心数据结构与常量（Event, SearchHit, EvalMetrics 等）
-    tokenizer.ae     # 中文 Bigram/Trigram + 英文 camelCase/snake_case + 路径混合分词器
-    index.ae         # 倒排索引、BM25 打分、时间衰减、stale 降权、磁盘读写
-    store.ae         # L2 Append-Only JSONL 读写、前后 N 轮上下文窗口预算截取（read_context）
-    ingest.ae        # 外部日志增量采集（pi JSONL 适配器 + 偏移量持久化）
-    profile.ae       # L0 全局/项目 Markdown 画像读写
-    sleep.ae         # 浅层睡眠（增量索引 + Git stale 检测）与深层睡眠（L0 体检 + L1 压缩重建）
-    eval.ae          # 离线基准评估（Recall@5/10, MRR, nDCG@10, Token 预算效率, Stale 准确率, 延迟）
-    mcp.ae           # MCP JSON-RPC 2.0 over stdio 服务（暴露 4 个核心工具）
-  eval/
-    sessions/        # 脱敏基准测试会话 JSONL（中英混合、代码标识符、过时文件、多项目）
-    golden.jsonl     # 基准评测 Query 与标准答案标注
-  tests/             # 集成测试脚本
-```
+1. **L2 是唯一权威源**：`<data_dir>/l2/events.jsonl` 只追加，永不删除、截断或改写；任何睡眠、索引和导出流程都不得修改既有字节。
+2. **L1 无摘要且可重建**：L1 只保存分词倒排索引、事件元数据、时间与 `stale` 状态，不保存有损摘要；删除 L1 后可从 L2 全量重建。
+3. **L0 人工可读可编辑**：画像与约束使用纯 Markdown，不将机器专用状态混入 L0。
+4. **全程 AE 原生**：业务逻辑只使用 AE 1.0.2 语法与本地 AE 标准库。
+5. **Eval 门槛不可回退**：`recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
+6. **诊断只读**：`doctor --deep` 仅读取 L0/L1/L2 与 `offsets.json`，不得修改任何状态文件；`explain` 与 `search` 必须共用同一评分核。
 
-## 3. 标准 L2 事件格式（JSONL 每行一条）
+## 2. 三层数据模型
+
+### L0：画像与约束
+
+- 全局画像：`<data_dir>/l0/global.md`
+- 项目画像：`<data_dir>/l0/projects/<project_key>.md`
+- 默认预算：单文件 200 行，可通过 `--max-lines` 覆盖检查阈值。
+- 健康检查：超预算行数、重复规则行、失效文件引用。
+
+### L1：可重建索引
+
+- 主索引：`<data_dir>/l1/index.dat`
+- 睡眠状态：`<data_dir>/l1/sleep_state.json`
+- 睡眠锁：`<data_dir>/l1/sleep.lock` 与进程级 `sleep.lock.guard`
+- 检索信号：中英与代码混合分词、BM25、时间衰减、Git `stale` 降权。
+- `IndexedDoc` 记录只读元字段 `role`、`raw_weight`、`content_len`，用于从单一评分核 `explain_score_doc` 同时输出 `index_search` 命中分数与 `index_explain` 逐项拆解，保证评分公式单一真源。
+- 评分公式：`bm25_raw * (raw_weight * role_factor * tool_len_factor) * stale_factor * decay_factor`，其中 `stale_factor = 0.45`（stale 时）或 `1.0`，`decay_factor = 1/(1 + age_days * 0.005)`。
+
+### L2：原始事件流
+
+- 事件日志：`<data_dir>/l2/events.jsonl`
+- 采集偏移：`<data_dir>/l2/offsets.json`
+
+每行是一个规范化事件：
+
 ```json
-{"id":"evt_001","session_id":"sess_01","project_root":"/repo/a","timestamp":1734940000,"role":"user","content":"...","tool_name":"","touched_files":"src/main.ae,src/index.ae","weight":1.0}
+{"id":"evt_001","session_id":"sess_01","project_root":"D:/repo/demo","timestamp":1734940000,"role":"user","content":"...","tool_name":"","touched_files":"src/main.ae,src/index.ae","weight":1.0}
 ```
-- `id`: 事件唯一 ID
-- `session_id`: 所属会话 ID
-- `project_root`: 归属项目根目录（Git 根，兼容 Worktree）
-- `timestamp`: Unix 秒级时间戳
-- `role`: `user` | `assistant` | `tool` | `decision`
-- `content`: 原始文本内容（无损）
-- `tool_name`: 工具名（非工具事件为空）
-- `touched_files`: 逗号分隔的涉及文件路径
-- `weight`: 权重（普通事件 `1.0`，显式 `record` 决策事件 `1.5`）
 
-## 4. MCP 工具契约
-1. `memory_profile_get(project_root)` / `memory_profile_update(project_root, content)`
-2. `memory_search(query, project_root, file_filter, limit)`
-3. `memory_read_context(session_id, event_id, window_before, window_after, max_bytes)`
-4. `memory_record(project_root, content, touched_files)`
+字段语义：
 
-## 5. AE 1.0.2 编码约束
-- 编译器路径：`D:\用户\trevv\桌面\ae\ae\target\debug\ae.exe`
-- 标准库路径：通过相对路径或 `use "D:/用户/trevv/桌面/ae/ae/std/std/..."` 引用（如 `json_read.ae`、`json_builder.ae`）。
-- 遵循线性控制流、强类型、无 Mock，所有模块需通过真实 `ae` 编译与集成测试验证。
+- `id`：事件唯一标识。
+- `session_id`：来源会话标识。
+- `project_root`：规范化项目根路径；采集时解析 Git worktree 主仓库根。
+- `timestamp`：Unix 秒。
+- `role`：`user`、`assistant`、`tool` 或 `decision`。
+- `content`：原始内容。
+- `tool_name`：工具名，非工具事件为空。
+- `touched_files`：逗号分隔文件路径。
+- `weight`：普通事件 `1.0`，显式决策默认 `1.5`。
+
+## 3. 三态生命周期
+
+### 活跃期
+
+CLI 与 MCP 只执行读取、检索或向 L2 追加事件；不会隐式重建索引或改写 L0。
+
+### 浅层睡眠
+
+零 LLM。读取 L2 新增事件，增量写入 L1；对关联文件执行 Git `stale` 检测并更新索引标记。浅层睡眠不重写 L2。
+
+### 深层睡眠
+
+零 LLM。执行 L0 行数预算、重复规则和失效引用检查，然后从 L2 全量压缩重建 L1，同时更新 `stale` 标记。深层睡眠保持 L2 字节不变。
+
+### 门控自动睡眠
+
+`sleep --auto` 读取 `l2/events.jsonl` 与 `l1/sleep_state.json`：
+
+1. L2 有新增事件时执行浅层睡眠。
+2. 距 `last_deep_ts` 超过 24 小时，且相较 `last_session_count` 新增会话数至少为 3 时执行深层睡眠。
+3. `--force` 强制深层睡眠。
+4. 不满足条件时安全跳过并输出原因与当前状态。
+
+睡眠使用 `sleep.lock.guard` 的内核字节区间锁实现跨进程互斥，`sleep.lock` 保存时间戳与 token 供状态展示；超过默认 600 秒的陈旧锁会在下次运行时自动恢复。
+
+## 4. 多 Agent 增量采集
+
+`src/ingest.ae` 对外提供统一入口，支持 `pi`、`claude`、`codex`、`jsonl` 与 `auto`：
+
+- **Pi**：保持原有 JSONL 适配器兼容。
+- **Claude Code**：识别 `user`、`assistant`、`tool_use`、`tool_result`，提取消息正文与文件路径。
+- **Codex**：识别 `session_meta`、`response_item`、`event_msg`、消息与工具调用，支持跨增量行的工具调用关联。
+- **Auto**：按 JSONL 行结构识别来源；无法识别时使用通用 JSONL 规范化。
+
+`--source` 支持单文件或递归目录扫描。采集进度按来源文件记录在 `l2/offsets.json`，再次运行时仅读取新增字节；目录中未变化文件计入跳过。`project_root` 统一使用正斜杠、折叠重复分隔符、去除尾斜杠，并在检测到 Git worktree 时解析到主仓库根。
+
+## 5. 健康诊断
+
+`status` 与 `doctor` 共用 `src/status.ae` 的 `StatusSummary`，输出：
+
+- L0/L1/L2 路径及存在性；
+- L2 总事件数、会话数、项目数；
+- L1 已索引事件数、未索引事件数、索引新鲜度、`stale` 数量与占比；
+- L0 最大行数、预算、超限文件、重复规则、失效引用；
+- 睡眠状态、锁状态与时间戳；
+- 告警与可执行建议。
+
+两者均支持文本与 `--json`。`doctor` 额外展示建议项，便于自动化与人工排障。
+
+### 深度体检：`doctor --deep`
+
+`src/doctor.ae` 在 `StatusSummary` 之上追加只读诊断，`doctor --deep [--json]` 输出 `deep` 区段：
+
+- **L2 JSONL 逐行体检**：对原始 `read_text` 按 `find(..., "\n")` 扫描（不依赖会剥离 CRLF 的 `lines()`），精确记录 1-based `line` 与字节 `byte_offset`；检测 `invalid_json`、`missing_required_field`、`invalid_role`、`invalid_weight`（正有限数）、`duplicate_event_id`。
+- **`offsets.json` 漂移**：兼容扁平与 `{"offsets":{...}}` 结构，使用 `FileInfo.size` 检测 `source_missing`、`offset_ahead_of_eof`、`pending_bytes`（warning）与非法负/非整数 offset。
+- **L1/L2 同步一致性**：检测 `l1_missing`、`l1_behind_l2`、`l1_orphan_event`，空库无 `index.dat` 不误报；修复命令建议映射 `l1_behind_l2 → memlog sleep`、`l1_missing/l1_orphan_event → memlog sleep --deep`。
+- 存在 `error` 级 issue 时退出码 `1`，否则 `0`；全程不写 L2/L1/offsets。
+
+### 检索可解释：`explain`
+
+`memlog explain QUERY [--query TEXT] [--project-root DIR] [--file-filter PATH] [--event ID] [--limit 5] [--now TS] [--json]` 复用 `index_explain` 与 `src/explain.ae` 的 JSON/文本渲染：
+
+- 返回 `query_tokens`、语料统计（`total_docs`/`candidate_docs`/`matched_docs`/`avgdl`）、Top-K 文档的逐项评分拆解、每个命中词项的 `tf`/`df`/`idf`/`bm25_contrib` 与未命中词项。
+- 指定 `--event ID` 时即使被项目/文件过滤或零词项命中，也独立计算目标分数拆解并给出 `filter_reason`（`project_root_mismatch` / `file_filter_mismatch` / `zero_term_match` / `event_not_found`），用于快速定位“为什么搜不到”。
+- `--now` 缺省为 `now_seconds()`；`search` 也支持可选 `--now TS`，便于在同一时间点核对两者分数完全一致。
+
+### 评测归因与基线门禁
+
+`src/eval.ae` 提供 `eval_run`（兼容旧入口）与无打印的 `eval_suite_run`，逐用例输出归因：`miss_recall`（期望 ID 未进 Top-10）、`low_rank`（期望 ID 仅位于第 6–10 位）、`forbidden_hit`（命中禁止 ID）、`stale_mismatch`（命中项 `stale` 真值不一致），并列出缺失/误召回 ID。CLI 支持 `--json`、`--out FILE`、`--only-failed`、`--save-baseline FILE`、`--baseline FILE`、`--threshold N`（默认 `0.01`）：
+
+- 基线保存与 `--out` 均使用 `fs_atomic::write_atomic`；`--json` 仅输出单个合法 JSON 对象。
+- 对比基线时检查 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases`（回归方向为当前减基线，指标下降或 forbidden 命中数增加即为回归）；存在回归返回退出码 `2`，无回归返回 `0`。
+- 未指定 `--baseline` 时保留原有硬阈值门禁（`--no-fail` 可跳过）。
+## 6. OKF 导出
+
+`export --format okf` 从 L0 与 L2 只读生成 Open Knowledge Format 风格目录：
+
+```text
+out/
+  INDEX.md
+  profiles/
+    global.md
+    projects/<profile>.md
+  decisions/<event>.md
+  sessions/<session>.md
+```
+
+- 全部文件使用 UTF-8 Markdown 与 YAML frontmatter。
+- 决策文件包含事件 ID、会话、项目、时间、权重、涉及文件与原始正文。
+- 会话文件保留高权重决策或事件数不少于 3 的会话原文。
+- `INDEX.md` 与文档内链接形成双向可导航的交叉引用。
+- 导出目标之外不写入任何文件，L2 保持字节不变。
+
+## 7. MCP 契约
+
+`src/mcp.ae` 通过 stdin/stdout 提供 JSON-RPC 2.0 服务，stdout 仅输出协议响应，诊断信息写入 stderr。
+
+工具清单：
+
+1. `memory_profile_get`
+2. `memory_profile_update`
+3. `memory_search`
+4. `memory_read_context`
+5. `memory_record`
+6. `memory_status`
+
+`memory_search` 在原有命中字段之外增加 `age_days` 与 `stale_hint`。`memory_status` 返回结构化的 L0/L1/L2 与睡眠健康信息。`memory_record` 只追加 L2，并规范化 `project_root`。
+
+## 8. 模块结构
+
+```text
+src/
+  main.ae       # CLI 分发与参数解析
+  types.ae      # Event、SearchHit、EvalMetrics 等核心类型
+  paths.ae      # 可执行文件与数据目录绝对路径解析
+  tokenizer.ae  # 中英/代码混合分词
+  store.ae      # L2 JSONL 只追加读写、上下文窗口与偏移量
+  ingest.ae     # Pi/Claude/Codex/通用 JSONL 增量采集
+  index.ae      # 倒排索引、BM25、时间衰减、stale 降权
+  profile.ae    # L0 Markdown 画像读写与分文件管理
+  sleep.ae      # 浅层/深层/自动睡眠、L0 体检、锁与状态
+  status.ae     # status/doctor 汇总与文本/JSON 输出
+  doctor.ae     # doctor --deep 只读深度完整性诊断
+  setup.ae      # 各 Agent MCP 配置片段生成
+  export.ae     # OKF Markdown 导出
+  explain.ae    # explain 索引加载与 JSON/文本渲染
+  eval.ae       # 离线基准、归因与基线回归门禁
+  mcp.ae        # MCP JSON-RPC 2.0 服务
+```
+
+## 9. 构建与验证
+
+编译器：`D:\DevTools\ae-target\release\ae.exe`
+
+```powershell
+& 'D:\DevTools\ae-target\release\ae.exe' build src\main.ae -o memlog.exe
+.\memlog.exe eval
+pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
+```
+
+端到端测试不使用 Mock，真实调用 `memlog.exe`，覆盖 `init`、`record`、三类日志采集与增量续传、`search`、`explain`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
+
+## 10. AE 1.0.2 实现约束
+
+- 采用强类型数据结构、显式 `Result`/`match` 与线性控制流。
+- 仅引用 `D:/用户/trevv/桌面/ae/ae/std/...` 下的 AE 标准库与仓库内模块。
+- 跨结构体传递向量字段时逐项复制，规避 AE 1.0.2 编译器对结构体字段直接移动的限制。
+- **禁止裸 move 借用值**：不得将借用结构体字段或 `Vec[string]` 元素直接传给按值 `string` 参数（AE 生成的 C 会在被调函数内 `ae_str_release` 释放调用方仍持有的字符串，造成 `0xC0000374` 堆损坏）；辅助函数统一使用 `&string` 参数，结构体字面量来自 `vec[i].field` 时显式 `slice(..., 0, len(...))` 深拷贝。
+- 字符串 `+` 拼接与 `join` 会消费参数所有权，复用字符串必须显式复制；不支持括号内的 `if/else` 值表达式与 `&local_string` 显式取址，需使用普通 `if` 赋值与自动借用。
+- 字节截断必须使用 UTF-8 边界安全函数，避免切碎中文与多字节字符。

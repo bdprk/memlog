@@ -2,17 +2,73 @@
 
 use "./types.ae";
 use "./tokenizer.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
 
 pub struct IndexedDoc {
     event_id: string,
     session_id: string,
     project_root: string,
     timestamp: i64,
+    role: string,
     touched_files: string,
     snippet: string,
+    raw_weight: f64,
+    content_len: i64,
     weight: f64,
     stale: bool,
     doc_len: i64,
+}
+
+pub struct ExplainTerm {
+    token: string,
+    tf: i64,
+    df: i64,
+    idf: f64,
+    bm25_contrib: f64,
+}
+
+pub struct ExplainScore {
+    bm25_raw: f64,
+    raw_weight: f64,
+    role_factor: f64,
+    tool_len_factor: f64,
+    effective_weight: f64,
+    stale: bool,
+    stale_factor: f64,
+    age_days: f64,
+    decay_factor: f64,
+    final_score: f64,
+    matched_terms: Vec[ExplainTerm],
+    unmatched_terms: Vec[string],
+}
+
+pub struct ExplainDoc {
+    event_id: string,
+    session_id: string,
+    project_root: string,
+    timestamp: i64,
+    touched_files: string,
+    snippet: string,
+    score: ExplainScore,
+}
+
+pub struct ExplainTarget {
+    requested: bool,
+    event_id: string,
+    found: bool,
+    filter_reason: string,
+    rank: i64,
+    score: ExplainScore,
+}
+
+pub struct ExplainResult {
+    query_tokens: Vec[string],
+    total_docs: i64,
+    candidate_docs: i64,
+    matched_docs: i64,
+    avgdl: f64,
+    docs: Vec[ExplainDoc],
+    target: ExplainTarget,
 }
 
 pub struct MemoryIndex {
@@ -31,14 +87,14 @@ pub fn index_new() -> MemoryIndex {
     };
 }
 
-fn make_snippet(content: string, max_len: i64) -> string {
+fn make_snippet(content: &string, max_len: i64) -> string {
     if len(content) <= max_len {
-        return content;
+        return slice(content, 0, len(content));
     }
-    return slice(content, 0, max_len) + "...";
+    return truncate_utf8(content, max_len) + "...";
 }
 
-fn role_weight(role: string) -> f64 {
+fn role_weight(role: &string) -> f64 {
     if role == "decision" {
         return 1.04;
     }
@@ -48,7 +104,7 @@ fn role_weight(role: string) -> f64 {
     return 1.0;
 }
 
-fn tool_output_weight(role: string, content_len: i64) -> f64 {
+fn tool_output_weight(role: &string, content_len: i64) -> f64 {
     if role != "tool" || content_len <= 1200 {
         return 1.0;
     }
@@ -97,12 +153,15 @@ pub fn index_add_event(idx: &mut MemoryIndex, ev: &Event, stale: bool) -> i64 {
     }
 
     let doc = IndexedDoc {
-        event_id: ev.id,
-        session_id: ev.session_id,
-        project_root: ev.project_root,
+        event_id: slice(ev.id, 0, len(ev.id)),
+        session_id: slice(ev.session_id, 0, len(ev.session_id)),
+        project_root: slice(ev.project_root, 0, len(ev.project_root)),
         timestamp: ev.timestamp,
-        touched_files: ev.touched_files,
+        role: slice(ev.role, 0, len(ev.role)),
+        touched_files: slice(ev.touched_files, 0, len(ev.touched_files)),
         snippet: make_snippet(ev.content, 240),
+        raw_weight: ev.weight,
+        content_len: len(ev.content),
         weight: effective_doc_weight(ev),
         stale: stale,
         doc_len: doc_len,
@@ -110,6 +169,118 @@ pub fn index_add_event(idx: &mut MemoryIndex, ev: &Event, stale: bool) -> i64 {
     push(idx.docs, doc);
     idx.total_len = idx.total_len + doc_len;
     return 1;
+}
+
+// Single scoring kernel shared by index_search and index_explain.
+pub fn explain_score_doc(
+idx: &MemoryIndex,
+doc_index: i64,
+q_tokens: &Vec[string],
+safe_avgdl: f64,
+now_ts: i64
+) -> ExplainScore {
+    let q_len = len(q_tokens);
+    let n_docs = len(idx.docs);
+    let k1 = 1.5;
+    let b = 0.75;
+    var bm25_raw = 0.0;
+    var matched_terms: Vec[ExplainTerm] = Vec[];
+    var unmatched_terms: Vec[string] = Vec[];
+
+    var qi = 0;
+    while qi < q_len {
+        let term = q_tokens[qi];
+        let pkey = to_string(doc_index) + "|" + term;
+        match map_get(idx.postings, pkey) {
+            IntResult::Ok(tf_i) => {
+                let tf = to_f64(tf_i);
+                var df_i = 1;
+                match map_get(idx.doc_freq, term) {
+                    IntResult::Ok(found_df) => { df_i = found_df; }
+                    IntResult::Err(_) => { df_i = 1; }
+                }
+                let df = to_f64(df_i);
+                let idf = approx_ln(((to_f64(n_docs) - df + 0.5) / (df + 0.5)) + 1.0);
+                let denom = tf + k1 * (1.0 - b + b * (to_f64(idx.docs[doc_index].doc_len) / safe_avgdl));
+                let contrib = idf * ((tf * (k1 + 1.0)) / denom);
+                bm25_raw = bm25_raw + contrib;
+                let term_copy = slice(term, 0, len(term));
+                push(matched_terms, ExplainTerm {
+                    token: term_copy,
+                    tf: tf_i,
+                    df: df_i,
+                    idf: idf,
+                    bm25_contrib: contrib,
+                });
+            }
+            IntResult::Err(_) => {
+                push(unmatched_terms, slice(term, 0, len(term)));
+            }
+        }
+        qi += 1;
+    }
+
+    let role_factor = role_weight(idx.docs[doc_index].role);
+    let tool_len_factor = tool_output_weight(idx.docs[doc_index].role, idx.docs[doc_index].content_len);
+    let effective_weight = idx.docs[doc_index].raw_weight * role_factor * tool_len_factor;
+    var stale_factor = 1.0;
+    if idx.docs[doc_index].stale {
+        stale_factor = 0.45;
+    }
+    var age_days = 0.0;
+    var decay_factor = 1.0;
+    if now_ts > idx.docs[doc_index].timestamp {
+        age_days = to_f64(now_ts - idx.docs[doc_index].timestamp) / 86400.0;
+        decay_factor = 1.0 / (1.0 + (age_days * 0.005));
+    }
+    let final_score = bm25_raw * effective_weight * stale_factor * decay_factor;
+
+    return ExplainScore {
+        bm25_raw: bm25_raw,
+        raw_weight: idx.docs[doc_index].raw_weight,
+        role_factor: role_factor,
+        tool_len_factor: tool_len_factor,
+        effective_weight: effective_weight,
+        stale: idx.docs[doc_index].stale,
+        stale_factor: stale_factor,
+        age_days: age_days,
+        decay_factor: decay_factor,
+        final_score: final_score,
+        matched_terms: matched_terms,
+        unmatched_terms: unmatched_terms,
+    };
+}
+
+fn index_doc_passes_filter(
+idx: &MemoryIndex,
+doc_index: i64,
+project_root: &string,
+file_filter: &string
+) -> bool {
+    if len(project_root) > 0 && idx.docs[doc_index].project_root != project_root {
+        return false;
+    }
+    if len(file_filter) > 0 && !contains(idx.docs[doc_index].touched_files, file_filter) {
+        return false;
+    }
+    return true;
+}
+
+pub fn explain_empty_score() -> ExplainScore {
+    return ExplainScore {
+        bm25_raw: 0.0,
+        raw_weight: 1.0,
+        role_factor: 1.0,
+        tool_len_factor: 1.0,
+        effective_weight: 1.0,
+        stale: false,
+        stale_factor: 1.0,
+        age_days: 0.0,
+        decay_factor: 1.0,
+        final_score: 0.0,
+        matched_terms: Vec[],
+        unmatched_terms: Vec[],
+    };
 }
 
 // Compute BM25 score with project/file filters, stale penalty, and recency decay.
@@ -132,61 +303,21 @@ limit: i64
     let avgdl = to_f64(idx.total_len) / to_f64(n_docs);
     var safe_avgdl = avgdl;
     if safe_avgdl <= 0.0 { safe_avgdl = 1.0; }
-    let k1 = 1.5;
-    let b = 0.75;
 
     var di = 0;
     while di < n_docs {
-        var skip = false;
-        if len(project_root) > 0 && idx.docs[di].project_root != project_root {
-            skip = true;
-        }
-        if !skip && len(file_filter) > 0 && !contains(idx.docs[di].touched_files, file_filter) {
-            skip = true;
-        }
-
-        if !skip {
-            var score = 0.0;
-            var qi = 0;
-            while qi < q_len {
-                let pkey = to_string(di) + "|" + q_tokens[qi];
-                match map_get(idx.postings, pkey) {
-                    IntResult::Ok(tf_i) => {
-                        let tf = to_f64(tf_i);
-                        var df = 1.0;
-                        match map_get(idx.doc_freq, q_tokens[qi]) {
-                            IntResult::Ok(df_i) => { df = to_f64(df_i); }
-                            IntResult::Err(_) => { df = 1.0; }
-                        }
-                        let idf = approx_ln(((to_f64(n_docs) - df + 0.5) / (df + 0.5)) + 1.0);
-                        let denom = tf + k1 * (1.0 - b + b * (to_f64(idx.docs[di].doc_len) / safe_avgdl));
-                        score = score + (idf * ((tf * (k1 + 1.0)) / denom));
-                    }
-                    IntResult::Err(_) => {}
-                }
-                qi += 1;
-            }
-
-            if score > 0.0 {
-                var final_score = score * idx.docs[di].weight;
-                if idx.docs[di].stale {
-                    final_score = final_score * 0.45;
-                }
-                if now_ts > idx.docs[di].timestamp {
-                    let age_days = to_f64(now_ts - idx.docs[di].timestamp) / 86400.0;
-                    let decay = 1.0 / (1.0 + (age_days * 0.005));
-                    final_score = final_score * decay;
-                }
-
+        if index_doc_passes_filter(idx, di, project_root, file_filter) {
+            let score = explain_score_doc(idx, di, &q_tokens, safe_avgdl, now_ts);
+            if score.bm25_raw > 0.0 {
                 push(results, SearchHit {
-                    event_id: idx.docs[di].event_id,
-                    session_id: idx.docs[di].session_id,
-                    project_root: idx.docs[di].project_root,
+                    event_id: slice(idx.docs[di].event_id, 0, len(idx.docs[di].event_id)),
+                    session_id: slice(idx.docs[di].session_id, 0, len(idx.docs[di].session_id)),
+                    project_root: slice(idx.docs[di].project_root, 0, len(idx.docs[di].project_root)),
                     timestamp: idx.docs[di].timestamp,
-                    score: final_score,
+                    score: score.final_score,
                     stale: idx.docs[di].stale,
-                    snippet: idx.docs[di].snippet,
-                    touched_files: idx.docs[di].touched_files,
+                    snippet: slice(idx.docs[di].snippet, 0, len(idx.docs[di].snippet)),
+                    touched_files: slice(idx.docs[di].touched_files, 0, len(idx.docs[di].touched_files)),
                 });
             }
         }
@@ -222,17 +353,213 @@ limit: i64
         if has_best {
             used[best_idx] = true;
             push(sorted, SearchHit {
-                event_id: results[best_idx].event_id,
-                session_id: results[best_idx].session_id,
-                project_root: results[best_idx].project_root,
+                event_id: slice(results[best_idx].event_id, 0, len(results[best_idx].event_id)),
+                session_id: slice(results[best_idx].session_id, 0, len(results[best_idx].session_id)),
+                project_root: slice(results[best_idx].project_root, 0, len(results[best_idx].project_root)),
                 timestamp: results[best_idx].timestamp,
                 score: results[best_idx].score,
                 stale: results[best_idx].stale,
-                snippet: results[best_idx].snippet,
-                touched_files: results[best_idx].touched_files,
+                snippet: slice(results[best_idx].snippet, 0, len(results[best_idx].snippet)),
+                touched_files: slice(results[best_idx].touched_files, 0, len(results[best_idx].touched_files)),
             });
         }
         picked += 1;
     }
     return sorted;
+}
+
+pub fn copy_explain_score(score: &ExplainScore) -> ExplainScore {
+    var matched: Vec[ExplainTerm] = Vec[];
+    var mi = 0;
+    while mi < len(score.matched_terms) {
+        push(matched, copy_explain_term(&score.matched_terms[mi]));
+        mi += 1;
+    }
+    return copy_explain_score_with_terms(score, matched);
+}
+
+fn copy_explain_term(term: &ExplainTerm) -> ExplainTerm {
+    return ExplainTerm {
+        token: slice(term.token, 0, len(term.token)),
+        tf: term.tf,
+        df: term.df,
+        idf: term.idf,
+        bm25_contrib: term.bm25_contrib,
+    };
+}
+
+fn copy_explain_score_with_terms(score: &ExplainScore, matched: Vec[ExplainTerm]) -> ExplainScore {
+    var unmatched: Vec[string] = Vec[];
+    var ui = 0;
+    while ui < len(score.unmatched_terms) {
+        push(unmatched, slice(score.unmatched_terms[ui], 0, len(score.unmatched_terms[ui])));
+        ui += 1;
+    }
+    return ExplainScore {
+        bm25_raw: score.bm25_raw,
+        raw_weight: score.raw_weight,
+        role_factor: score.role_factor,
+        tool_len_factor: score.tool_len_factor,
+        effective_weight: score.effective_weight,
+        stale: score.stale,
+        stale_factor: score.stale_factor,
+        age_days: score.age_days,
+        decay_factor: score.decay_factor,
+        final_score: score.final_score,
+        matched_terms: matched,
+        unmatched_terms: unmatched,
+    };
+}
+
+pub fn copy_explain_doc(doc: &ExplainDoc) -> ExplainDoc {
+    return ExplainDoc {
+        event_id: slice(doc.event_id, 0, len(doc.event_id)),
+        session_id: slice(doc.session_id, 0, len(doc.session_id)),
+        project_root: slice(doc.project_root, 0, len(doc.project_root)),
+        timestamp: doc.timestamp,
+        touched_files: slice(doc.touched_files, 0, len(doc.touched_files)),
+        snippet: slice(doc.snippet, 0, len(doc.snippet)),
+        score: copy_explain_score(&doc.score),
+    };
+}
+
+fn copy_explain_target(target: &ExplainTarget) -> ExplainTarget {
+    return ExplainTarget {
+        requested: target.requested,
+        event_id: slice(target.event_id, 0, len(target.event_id)),
+        found: target.found,
+        filter_reason: slice(target.filter_reason, 0, len(target.filter_reason)),
+        rank: target.rank,
+        score: copy_explain_score(&target.score),
+    };
+}
+
+// Explain why queries rank or miss documents using the same scoring kernel as index_search.
+pub fn index_explain(
+idx: &MemoryIndex,
+query: string,
+project_root: string,
+file_filter: string,
+target_event_id: string,
+now_ts: i64,
+limit: i64
+) -> ExplainResult {
+    let q_tokens = tokenize_text(query);
+    let n_docs = len(idx.docs);
+    var avgdl = 0.0;
+    var safe_avgdl = 1.0;
+    if n_docs > 0 {
+        avgdl = to_f64(idx.total_len) / to_f64(n_docs);
+        if avgdl > 0.0 {
+            safe_avgdl = avgdl;
+        }
+    }
+
+    var target = ExplainTarget {
+        requested: false,
+        event_id: "",
+        found: false,
+        filter_reason: "event_not_found",
+        rank: 0,
+        score: explain_empty_score(),
+    };
+    if len(target_event_id) > 0 {
+        target.requested = true;
+        target.event_id = slice(target_event_id, 0, len(target_event_id));
+    }
+
+    var hits: Vec[ExplainDoc] = Vec[];
+    var candidate_docs = 0;
+    var matched_docs = 0;
+    var target_doc_index = -1;
+    var di = 0;
+    while di < n_docs {
+        if len(target_event_id) > 0 && idx.docs[di].event_id == target_event_id {
+            target_doc_index = di;
+        }
+        if index_doc_passes_filter(idx, di, project_root, file_filter) {
+            candidate_docs += 1;
+            let score = explain_score_doc(idx, di, &q_tokens, safe_avgdl, now_ts);
+            if score.bm25_raw > 0.0 {
+                matched_docs += 1;
+                push(hits, ExplainDoc {
+                    event_id: slice(idx.docs[di].event_id, 0, len(idx.docs[di].event_id)),
+                    session_id: slice(idx.docs[di].session_id, 0, len(idx.docs[di].session_id)),
+                    project_root: slice(idx.docs[di].project_root, 0, len(idx.docs[di].project_root)),
+                    timestamp: idx.docs[di].timestamp,
+                    touched_files: slice(idx.docs[di].touched_files, 0, len(idx.docs[di].touched_files)),
+                    snippet: slice(idx.docs[di].snippet, 0, len(idx.docs[di].snippet)),
+                    score: score,
+                });
+            }
+        }
+        di += 1;
+    }
+
+    let hit_count = len(hits);
+    var used: Vec[bool] = Vec[];
+    var ui = 0;
+    while ui < hit_count {
+        push(used, false);
+        ui += 1;
+    }
+    var docs: Vec[ExplainDoc] = Vec[];
+    var take = limit;
+    if take > hit_count { take = hit_count; }
+    var picked = 0;
+    while picked < take {
+        var best_idx = 0;
+        var has_best = false;
+        var ri = 0;
+        while ri < hit_count {
+            if !used[ri] {
+                if !has_best || hits[ri].score.final_score > hits[best_idx].score.final_score {
+                    best_idx = ri;
+                    has_best = true;
+                }
+            }
+            ri += 1;
+        }
+        if has_best {
+            used[best_idx] = true;
+            push(docs, copy_explain_doc(&hits[best_idx]));
+        }
+        picked += 1;
+    }
+
+    if target_doc_index >= 0 {
+        target.found = true;
+        target.score = explain_score_doc(idx, target_doc_index, &q_tokens, safe_avgdl, now_ts);
+        if len(project_root) > 0 && idx.docs[target_doc_index].project_root != project_root {
+            target.filter_reason = "project_root_mismatch";
+        } else if len(file_filter) > 0 && !contains(idx.docs[target_doc_index].touched_files, file_filter) {
+            target.filter_reason = "file_filter_mismatch";
+        } else if target.score.bm25_raw <= 0.0 {
+            target.filter_reason = "zero_term_match";
+        } else {
+            target.filter_reason = "";
+            var target_score = target.score.final_score;
+            var ahead = 0;
+            var ri = 0;
+            while ri < hit_count {
+                if !(hits[ri].event_id == target_event_id) {
+                    if hits[ri].score.final_score > target_score {
+                        ahead += 1;
+                    }
+                }
+                ri += 1;
+            }
+            target.rank = ahead + 1;
+        }
+    }
+
+    return ExplainResult {
+        query_tokens: q_tokens,
+        total_docs: n_docs,
+        candidate_docs: candidate_docs,
+        matched_docs: matched_docs,
+        avgdl: avgdl,
+        docs: docs,
+        target: target,
+    };
 }
