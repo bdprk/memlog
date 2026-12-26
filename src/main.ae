@@ -349,6 +349,10 @@ fn main_cmd_record(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         weight = 1.5;
     }
     weight = main_f64_option(argv, "--weight", weight);
+    if !(weight > 0.0) || weight > 1.7976931348623157e308 {
+        let _err = write_stderr("memlog record: --weight must be a positive finite number\n");
+        exit(2);
+    }
     let supersedes = flag_value_or(argv, "--supersedes", "");
     var gen = memlog_idgen_new();
     let event_id = main_record_event(data_dir, normalized_root, content, touched, session_id, role, weight, supersedes, &mut gen);
@@ -454,7 +458,19 @@ fn main_cmd_search(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
     let project_root = flag_value_or(argv, "--project-root", "");
     let file_filter = flag_value_or(argv, "--file-filter", "");
     let limit = main_i64_option(argv, "--limit", 10);
-    let now_ts = main_i64_option(argv, "--now", now_seconds());
+    var now_ts = now_seconds();
+    match flag_value(argv, "--now") {
+        ReadResult::Ok(value) => {
+            match parse_int(value) {
+                IntResult::Ok(ts) => { now_ts = ts; }
+                IntResult::Err(_) => {
+                    let _err = write_stderr("memlog search: --now must be an integer\n");
+                    exit(2);
+                }
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
     let embed_cfg = embed_config_resolve(argv);
     var hits: Vec[MemHit] = Vec[];
     if embed_cfg.enabled {
@@ -1041,7 +1057,10 @@ fn main() {
         return;
     }
     if cmd == "mcp-serve" || cmd == "mcp" {
-        let _code = memlog_mcp_serve(data_dir);
+        let code = memlog_mcp_serve(data_dir);
+        if code != 0 {
+            exit(code);
+        }
         return;
     }
     let _err = write_stderr("memlog: unknown command '" + cmd + "'\n");
