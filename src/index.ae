@@ -35,6 +35,8 @@ pub struct ExplainScore {
     effective_weight: f64,
     stale: bool,
     stale_factor: f64,
+    superseded: bool,
+    superseded_factor: f64,
     age_days: f64,
     decay_factor: f64,
     final_score: f64,
@@ -75,6 +77,8 @@ pub struct MemoryIndex {
     docs: Vec[IndexedDoc],
     doc_freq: Map[string, i64],
     postings: Map[string, i64],
+    superseded_ids: Map[string, i64],
+    retracted_ids: Map[string, i64],
     total_len: i64,
 }
 
@@ -83,6 +87,8 @@ pub fn index_new() -> MemoryIndex {
         docs: Vec[],
         doc_freq: map_new(),
         postings: map_new(),
+        superseded_ids: map_new(),
+        retracted_ids: map_new(),
         total_len: 0,
     };
 }
@@ -136,12 +142,36 @@ fn approx_ln(x: f64) -> f64 {
     return k + 2.0 * y * (1.0 + (y2 / 3.0) + ((y2 * y2) / 5.0));
 }
 
-pub fn index_add_event(idx: &mut MemoryIndex, ev: &Event, stale: bool) -> i64 {
-    let doc_id = len(idx.docs);
-    let combined = ev.content + " " + ev.tool_name + " " + ev.touched_files;
-    let tokens = tokenize_text(combined);
-    let doc_len = len(tokens);
+pub fn index_mark_superseded(idx: &mut MemoryIndex, target_id: &string) -> () {
+    let tid = trim(target_id);
+    if len(tid) > 0 {
+        idx.superseded_ids[slice(tid, 0, len(tid))] = 1;
+    }
+}
 
+pub fn index_mark_retracted(idx: &mut MemoryIndex, target_id: &string) -> () {
+    let tid = trim(target_id);
+    if len(tid) > 0 {
+        idx.retracted_ids[slice(tid, 0, len(tid))] = 1;
+    }
+}
+
+pub fn index_add_pretokenized_doc(
+idx: &mut MemoryIndex,
+event_id: &string,
+session_id: &string,
+project_root: &string,
+timestamp: i64,
+role: &string,
+touched_files: &string,
+snippet: &string,
+raw_weight: f64,
+content_len: i64,
+stale: bool,
+tokens: &Vec[string]
+) -> i64 {
+    let doc_id = len(idx.docs);
+    let doc_len = len(tokens);
     var i = 0;
     while i < doc_len {
         let pkey = to_string(doc_id) + "|" + tokens[i];
@@ -152,23 +182,73 @@ pub fn index_add_event(idx: &mut MemoryIndex, ev: &Event, stale: bool) -> i64 {
         i += 1;
     }
 
+    let eff_weight = raw_weight * role_weight(role) * tool_output_weight(role, content_len);
     let doc = IndexedDoc {
-        event_id: slice(ev.id, 0, len(ev.id)),
-        session_id: slice(ev.session_id, 0, len(ev.session_id)),
-        project_root: slice(ev.project_root, 0, len(ev.project_root)),
-        timestamp: ev.timestamp,
-        role: slice(ev.role, 0, len(ev.role)),
-        touched_files: slice(ev.touched_files, 0, len(ev.touched_files)),
-        snippet: make_snippet(ev.content, 240),
-        raw_weight: ev.weight,
-        content_len: len(ev.content),
-        weight: effective_doc_weight(ev),
+        event_id: slice(event_id, 0, len(event_id)),
+        session_id: slice(session_id, 0, len(session_id)),
+        project_root: slice(project_root, 0, len(project_root)),
+        timestamp: timestamp,
+        role: slice(role, 0, len(role)),
+        touched_files: slice(touched_files, 0, len(touched_files)),
+        snippet: slice(snippet, 0, len(snippet)),
+        raw_weight: raw_weight,
+        content_len: content_len,
+        weight: eff_weight,
         stale: stale,
         doc_len: doc_len,
     };
     push(idx.docs, doc);
     idx.total_len = idx.total_len + doc_len;
     return 1;
+}
+
+pub fn index_add_event(idx: &mut MemoryIndex, ev: &Event, stale: bool) -> i64 {
+    if starts_with(ev.tool_name, "retract:") {
+        let target_id = trim(slice(ev.tool_name, 8, len(ev.tool_name)));
+        if len(target_id) > 0 && target_id != ev.id {
+            idx.retracted_ids[target_id] = 1;
+        }
+        return 0;
+    }
+    var combined = ev.content + " " + ev.tool_name + " " + ev.touched_files;
+    if starts_with(ev.tool_name, "supersedes:") {
+        combined = ev.content + " " + ev.touched_files;
+        let target_id = trim(slice(ev.tool_name, 11, len(ev.tool_name)));
+        if len(target_id) > 0 && target_id != ev.id {
+            idx.superseded_ids[target_id] = 1;
+        }
+    }
+    let tokens = tokenize_text(combined);
+    let snippet = make_snippet(ev.content, 240);
+    return index_add_pretokenized_doc(
+        idx,
+        ev.id,
+        ev.session_id,
+        ev.project_root,
+        ev.timestamp,
+        ev.role,
+        ev.touched_files,
+        snippet,
+        ev.weight,
+        len(ev.content),
+        stale,
+        &tokens
+    );
+}
+
+fn term_kind_boost(term: &string) -> f64 {
+    let n = len(term);
+    if n > 0 {
+        let bs = bytes_from_text(slice(term, 0, n));
+        let b0 = bytes_byte_at(&bs, 0);
+        if b0 >= 128 {
+            if n >= 9 {
+                return 0.25;
+            }
+            return 0.45;
+        }
+    }
+    return 1.0;
 }
 
 // Single scoring kernel shared by index_search and index_explain.
@@ -202,7 +282,7 @@ now_ts: i64
                 let df = to_f64(df_i);
                 let idf = approx_ln(((to_f64(n_docs) - df + 0.5) / (df + 0.5)) + 1.0);
                 let denom = tf + k1 * (1.0 - b + b * (to_f64(idx.docs[doc_index].doc_len) / safe_avgdl));
-                let contrib = idf * ((tf * (k1 + 1.0)) / denom);
+                let contrib = idf * ((tf * (k1 + 1.0)) / denom) * term_kind_boost(term);
                 bm25_raw = bm25_raw + contrib;
                 let term_copy = slice(term, 0, len(term));
                 push(matched_terms, ExplainTerm {
@@ -227,13 +307,24 @@ now_ts: i64
     if idx.docs[doc_index].stale {
         stale_factor = 0.45;
     }
+    var superseded = false;
+    var superseded_factor = 1.0;
+    match map_get(idx.superseded_ids, idx.docs[doc_index].event_id) {
+        IntResult::Ok(flag) => {
+            if flag != 0 {
+                superseded = true;
+                superseded_factor = 0.20;
+            }
+        }
+        IntResult::Err(_) => {}
+    }
     var age_days = 0.0;
     var decay_factor = 1.0;
     if now_ts > idx.docs[doc_index].timestamp {
         age_days = to_f64(now_ts - idx.docs[doc_index].timestamp) / 86400.0;
         decay_factor = 1.0 / (1.0 + (age_days * 0.005));
     }
-    let final_score = bm25_raw * effective_weight * stale_factor * decay_factor;
+    let final_score = bm25_raw * effective_weight * stale_factor * superseded_factor * decay_factor;
 
     return ExplainScore {
         bm25_raw: bm25_raw,
@@ -243,6 +334,8 @@ now_ts: i64
         effective_weight: effective_weight,
         stale: idx.docs[doc_index].stale,
         stale_factor: stale_factor,
+        superseded: superseded,
+        superseded_factor: superseded_factor,
         age_days: age_days,
         decay_factor: decay_factor,
         final_score: final_score,
@@ -251,12 +344,23 @@ now_ts: i64
     };
 }
 
+fn index_is_retracted(idx: &MemoryIndex, event_id: &string) -> bool {
+    match map_get(idx.retracted_ids, event_id) {
+        IntResult::Ok(flag) => { return flag != 0; }
+        IntResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
 fn index_doc_passes_filter(
 idx: &MemoryIndex,
 doc_index: i64,
 project_root: &string,
 file_filter: &string
 ) -> bool {
+    if index_is_retracted(idx, idx.docs[doc_index].event_id) {
+        return false;
+    }
     if len(project_root) > 0 && idx.docs[doc_index].project_root != project_root {
         return false;
     }
@@ -275,12 +379,33 @@ pub fn explain_empty_score() -> ExplainScore {
         effective_weight: 1.0,
         stale: false,
         stale_factor: 1.0,
+        superseded: false,
+        superseded_factor: 1.0,
         age_days: 0.0,
         decay_factor: 1.0,
         final_score: 0.0,
         matched_terms: Vec[],
         unmatched_terms: Vec[],
     };
+}
+
+fn dedup_query_tokens(tokens: &Vec[string]) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    var seen: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(tokens) {
+        let tok = tokens[i];
+        match map_get(seen, tok) {
+            IntResult::Ok(_) => {}
+            IntResult::Err(_) => {
+                let owned = slice(tok, 0, len(tok));
+                seen[owned] = 1;
+                push(out, slice(tok, 0, len(tok)));
+            }
+        }
+        i += 1;
+    }
+    return out;
 }
 
 // Compute BM25 score with project/file filters, stale penalty, and recency decay.
@@ -292,7 +417,8 @@ file_filter: string,
 now_ts: i64,
 limit: i64
 ) -> Vec[SearchHit] {
-    let q_tokens = tokenize_text(query);
+    let raw_q_tokens = tokenize_text(query);
+    let q_tokens = dedup_query_tokens(&raw_q_tokens);
     let q_len = len(q_tokens);
     let n_docs = len(idx.docs);
     var results: Vec[SearchHit] = Vec[];
@@ -403,6 +529,8 @@ fn copy_explain_score_with_terms(score: &ExplainScore, matched: Vec[ExplainTerm]
         effective_weight: score.effective_weight,
         stale: score.stale,
         stale_factor: score.stale_factor,
+        superseded: score.superseded,
+        superseded_factor: score.superseded_factor,
         age_days: score.age_days,
         decay_factor: score.decay_factor,
         final_score: score.final_score,
@@ -444,7 +572,8 @@ target_event_id: string,
 now_ts: i64,
 limit: i64
 ) -> ExplainResult {
-    let q_tokens = tokenize_text(query);
+    let raw_q_tokens = tokenize_text(query);
+    let q_tokens = dedup_query_tokens(&raw_q_tokens);
     let n_docs = len(idx.docs);
     var avgdl = 0.0;
     var safe_avgdl = 1.0;
@@ -530,7 +659,9 @@ limit: i64
     if target_doc_index >= 0 {
         target.found = true;
         target.score = explain_score_doc(idx, target_doc_index, &q_tokens, safe_avgdl, now_ts);
-        if len(project_root) > 0 && idx.docs[target_doc_index].project_root != project_root {
+        if index_is_retracted(idx, idx.docs[target_doc_index].event_id) {
+            target.filter_reason = "retracted";
+        } else if len(project_root) > 0 && idx.docs[target_doc_index].project_root != project_root {
             target.filter_reason = "project_root_mismatch";
         } else if len(file_filter) > 0 && !contains(idx.docs[target_doc_index].touched_files, file_filter) {
             target.filter_reason = "file_filter_mismatch";
@@ -562,4 +693,121 @@ limit: i64
         docs: docs,
         target: target,
     };
+}
+
+// Reciprocal Rank Fusion (RRF) for combining BM25 hits with optional semantic hits.
+pub fn index_rrf_fuse(
+primary: &Vec[SearchHit],
+secondary: &Vec[SearchHit],
+k_const: f64,
+limit: i64
+) -> Vec[SearchHit] {
+    var out: Vec[SearchHit] = Vec[];
+    if limit <= 0 {
+        return out;
+    }
+    var k = k_const;
+    if k <= 0.0 {
+        k = 60.0;
+    }
+
+    var merged: Vec[SearchHit] = Vec[];
+    var scores: Vec[f64] = Vec[];
+    var id_to_pos: Map[string, i64] = map_new();
+
+    var i = 0;
+    while i < len(primary) {
+        let id = slice(primary[i].event_id, 0, len(primary[i].event_id));
+        let contrib = 1.0 / (k + to_f64(i + 1));
+        match map_get(id_to_pos, id) {
+            IntResult::Ok(pos) => {
+                scores[pos] = scores[pos] + contrib;
+            }
+            IntResult::Err(_) => {
+                let pos = len(merged);
+                id_to_pos[slice(id, 0, len(id))] = pos;
+                push(scores, contrib);
+                push(merged, SearchHit {
+                    event_id: id,
+                    session_id: slice(primary[i].session_id, 0, len(primary[i].session_id)),
+                    project_root: slice(primary[i].project_root, 0, len(primary[i].project_root)),
+                    timestamp: primary[i].timestamp,
+                    score: contrib,
+                    stale: primary[i].stale,
+                    snippet: slice(primary[i].snippet, 0, len(primary[i].snippet)),
+                    touched_files: slice(primary[i].touched_files, 0, len(primary[i].touched_files)),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    var j = 0;
+    while j < len(secondary) {
+        let id = slice(secondary[j].event_id, 0, len(secondary[j].event_id));
+        let contrib = 1.0 / (k + to_f64(j + 1));
+        match map_get(id_to_pos, id) {
+            IntResult::Ok(pos) => {
+                scores[pos] = scores[pos] + contrib;
+            }
+            IntResult::Err(_) => {
+                let pos = len(merged);
+                id_to_pos[slice(id, 0, len(id))] = pos;
+                push(scores, contrib);
+                push(merged, SearchHit {
+                    event_id: id,
+                    session_id: slice(secondary[j].session_id, 0, len(secondary[j].session_id)),
+                    project_root: slice(secondary[j].project_root, 0, len(secondary[j].project_root)),
+                    timestamp: secondary[j].timestamp,
+                    score: contrib,
+                    stale: secondary[j].stale,
+                    snippet: slice(secondary[j].snippet, 0, len(secondary[j].snippet)),
+                    touched_files: slice(secondary[j].touched_files, 0, len(secondary[j].touched_files)),
+                });
+            }
+        }
+        j += 1;
+    }
+
+    let mn = len(merged);
+    var used: Vec[bool] = Vec[];
+    var ui = 0;
+    while ui < mn {
+        push(used, false);
+        ui += 1;
+    }
+    var take = limit;
+    if mn < take {
+        take = mn;
+    }
+    var picked = 0;
+    while picked < take {
+        var best_idx = 0;
+        var has_best = false;
+        var ri = 0;
+        while ri < mn {
+            if !used[ri] {
+                if !has_best || scores[ri] > scores[best_idx] {
+                    best_idx = ri;
+                    has_best = true;
+                }
+            }
+            ri += 1;
+        }
+        if has_best {
+            used[best_idx] = true;
+            push(out, SearchHit {
+                event_id: slice(merged[best_idx].event_id, 0, len(merged[best_idx].event_id)),
+                session_id: slice(merged[best_idx].session_id, 0, len(merged[best_idx].session_id)),
+                project_root: slice(merged[best_idx].project_root, 0, len(merged[best_idx].project_root)),
+                timestamp: merged[best_idx].timestamp,
+                score: scores[best_idx],
+                stale: merged[best_idx].stale,
+                snippet: slice(merged[best_idx].snippet, 0, len(merged[best_idx].snippet)),
+                touched_files: slice(merged[best_idx].touched_files, 0, len(merged[best_idx].touched_files)),
+            });
+        }
+        picked += 1;
+    }
+    return out;
 }

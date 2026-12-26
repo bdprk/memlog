@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **L0 可编辑画像**：`l0/global.md` 与项目级 Markdown 画像，人工可读可改；内置 200 行预算、重复规则与失效文件引用检查。
-- **L1 可重建索引**：中英与代码混合分词、BM25、时间衰减和 Git `stale` 降权；不保存有损摘要，可从 L2 全量重建。
+- **L1 可重建索引**：中英与代码混合分词（含大写缩写驼峰切分）、查询词去重、BM25、时间衰减、Git `stale` 与决策 `supersedes` 降权；不保存有损摘要，可从 L2 全量重建。
 - **L2 权威原始日志**：`l2/events.jsonl` 严格只追加，保留原始上下文；`read` 可按字节预算回溯前后 N 轮原文。
 - **多 Agent 增量采集**：支持 Pi、Claude Code、Codex JSONL，默认自动识别格式；支持单文件或递归目录，并通过 `l2/offsets.json` 续传。
 - **三态生命周期**：活跃期只追加；浅层睡眠增量更新 L1 与 `stale`；深层睡眠执行 L0 体检与 L1 压缩重建；`sleep --auto` 按事件、时间和会话阈值门控。
@@ -23,6 +23,8 @@
 ```powershell
 .\memlog.exe init --data-dir .\data
 .\memlog.exe record --data-dir .\data --project-root D:\repo\demo --content "采用本地优先架构"
+.\memlog.exe record --data-dir .\data --project-root D:\repo\demo --content "数据库迁移为 PostgreSQL" --supersedes evt_old_id
+.\memlog.exe retract --data-dir .\data --event evt_wrong_id --reason "错误记录已撤回"
 .\memlog.exe ingest --data-dir .\data --source "$env:USERPROFILE\.codex\sessions" --format auto
 .\memlog.exe search --data-dir .\data "本地优先" --json
 .\memlog.exe explain --data-dir .\data "本地优先" --json
@@ -107,8 +109,10 @@
 2. `memory_profile_update`
 3. `memory_search`（结果包含 `age_days` 与 `stale_hint`）
 4. `memory_read_context`
-5. `memory_record`
-6. `memory_status`
+5. `memory_record`（支持可选 `supersedes` 取代旧决策）
+6. `memory_context`（按字节预算一次性装配 L0 画像与高分 L1/L2 记忆片段）
+7. `memory_retract`（追加撤回标记，使错误或敏感记忆彻底退出召回）
+8. `memory_status`
 
 ## 验证
 

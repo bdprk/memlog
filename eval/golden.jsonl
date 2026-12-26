@@ -15,3 +15,7 @@
 {"id":"g_iso_002","category":"多项目隔离","query":"搜索索引方案 BM25 index_search","project_root":"/repo/memlog","expected_ids":["evt_code_002","evt_code_003","evt_cn_003"],"forbidden_ids":["evt_atlas_002","evt_atlas_003","evt_atlas_005"]}
 {"id":"g_iso_003","category":"多项目隔离","query":"Atlas TypeScript Postgres 分词器","project_root":"/repo/atlas","expected_ids":["evt_atlas_001","evt_atlas_002","evt_atlas_003"],"forbidden_ids":["evt_cn_002","evt_cn_005","evt_code_004"]}
 {"id":"g_iso_004","category":"多项目隔离","query":"memlog AE 分词器 tokenizer.ae","project_root":"/repo/memlog","expected_ids":["evt_code_004","evt_cn_005","evt_code_005"],"forbidden_ids":["evt_atlas_003","evt_atlas_005"]}
+
+{"id":"g_sup_001","category":"决策取代","query":"队列同步 轮询 事件驱动","project_root":"/repo/memlog","expected_ids":["evt_sup_002"],"forbidden_ids":[]}
+{"id":"g_ret_001","category":"记忆撤回","query":"生产环境 TLS 证书校验","project_root":"/repo/memlog","expected_ids":["evt_ret_003"],"forbidden_ids":["evt_ret_001"]}
+{"id":"g_code_005","category":"代码标识符","query":"http response parse","project_root":"/repo/memlog","expected_ids":["evt_code_005"],"forbidden_ids":[]}

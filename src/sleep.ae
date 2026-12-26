@@ -1511,12 +1511,7 @@ fn deep_split_files(text: &string) -> Vec[string] {
 }
 
 fn deep_sleep_index_new() -> MemoryIndex {
-    return MemoryIndex {
-        docs: Vec[],
-        doc_freq: map_new(),
-        postings: map_new(),
-        total_len: 0,
-    };
+    return index_new();
 }
 
 fn deep_sleep_build_index(idx: &mut MemoryIndex, events: &Vec[Event], stale_flags: &Vec[i64]) -> () {

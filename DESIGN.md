@@ -29,7 +29,8 @@
 - 睡眠锁：`<data_dir>/l1/sleep.lock` 与进程级 `sleep.lock.guard`
 - 检索信号：中英与代码混合分词、BM25、时间衰减、Git `stale` 降权。
 - `IndexedDoc` 记录只读元字段 `role`、`raw_weight`、`content_len`，用于从单一评分核 `explain_score_doc` 同时输出 `index_search` 命中分数与 `index_explain` 逐项拆解，保证评分公式单一真源。
-- 评分公式：`bm25_raw * (raw_weight * role_factor * tool_len_factor) * stale_factor * decay_factor`，其中 `stale_factor = 0.45`（stale 时）或 `1.0`，`decay_factor = 1/(1 + age_days * 0.005)`。
+- 评分公式：`bm25_raw * (raw_weight * role_factor * tool_len_factor) * stale_factor * superseded_factor * decay_factor`，其中 `stale_factor = 0.45`（stale 时）或 `1.0`，`superseded_factor = 0.20`（被取代决策）或 `1.0`，`decay_factor = 1/(1 + age_days * 0.005)`；CJK 2-gram/3-gram 词项分别采用 `0.45`/`0.25` 权重平衡重叠 n-gram 膨胀；已撤回事件（`retract`）在索引过滤阶段直接排除。
+- L1 预分词缓存按 L2/L1 文件字节数校验有效性，避免重复分词；L2 追加写入通过 `events.jsonl.lock` 排他锁保证并发安全。
 
 ### L2：原始事件流
 
@@ -157,8 +158,10 @@ out/
 2. `memory_profile_update`
 3. `memory_search`
 4. `memory_read_context`
-5. `memory_record`
-6. `memory_status`
+5. `memory_record`（支持可选 `supersedes` 取代旧决策）
+6. `memory_context`（按字节预算一次性装配 L0 画像与高分 L1/L2 记忆片段）
+7. `memory_retract`（追加撤回标记，使指定事件退出召回）
+8. `memory_status`
 
 `memory_search` 在原有命中字段之外增加 `age_days` 与 `stale_hint`。`memory_status` 返回结构化的 L0/L1/L2 与睡眠健康信息。`memory_record` 只追加 L2，并规范化 `project_root`。
 

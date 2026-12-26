@@ -45,7 +45,8 @@ fn main_usage() {
     print("");
     print("  init      [--data-dir DIR]");
     print("  record    [--content TEXT] [--project-root DIR] [--session ID]");
-    print("            [--touched-files a,b] [--role decision] [--weight 1.5]");
+    print("            [--touched-files a,b] [--role decision] [--weight 1.5] [--supersedes ID]");
+    print("  retract   --event ID [--reason TEXT] [--project-root DIR] [--session ID]");
     print("  ingest    --source FILE_OR_DIR [--format auto|pi|claude|codex|jsonl] [--project-root DIR]");
     print("  search    QUERY [--query TEXT] [--project-root DIR]");
     print("            [--file-filter PATH] [--limit N] [--now TS] [--json]");
@@ -119,6 +120,8 @@ fn main_option_takes_value(name: &string) -> bool {
     if name == "--action" { return true; }
     if name == "--role" { return true; }
     if name == "--weight" { return true; }
+    if name == "--supersedes" { return true; }
+    if name == "--reason" { return true; }
     if name == "--format" { return true; }
     if name == "--mode" { return true; }
     if name == "--out" { return true; }
@@ -244,9 +247,15 @@ touched: &string,
 session_id: &string,
 role: &string,
 weight: f64,
+supersedes: &string,
 gen: &mut MemIdGen
 ) -> string {
     let event_id = memlog_new_id(gen, "evt_");
+    var tool_name = "";
+    let sup_trimmed = trim(supersedes);
+    if len(sup_trimmed) > 0 {
+        tool_name = "supersedes:" + main_owned(sup_trimmed);
+    }
     let event = Event {
         id: main_owned(event_id),
         session_id: main_owned(session_id),
@@ -254,7 +263,7 @@ gen: &mut MemIdGen
         timestamp: now_seconds(),
         role: main_owned(role),
         content: main_owned(content),
-        tool_name: "",
+        tool_name: tool_name,
         touched_files: main_owned(touched),
         weight: weight,
     };
@@ -323,10 +332,51 @@ fn main_cmd_record(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         weight = 1.5;
     }
     weight = main_f64_option(argv, "--weight", weight);
+    let supersedes = flag_value_or(argv, "--supersedes", "");
     var gen = memlog_idgen_new();
-    let event_id = main_record_event(data_dir, normalized_root, content, touched, session_id, role, weight, &mut gen);
+    let event_id = main_record_event(data_dir, normalized_root, content, touched, session_id, role, weight, supersedes, &mut gen);
     if len(event_id) == 0 {
         let _err = write_stderr("memlog record: append failed\n");
+        exit(1);
+    }
+    print(event_id);
+}
+
+fn main_cmd_retract(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    var target_id = flag_value_or(argv, "--event", "");
+    if len(target_id) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        if len(pos) > 0 {
+            target_id = main_owned(pos[0]);
+        }
+    }
+    target_id = trim(target_id);
+    if len(target_id) == 0 {
+        let _err = write_stderr("memlog retract: --event ID is required\n");
+        exit(2);
+    }
+    let project_root = main_project_root(argv);
+    let normalized_root = normalize_project_root(project_root);
+    let session_id = flag_value_or(argv, "--session", "cli");
+    var reason = flag_value_or(argv, "--reason", "");
+    if len(reason) == 0 {
+        reason = "retracted " + main_owned(target_id);
+    }
+    var gen = memlog_idgen_new();
+    let event_id = memlog_new_id(&mut gen, "evt_");
+    let event = Event {
+        id: main_owned(event_id),
+        session_id: main_owned(session_id),
+        project_root: main_owned(normalized_root),
+        timestamp: now_seconds(),
+        role: "decision",
+        content: main_owned(reason),
+        tool_name: "retract:" + main_owned(target_id),
+        touched_files: "",
+        weight: 1.0,
+    };
+    if !append_event_to_data_dir(data_dir, &event) {
+        let _err = write_stderr("memlog retract: append failed\n");
         exit(1);
     }
     print(event_id);
@@ -823,6 +873,10 @@ fn main() {
     }
     if cmd == "record" {
         main_cmd_record(&argv, ci, data_dir);
+        return;
+    }
+    if cmd == "retract" {
+        main_cmd_retract(&argv, ci, data_dir);
         return;
     }
     if cmd == "ingest" {

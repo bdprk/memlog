@@ -5,6 +5,7 @@
 
 use "./types.ae";
 use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_lock.ae";
 use "../../ae/ae/std/core/json_value.ae";
 
 /// The L2 directory under a memlog data directory.
@@ -134,6 +135,32 @@ fn store_parse_event_doc(doc: &JsonDoc) -> Result[Event, string] {
         Result::Ok(value) => { tool_name = store_copy_string(value); }
         Result::Err(reason) => {
             return Result[Event, string]::Err(store_copy_string(reason));
+        }
+    }
+    if len(tool_name) == 0 {
+        match store_optional_string(doc, doc.root, "retract") {
+            Result::Ok(ret) => {
+                let ret_trimmed = trim(ret);
+                if len(ret_trimmed) > 0 {
+                    tool_name = "retract:" + store_copy_string(ret_trimmed);
+                }
+            }
+            Result::Err(reason) => {
+                return Result[Event, string]::Err(store_copy_string(reason));
+            }
+        }
+    }
+    if len(tool_name) == 0 {
+        match store_optional_string(doc, doc.root, "supersedes") {
+            Result::Ok(sup) => {
+                let sup_trimmed = trim(sup);
+                if len(sup_trimmed) > 0 {
+                    tool_name = "supersedes:" + store_copy_string(sup_trimmed);
+                }
+            }
+            Result::Err(reason) => {
+                return Result[Event, string]::Err(store_copy_string(reason));
+            }
         }
     }
     var touched_files = "";
@@ -342,11 +369,19 @@ fn store_utf8_prefix_bytes(text: &string, max_bytes: i64) -> string {
     return slice(text, 0, cut);
 }
 
+fn store_l2_lock_path(resolved_events_path: &string) -> string {
+    return store_copy_string(resolved_events_path) + ".lock";
+}
+
 /// Append one Event as one JSONL line. `path` may be the events.jsonl path, an
 /// existing data directory, or a new data directory (gets /l2/events.jsonl).
 pub fn try_append_event(path: &string, ev: &Event) -> WriteResult {
     let resolved = store_resolve_events_path(path);
     store_ensure_parent(resolved);
+    let guard = lock_exclusive(store_l2_lock_path(resolved));
+    if !guard.held() {
+        return WriteResult::Err("could not acquire L2 append lock");
+    }
     let line = event_to_json(ev) + "\n";
     return append_text(resolved, line);
 }
@@ -358,6 +393,10 @@ pub fn try_append_events(path: &string, events: &Vec[Event]) -> WriteResult {
     }
     let resolved = store_resolve_events_path(path);
     store_ensure_parent(resolved);
+    let guard = lock_exclusive(store_l2_lock_path(resolved));
+    if !guard.held() {
+        return WriteResult::Err("could not acquire L2 append lock");
+    }
     var body = "";
     var i = 0;
     while i < len(events) {

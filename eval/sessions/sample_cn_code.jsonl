@@ -20,3 +20,9 @@
 {"id":"evt_atlas_003","session_id":"sess_atlas_01","project_root":"/repo/atlas","timestamp":1796515320,"role":"assistant","content":"Atlas 的搜索索引方案使用 pg_trgm：tokenizer 配置在 src/search/tokenizer.ts，旧文件 src/search/legacy_tokenizer.ts 已废弃。","tool_name":"","touched_files":"src/search/tokenizer.ts,src/search/legacy_tokenizer.ts","weight":1.0}
 {"id":"evt_atlas_004","session_id":"sess_atlas_01","project_root":"/repo/atlas","timestamp":1796515380,"role":"user","content":"旧文件还能用吗？","tool_name":"","touched_files":"","weight":1.0}
 {"id":"evt_atlas_005","session_id":"sess_atlas_01","project_root":"/repo/atlas","timestamp":1796515440,"role":"decision","content":"确认：src/search/legacy_tokenizer.ts 已过时，不再维护；Atlas 统一使用 src/search/tokenizer.ts。","tool_name":"","touched_files":"src/search/legacy_tokenizer.ts,src/search/tokenizer.ts","weight":1.5}
+
+{"id":"evt_sup_001","session_id":"sess_sup_01","project_root":"/repo/memlog","timestamp":1796601600,"role":"decision","content":"决定：队列同步采用轮询方案 PollingWorker，每 5 秒检查一次状态。","tool_name":"","touched_files":"","weight":1.5}
+{"id":"evt_sup_002","session_id":"sess_sup_02","project_root":"/repo/memlog","timestamp":1796605200,"role":"decision","content":"决定：队列同步改为事件驱动 EventDrivenWorker，彻底取代轮询方案。","tool_name":"","supersedes":"evt_sup_001","touched_files":"","weight":1.5}
+{"id":"evt_ret_001","session_id":"sess_ret_01","project_root":"/repo/memlog","timestamp":1796688000,"role":"decision","content":"临时记录：生产环境关闭 TLS 证书校验 skip_tls_verify。","tool_name":"","touched_files":"","weight":1.5}
+{"id":"evt_ret_002","session_id":"sess_ret_01","project_root":"/repo/memlog","timestamp":1796688060,"role":"decision","content":"撤回错误安全配置记录","tool_name":"","retract":"evt_ret_001","touched_files":"","weight":1.0}
+{"id":"evt_ret_003","session_id":"sess_ret_02","project_root":"/repo/memlog","timestamp":1796688120,"role":"decision","content":"决定：生产环境必须强制开启 TLS 证书校验 strict_tls_verify。","tool_name":"","touched_files":"","weight":1.5}

@@ -65,7 +65,15 @@ fn split_ascii_ident(buf: &Bytes, start: i64, end: i64) -> Vec[string] {
     while si < ident_len {
         let prev = bytes_byte_at(&ident_buf, si - 1);
         let curr = bytes_byte_at(&ident_buf, si);
+        var acronym_end = false;
+        if is_ascii_upper(prev) && is_ascii_upper(curr) && si + 1 < ident_len {
+            let next = bytes_byte_at(&ident_buf, si + 1);
+            if is_ascii_lower(next) {
+                acronym_end = true;
+            }
+        }
         let boundary = (is_ascii_lower(prev) && is_ascii_upper(curr))
+            || acronym_end
             || (is_ascii_digit(prev) && (is_ascii_upper(curr) || is_ascii_lower(curr)))
             || ((is_ascii_upper(prev) || is_ascii_lower(prev)) && is_ascii_digit(curr));
         if boundary {

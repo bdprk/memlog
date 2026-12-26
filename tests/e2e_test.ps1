@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param(
     [string]$AeCompiler = 'D:\DevTools\ae-target\release\ae.exe',
     [switch]$SkipBuild
@@ -498,7 +498,7 @@ try {
         $listResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP tools/list'
         Assert-True ($listResp.id -eq 'tools-list-1') 'MCP preserves string request id'
         $toolNames = @($listResp.result.tools | ForEach-Object { $_.name })
-        foreach ($expectedTool in @('memory_profile_get', 'memory_profile_update', 'memory_search', 'memory_read_context', 'memory_record', 'memory_status')) {
+        foreach ($expectedTool in @('memory_profile_get', 'memory_profile_update', 'memory_search', 'memory_read_context', 'memory_record', 'memory_context', 'memory_retract', 'memory_status')) {
             Assert-True ($toolNames -contains $expectedTool) "MCP tools/list includes $expectedTool"
         }
 
@@ -540,6 +540,23 @@ try {
         Assert-True ($stResp.result.isError -eq $false) 'MCP memory_status returns non-error result'
         $mcpStatus = ConvertFrom-MemlogJson $stResp.result.content[0].text 'memory_status payload'
         Assert-True ($mcpStatus.PSObject.Properties.Name -contains 'healthy' -and $mcpStatus.PSObject.Properties.Name -contains 'l2') 'MCP memory_status returns structured health status'
+
+        $memCtxParams = @{ query = 'mcpLiveSignalEcho'; project_root = $RepoA; max_bytes = 4096; limit = 5 } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"memory_context","arguments":' + $memCtxParams + '}}')
+        $memCtxResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_context'
+        Assert-True ($memCtxResp.result.isError -eq $false) 'MCP memory_context returns non-error result'
+        Assert-Contains $memCtxResp.result.content[0].text 'mcp updated profile line' 'MCP memory_context includes project profile'
+        Assert-Contains $memCtxResp.result.content[0].text 'mcpLiveSignalEcho' 'MCP memory_context includes matching memory hit'
+
+        $retractParams = @{ event_id = $mcpEvtId; project_root = $RepoA; reason = 'e2e retract test' } | ConvertTo-Json -Compress
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"memory_retract","arguments":' + $retractParams + '}}')
+        $retResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_retract'
+        Assert-True ($retResp.result.isError -eq $false) 'MCP memory_retract succeeds'
+
+        Send-McpLine $McpProc ('{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"memory_search","arguments":' + $searchParams + '}}')
+        $afterRetResp = ConvertFrom-MemlogJson (Read-McpLine $McpProc) 'MCP memory_search after retract'
+        $afterRetHits = @(ConvertFrom-MemlogJson $afterRetResp.result.content[0].text 'memory_search hits after retract')
+        Assert-True ($afterRetHits.Count -eq 0) 'MCP memory_search excludes retracted event'
 
         $McpProc.StandardInput.Close()
         $exited = $McpProc.WaitForExit(8000)
@@ -635,11 +652,11 @@ try {
         $evalOutFile = Join-Path $script:TempRoot 'eval_report.json'
         $r = Invoke-Memlog -Arguments @('eval', '--json', '--save-baseline', $baselineFile, '--out', $evalOutFile) -DataDir (Join-Path $script:TempRoot 'eval_data')
         $evJson = ConvertFrom-MemlogJson $r.StdOut 'eval --json --save-baseline --out'
-        Assert-True ($evJson.total_cases -eq 17 -and @($evJson.cases).Count -eq 17) 'eval --json reports all golden cases as clean JSON'
+        Assert-True ($evJson.total_cases -eq 20 -and @($evJson.cases).Count -eq 20) 'eval --json reports all golden cases as clean JSON'
         Assert-True ($evJson.PSObject.Properties.Name -contains 'forbidden_cases') 'eval JSON includes forbidden_cases'
         Assert-True (Test-Path -LiteralPath $evalOutFile) 'eval --out writes report file'
         $outJson = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($evalOutFile)) 'eval --out content'
-        Assert-True ($outJson.total_cases -eq 17) 'eval --out content matches report'
+        Assert-True ($outJson.total_cases -eq 20) 'eval --out content matches report'
         $baseJson = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($baselineFile)) 'saved baseline'
         foreach ($k in @('recall_at_5', 'recall_at_10', 'mrr', 'ndcg_at_10', 'stale_accuracy', 'forbidden_cases')) {
             Assert-True ($baseJson.PSObject.Properties.Name -contains $k) "saved baseline includes $k"

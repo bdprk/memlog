@@ -156,6 +156,19 @@ fn eval_load_events(path: &string) -> EvalEventsLoaded {
                 if len(line) > 0 {
                     let doc = json_parse(line);
                     if doc.ok {
+                        var tool_name = eval_json_string(&doc, "tool_name");
+                        if len(tool_name) == 0 {
+                            let ret = trim(eval_json_string(&doc, "retract"));
+                            if len(ret) > 0 {
+                                tool_name = "retract:" + ret;
+                            }
+                        }
+                        if len(tool_name) == 0 {
+                            let sup = trim(eval_json_string(&doc, "supersedes"));
+                            if len(sup) > 0 {
+                                tool_name = "supersedes:" + sup;
+                            }
+                        }
                         push(events, Event {
                             id: eval_json_string(&doc, "id"),
                             session_id: eval_json_string(&doc, "session_id"),
@@ -163,7 +176,7 @@ fn eval_load_events(path: &string) -> EvalEventsLoaded {
                             timestamp: eval_json_i64(&doc, "timestamp", 0),
                             role: eval_json_string(&doc, "role"),
                             content: eval_json_string(&doc, "content"),
-                            tool_name: eval_json_string(&doc, "tool_name"),
+                            tool_name: tool_name,
                             touched_files: eval_json_string(&doc, "touched_files"),
                             weight: eval_json_f64(&doc, "weight", 1.0),
                         });
