@@ -27,6 +27,8 @@
 .\memlog.exe retract --data-dir .\data --event evt_wrong_id --reason "错误记录已撤回"
 .\memlog.exe ingest --data-dir .\data --source "$env:USERPROFILE\.codex\sessions" --format auto
 .\memlog.exe search --data-dir .\data "本地优先" --json
+.\memlog.exe read --data-dir .\data --event evt_old_id --session cli --before 3 --after 3
+.\memlog.exe profile update --data-dir .\data --project-root D:\repo\demo --content "# 项目约束`n- 迁移必须可回滚"
 .\memlog.exe explain --data-dir .\data "本地优先" --json
 .\memlog.exe sleep --data-dir .\data --auto --json
 .\memlog.exe status --data-dir .\data
