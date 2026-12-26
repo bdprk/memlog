@@ -1,0 +1,44 @@
+{
+  "generated_at_utc": "2026-12-26T14:26:01.7418088+00:00",
+  "memlog_exe": "D:\\用户\\trevv\\桌面\\memlog\\memlog.exe",
+  "sizes": [
+    10000,
+    50000,
+    100000
+  ],
+  "results": [
+    {
+      "events": 10000,
+      "cold_shallow_p95_ms": 3170.1,
+      "incremental_record_p95": 26.4,
+      "incremental_sleep_p95": 2138.7,
+      "search_p95_ms": 194.1,
+      "explain_p95_ms": 202.8,
+      "deep_compaction_ms": 3394.5,
+      "segments_after_compact": 3,
+      "cold_runs_ms": "2928.8/2856/3170.1"
+    },
+    {
+      "events": 50000,
+      "cold_shallow_p95_ms": 7801.7,
+      "incremental_record_p95": 15.6,
+      "incremental_sleep_p95": 1517.9,
+      "search_p95_ms": 443.7,
+      "explain_p95_ms": 475.8,
+      "deep_compaction_ms": 5739.5,
+      "segments_after_compact": 13,
+      "cold_runs_ms": "7801.7/6015.4/5482.5"
+    },
+    {
+      "events": 100000,
+      "cold_shallow_p95_ms": 12851.9,
+      "incremental_record_p95": 19.2,
+      "incremental_sleep_p95": 2036.2,
+      "search_p95_ms": 1059.7,
+      "explain_p95_ms": 1127.5,
+      "deep_compaction_ms": 13266.0,
+      "segments_after_compact": 25,
+      "cold_runs_ms": "10083.9/10372.3/12851.9"
+    }
+  ]
+}
