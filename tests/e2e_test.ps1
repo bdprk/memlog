@@ -1528,6 +1528,16 @@ return $served
     Assert-True ($badCycles.ExitCode -eq 2) 'watch rejects non-integer --cycles'
     $badDims = Invoke-Memlog -Arguments @('search', 'x', '--embed-dims', '-1') -DataDir $cjkDir -AllowFailure
     Assert-True ($badDims.ExitCode -eq 2) 'search rejects negative --embed-dims'
+    # Streaming read-context edge cases: head anchor, empty session, corrupt line tolerance.
+    $rHead = Invoke-Memlog -Arguments @('read', '--event', $jaEvt, '--session', 'sess_cjk_1', '--before', '5', '--after', '5') -DataDir $cjkDir
+    Assert-Contains $rHead.StdOut 'quasarJaToken' 'read at log head returns the anchor'
+    $rNoSession = Invoke-Memlog -Arguments @('read', '--event', $koEvt, '--before', '1', '--after', '1') -DataDir $cjkDir
+    Assert-Contains $rNoSession.StdOut 'quasarKoToken' 'read without session filter finds the anchor'
+    $rWrongSession = Invoke-Memlog -Arguments @('read', '--event', $koEvt, '--session', 'sess_cjk_1') -DataDir $cjkDir -AllowFailure
+    Assert-True ($rWrongSession.ExitCode -eq 0 -and $rWrongSession.StdOut.Contains('(event not found)')) 'read with non-matching session reports not found'
+    Add-Utf8NoBom (Join-Path $cjkDir 'l2/events.jsonl') "{corrupt line no newline at all"
+    $rAfterCorrupt = Invoke-Memlog -Arguments @('read', '--event', $cnEvt, '--session', 'sess_cjk_3', '--before', '1', '--after', '1') -DataDir $cjkDir
+    Assert-Contains $rAfterCorrupt.StdOut 'quasarCnToken' 'read tolerates a trailing corrupt line'
 
     Write-Host ""
     Write-Host "============================================================"

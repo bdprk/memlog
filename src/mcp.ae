@@ -592,8 +592,14 @@ max_bytes: i64
     if budget <= 0 {
         budget = 8192;
     }
-    let events = load_events_from_data_dir(data_dir);
-    let window = read_context(&events, session_id, event_id, window_before, window_after, budget);
+    let window = read_context_from_log(
+        l2_events_path(data_dir),
+        session_id,
+        event_id,
+        window_before,
+        window_after,
+        budget
+    );
     var body = "";
     var i = 0;
     while i < len(window) {

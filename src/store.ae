@@ -391,6 +391,120 @@ pub fn append_event(path: &string, ev: &Event) -> bool {
     return false;
 }
 
+/// Stream-collect the session window around `event_id` directly from the
+/// events log without materializing every event.
+///
+/// Pass 1 locates the anchor line by cheap substring scan; pass 2 JSON-parses
+/// only the anchor plus up to `window_before`/`window_after` session-matching
+/// lines around it. Lines whose session cannot match are skipped by a
+/// substring prefilter. The result feeds the same budget trimming as
+/// `read_context`, so the visible window is identical.
+pub fn read_context_from_log(
+    events_path: &string,
+    session_id: &string,
+    event_id: &string,
+    window_before: i64,
+    window_after: i64,
+    max_bytes: i64
+) -> Vec[Event] {
+    var empty: Vec[Event] = Vec[];
+    if max_bytes <= 0 || len(event_id) == 0 {
+        return empty;
+    }
+    if !exists(events_path) {
+        return empty;
+    }
+    var before_n = window_before;
+    if before_n < 0 { before_n = 0; }
+    var after_n = window_after;
+    if after_n < 0 { after_n = 0; }
+    var text = "";
+    match read_text(events_path) {
+        ReadResult::Ok(value) => { text = store_copy_string(value); }
+        ReadResult::Err(_) => { return empty; }
+    }
+    let raw_lines = lines(text);
+    let id_needle = "\"id\":" + json_quote(event_id);
+    let use_session_filter = len(session_id) > 0;
+    var session_needle = "";
+    if use_session_filter {
+        session_needle = "\"session_id\":" + json_quote(session_id);
+    }
+
+    // Pass 1: first line whose raw text contains the anchor id field.
+    var anchor_line = -1;
+    var li = 0;
+    while li < len(raw_lines) {
+        if contains(raw_lines[li], id_needle) {
+            anchor_line = li;
+            break;
+        }
+        li += 1;
+    }
+    if anchor_line < 0 {
+        return empty;
+    }
+
+    var collected: Vec[Event] = Vec[];
+    var anchor_found = false;
+
+    // Pass 2a: walk backwards collecting session events until the budget window
+    // is full or the log start is reached.
+    var bi = anchor_line - 1;
+    while bi >= 0 && len(collected) < before_n {
+        let line = trim(raw_lines[bi]);
+        if len(line) > 0 && (!use_session_filter || contains(line, session_needle)) {
+            match event_from_json(line) {
+                Result::Ok(ev) => {
+                    if !use_session_filter || ev.session_id == session_id {
+                        push(collected, copy_event(ev));
+                    }
+                }
+                Result::Err(_) => {}
+            }
+        }
+        bi -= 1;
+    }
+
+    // The anchor itself must parse to the exact requested id.
+    match event_from_json(trim(raw_lines[anchor_line])) {
+        Result::Ok(ev) => {
+            if ev.id != event_id {
+                return empty;
+            }
+            if !use_session_filter || ev.session_id == session_id {
+                push(collected, copy_event(ev));
+                anchor_found = true;
+            }
+        }
+        Result::Err(_) => {}
+    }
+    if !anchor_found {
+        return empty;
+    }
+
+    // Pass 2b: walk forwards collecting the trailing session events.
+    var fi = anchor_line + 1;
+    var post_count = 0;
+    while fi < len(raw_lines) && post_count < after_n {
+        let line = trim(raw_lines[fi]);
+        if len(line) > 0 && (!use_session_filter || contains(line, session_needle)) {
+            match event_from_json(line) {
+                Result::Ok(ev) => {
+                    if !use_session_filter || ev.session_id == session_id {
+                        push(collected, copy_event(ev));
+                        post_count += 1;
+                    }
+                }
+                Result::Err(_) => {}
+            }
+        }
+        fi += 1;
+    }
+
+    return read_context(&collected, "", event_id, len(collected), len(collected), max_bytes);
+}
+
 /// Load all valid Events from events.jsonl. Missing files and corrupt lines
 /// are ignored so the append-only log remains recoverable.
 pub fn load_events(path: &string) -> Vec[Event] {
