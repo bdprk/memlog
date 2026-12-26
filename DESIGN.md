@@ -303,7 +303,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 
 - 触发：`push`（`main` 与 `v*` tag）、`pull_request`、`workflow_dispatch`。
 - 矩阵：`windows-latest`、`ubuntu-latest`、`macos-latest`（`fail-fast: false`）。
-- 构建：检出 memlog 到 `memlog/`，检出 `bdprk/ae` 到兄弟目录 `ae/`（使 `use "../../ae/ae/std/..."` 相对路径成立；私有仓库可配 `secrets.AE_REPO_TOKEN`，默认回退 `github.token`），`cargo build --release --manifest-path ae/ae/Cargo.toml` 构建 AE 编译器，再编译 `src/main.ae -o memlog.exe`（非 Windows 平台 `chmod +x`）。
+- 构建：检出 memlog 到 `memlog/`，检出 `bdprk/ae` 的 AE 1.0.2 提交 `256618f` 到 `ae/ae/`（使 `use "../../ae/ae/std/..."` 相对路径成立；私有仓库可配 `secrets.AE_REPO_TOKEN`，默认回退 `github.token`），`cargo build --release --manifest-path ae/ae/Cargo.toml` 构建 AE 编译器，再编译 `src/main.ae -o memlog.exe`（非 Windows 平台 `chmod +x`）。
 - 回归门禁：仓库提交 `eval/baseline.json`（当前基线：`recall@5=1.000000`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.991454`、`stale_acc=1.0`、`forbidden_cases=0`），CI 运行 `memlog.exe eval --json --baseline eval/baseline.json --threshold 0.01`，任何指标回退退出码 `2` 即阻断流水线。
 - 全量验证：`tests/e2e_test.ps1 -SkipBuild -AeCompiler <ae>`（22 组、534 条断言）。
 - 产物打包：Windows 生成 `memlog-windows-x64.zip`（含 `memlog.exe`、README/DESIGN、`eval/`）；Linux 生成 `memlog-linux-x64.tar.gz`；macOS 生成 `memlog-macos-<arch>.tar.gz`（含可执行 `memlog` 与文档/金标）；通过 `actions/upload-artifact@v4` 上传。

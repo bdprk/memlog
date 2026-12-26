@@ -204,7 +204,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 
 仓库内置 `.github/workflows/ci.yml`，在 `windows-latest`、`ubuntu-latest`、`macos-latest` 矩阵上执行：
 
-1. 检出 memlog 与兄弟仓库 `bdprk/ae`（私有仓库可通过 `AE_REPO_TOKEN` secret 提供访问），`cargo build --release` 构建 AE 编译器；
+1. 检出 memlog 与 `bdprk/ae`（AE 1.0.2 提交 `256618f`，检出至 `ae/ae/`）（私有仓库可通过 `AE_REPO_TOKEN` secret 提供访问），`cargo build --release` 构建 AE 编译器；
 2. 编译 `src/main.ae -o memlog.exe`；
 3. 运行 `memlog.exe eval --json --baseline eval/baseline.json --threshold 0.01` 回归门禁（回退退出码 `2` 阻断）；
 4. 运行 `tests/e2e_test.ps1 -SkipBuild -AeCompiler <ae>` 全量端到端测试；

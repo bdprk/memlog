@@ -28,7 +28,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: bdprk/ae
-          path: ae
+          ref: 256618fbdad01448dfe35921388f2fb7b0f9d9d1
+          path: ae/ae
           token: ${{ secrets.AE_REPO_TOKEN || github.token }}
 
       - name: Build AE compiler
