@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **L0 可编辑画像**：`l0/global.md` 与项目级 Markdown 画像，人工可读可改；内置 200 行预算、重复规则与失效文件引用检查。
-- **L1 可重建索引**：中英日朝与代码混合分词（含大写缩写驼峰切分、下划线 `snake_case` 完整标识符保留与 2.5x 精确标识符权重）、idf 加权查询覆盖率因子、缓和权重先验、BM25、时间衰减、Git `stale` 与决策 `supersedes` 降权；整数键倒排 + 候选预筛；分段存储（`l1/segments/`），浅层睡眠仅追加增量段，深层睡眠 Compaction 合并旧段；不保存有损摘要，可从 L2 全量重建。
+- **L1 可重建索引**：中英日朝与代码混合分词（含大写缩写驼峰切分、下划线 `snake_case` 完整标识符保留与 2.5x 精确标识符权重；单事件参与索引的内容上限 256KiB，L2 原文不受影响）、idf 加权查询覆盖率因子、缓和权重先验、BM25、时间衰减、Git `stale` 与决策 `supersedes` 降权；整数键倒排 + 候选预筛；分段存储（`l1/segments/`），浅层睡眠仅追加增量段，深层睡眠 Compaction 合并旧段；不保存有损摘要，可从 L2 全量重建。
 - **L2 权威原始日志**：`l2/events.jsonl` 严格只追加，保留原始上下文；`read` 可按字节预算回溯前后 N 轮原文。
 - **多 Agent 增量采集**：支持 Pi、Claude Code、Codex JSONL，默认自动识别格式；支持单文件或递归目录，并通过 `l2/offsets.json` 续传。
 - **三态生命周期**：活跃期只追加；浅层睡眠增量更新 L1 与 `stale`；深层睡眠执行 L0 体检与 L1 压缩重建；`sleep --auto` 按事件、时间和会话阈值门控。
@@ -216,7 +216,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 .\memlog.exe eval --json --baseline eval\baseline.json --threshold 0.01
 ```
 
-内置金标 `eval/golden.jsonl` 包含 50 条用例（覆盖中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离、长上下文工具噪声、A→B→C 决策链、跨 worktree 路径归一化与中英混排代码符号），当前基线：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9915`、`stale_acc=1.0`、`forbidden_cases=0`。
+内置金标 `eval/golden.jsonl` 包含 53 条用例（覆盖中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离、长上下文工具噪声、A→B→C 决策链、跨 worktree 路径归一化、中英混排代码符号与日文/韩文检索），当前基线：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9919`、`stale_acc=1.0`、`forbidden_cases=0`。
 
 ### 平台构建
 

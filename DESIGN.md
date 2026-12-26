@@ -295,7 +295,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 
 端到端测试不使用 Mock，真实调用 `memlog.exe`（22 组场景、536 条断言），覆盖 `init`、`record`（含 `--supersedes` 与 A→B→C 链）、`retract --event`、`explain --event`（`superseded=true`、`filter_reason="retracted"`）、诊断只读哈希校验、真实 `git worktree` 跨路径归一化、可选混合检索（local-hash + 真实回环 HTTP OpenAI 兼容后端与失败回退）、L1 分段增量追加/Compaction/只读检索与回退、`sleep --deep --apply` L0 待审 diff、`memlog watch` 守护与实时追加采集、OKF 增量导出/只读团队导入/隐私范围隔离、三类日志采集与增量续传、`search`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；测试路径统一使用正斜杠与 `$IsWindows` 分支，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
 
-离线金标 `eval/golden.jsonl` 共 50 条用例（事件库 `eval/sessions/sample_cn_code.jsonl` 68 条事件），在原有中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离之外新增：长上下文工具输出噪声（5 条）、A→B→C 多轮决策链（7 条）、跨 worktree/路径归一化（8 条）、中英混排代码符号（10 条）。当前基线指标：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9915`、`stale_acc=1.0`、`forbidden_cases=0`。
+离线金标 `eval/golden.jsonl` 共 53 条用例（事件库 `eval/sessions/sample_cn_code.jsonl` 72 条事件），在原有中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离之外新增：长上下文工具输出噪声（5 条）、A→B→C 多轮决策链（7 条）、跨 worktree/路径归一化（8 条）、中英混排代码符号（10 条）、日文/韩文检索（3 条）。当前基线指标：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9919`、`stale_acc=1.0`、`forbidden_cases=0`。
 
 ## 9.1 跨平台 CI 与发布（P2.3）
 

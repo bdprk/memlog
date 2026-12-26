@@ -48,3 +48,6 @@
 {"id":"g_mix_008","category":"中英混排符号","query":"PRAGMA synchronous NORMAL journal_mode WAL checkpoint","project_root":"/repo/memlog","expected_ids":["evt_mix_wal_001"],"forbidden_ids":[]}
 {"id":"g_mix_009","category":"中英混排符号","query":"Intl.NumberFormat CNY 千分位 人民币","project_root":"/repo/atlas","expected_ids":["evt_mix_intl_001"],"forbidden_ids":[]}
 {"id":"g_mix_010","category":"中英混排符号","query":"bounded_channel 背压 Worker 线程池 IPC","project_root":"/repo/memlog","expected_ids":["evt_mix_worker_001"],"forbidden_ids":[]}
+{"id":"g_ja_001","category":"日文检索","query":"memlog 日本語 文書 検索 ヒットしない","project_root":"/repo/memlog","expected_ids":["evt_ja_002","evt_ja_001"],"forbidden_ids":["evt_ko_001","evt_ko_002"]}
+{"id":"g_ja_002","category":"日文检索","query":"仮名 バイグラム トークナイザ 辞書なし","project_root":"/repo/memlog","expected_ids":["evt_ja_002"],"forbidden_ids":["evt_ko_002"]}
+{"id":"g_ko_001","category":"韩文检索","query":"한국어 텍스트 검색 메모리 안 나와요","project_root":"/repo/atlas","expected_ids":["evt_ko_002","evt_ko_001"],"forbidden_ids":["evt_ja_001","evt_ja_002"]}
