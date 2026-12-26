@@ -167,6 +167,18 @@ out/
 - 会话文件保留高权重决策或事件数不少于 3 的会话原文。
 - `INDEX.md` 与文档内链接形成双向可导航的交叉引用。
 - 导出目标之外不写入任何文件，L2 保持字节不变。
+- Git 友好增量导出：`INDEX.md` 不再写入易变墙钟时间戳；每个目标文件写入前与现有内容比较，内容相同则跳过写入并计入 `files_unchanged`，无变更时重跑导出零文件改写（JSON 输出 `files_written`/`files_unchanged`/`files_total`）。
+- 隐私范围 `--scope all|team|personal`（默认 `all` 兼容旧行为）：`team` 仅导出 `session_id` 以 `team:` 开头的团队导入事件且不导出个人 L0 profiles；`personal` 仅导出非 `team:` 个人事件。
+
+### OKF Sync 团队只读导入（`src/okfimport.ae`）
+
+`memlog import --format okf --from DIR [--team NAME] [--project-root DIR] [--dry-run] [--json]`：
+
+- **源目录严格只读**：仅 `list`/`walk_files`/`read_text`，不修改、删除或新增共享 OKF 目录任何文件。
+- **L2 只追加**：解析 `decisions/*.md`（frontmatter 字段 + `## Content` 正文）与 `profiles/**/*.md`（去除 frontmatter 与自动生成的 `## Cross References`），新知识以 `session_id = "team:<team>"` 命名空间追加到本地 `l2/events.jsonl`（走 L2 排他锁），不覆盖个人 L0 profiles。
+- **幂等增量导入**：导入事件 ID 由 `team|相对路径|原 event_id|正文内容` 双哈希确定性生成（`team_<fnv>_<h31>`）；再次导入相同内容时全部计入 `skipped`，不重复追加 L2；同文档内容更新会产生新 ID 追加新事件。
+- `--dry-run` 只统计不写 L2；`--project-root` 可覆盖导入事件项目归属；`--json` 输出 `scanned/imported/skipped/profiles_imported/decisions_imported/team/dry_run`。
+- 隐私隔离：个人 L2 事件与导入团队事件通过 `session_id` 前缀隔离；团队导出（`export --scope team`）不会泄露个人事件与个人 L0 profiles。
 
 ## 6.1 后台采集守护（`memlog watch`，P2.1）
 
@@ -256,6 +268,7 @@ src/
   l1shards.ae   # L1 时间/追加顺序分段存储、增量追加与深层 Compaction
   l1meta.ae     # L1 轻量事件元数据 TSV、会话缓存与 stale_ids.txt
   watch.ae      # 会话目录监听守护（快照签名变更检测 + 增量 ingest + 阈值 sleep --auto）
+  okfimport.ae  # OKF 团队知识只读导入（幂等、L2 只追加、团队命名空间隔离）
   embed.ae      # 可插拔 Embedding 后端（none / local-hash / OpenAI 兼容接口）
   vectors.ae    # 可重建 L1 向量存储 l1/vectors.dat 增量与合并
   hybrid.ae     # BM25 + 向量 RRF 混合检索与通道排名归因

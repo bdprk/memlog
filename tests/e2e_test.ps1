@@ -1306,6 +1306,85 @@ return $served
     $wr = Invoke-Memlog -Arguments @('search', 'watchClaudeSignalGamma', '--json') -DataDir $WatchData
     Assert-True (@(ConvertFrom-MemlogJson $wr.StdOut 'watch search live gamma').Count -ge 1) 'live daemon appended event is searchable after watch exits'
 
+    # 21. OKF Sync: deterministic incremental export + read-only team import + privacy isolation
+    $script:StepCount++
+    $SyncRoot = Join-Path $script:TempRoot 'okf_sync_root'
+    $SyncMine = Join-Path $SyncRoot 'mine'
+    $SyncMate = Join-Path $SyncRoot 'mate'
+    $SyncTeamOkf = Join-Path $SyncRoot 'team_okf'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $SyncMine
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $SyncMate
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'syncPersonalSecretAlpha 私人本地决策 不得外泄', '--project-root', $RepoA, '--session', 'sync_mine_s1', '--role', 'decision') -DataDir $SyncMine
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'syncTeamKnowledgeBeta 团队共享规范 统一接口', '--project-root', $RepoB, '--session', 'sync_mate_s1', '--role', 'decision') -DataDir $SyncMate
+    $null = Invoke-Memlog -Arguments @('profile', 'update', '--project-root', '', '--content', "# Mate Global`n- syncTeamProfileRuleGamma 团队约定") -DataDir $SyncMate
+    $mateExport = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $SyncTeamOkf, '--json') -DataDir $SyncMate).StdOut 'mate team okf export'
+    Assert-True ($mateExport.files_written -ge 3 -and $mateExport.files_unchanged -eq 0 -and $mateExport.files_total -eq $mateExport.files_written) 'first OKF export writes all files'
+
+    $syncOut1 = Join-Path $SyncRoot 'mine_okf'
+    $syncL2Hash = Get-Sha256OfFile (Join-Path $SyncMine 'l2\events.jsonl')
+    $ex1 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $syncOut1, '--json') -DataDir $SyncMine).StdOut 'mine export first'
+    $ex2 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $syncOut1, '--json') -DataDir $SyncMine).StdOut 'mine export second'
+    Assert-True ($ex1.files_written -ge 2 -and $ex1.files_unchanged -eq 0) 'initial OKF export writes new files'
+    Assert-True ($ex2.files_written -eq 0 -and $ex2.files_unchanged -eq $ex1.files_total -and $ex2.files_total -eq $ex1.files_total) 'repeated OKF export is incremental: zero files rewritten, all unchanged'
+    Assert-True ((Get-Sha256OfFile (Join-Path $SyncMine 'l2\events.jsonl')) -eq $syncL2Hash) 'OKF export never modifies L2'
+    $syncIndexPath = Join-Path $syncOut1 'INDEX.md'
+    Assert-True (-not ([System.IO.File]::ReadAllText($syncIndexPath, [System.Text.Encoding]::UTF8)).Contains('generated_at:')) 'INDEX.md omits volatile generated_at timestamp for git-friendly diffs'
+
+    # Read-only team import: source OKF hashes unchanged, local L2 append-only, personal L0 untouched
+    $syncSrcHashes = @{}
+    foreach ($sf in @(Get-ChildItem -LiteralPath $SyncTeamOkf -Recurse -File)) { $syncSrcHashes[$sf.FullName] = Get-Sha256OfFile $sf.FullName }
+    $syncL0Before = Get-Sha256OfFile (Join-Path $SyncMine 'l0\global.md')
+    $syncL2Before = Get-L2Snapshot $SyncMine
+    $imp1 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('import', '--format', 'okf', '--from', $SyncTeamOkf, '--team', 'atlas-team', '--json') -DataDir $SyncMine).StdOut 'first team import'
+    Assert-True ($imp1.imported -eq 2 -and $imp1.decisions_imported -eq 1 -and $imp1.profiles_imported -eq 1 -and $imp1.skipped -eq 0 -and $imp1.team -eq 'atlas-team') 'team import imports decision and profile docs'
+    Assert-L2AppendOnly $syncL2Before (Get-L2Snapshot $SyncMine) 'team import append'
+    Assert-True ((Get-Sha256OfFile (Join-Path $SyncMine 'l0\global.md')) -eq $syncL0Before) 'team import never overwrites personal L0 profile'
+    $syncSrcOk = $true
+    foreach ($sf in @(Get-ChildItem -LiteralPath $SyncTeamOkf -Recurse -File)) { if ((Get-Sha256OfFile $sf.FullName) -ne $syncSrcHashes[$sf.FullName]) { $syncSrcOk = $false } }
+    Assert-True $syncSrcOk 'team import is read-only on source OKF directory'
+
+    $syncL2After1 = Get-L2Snapshot $SyncMine
+    $imp2 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('import', '--format', 'okf', '--from', $SyncTeamOkf, '--team', 'atlas-team', '--json') -DataDir $SyncMine).StdOut 'repeat team import'
+    Assert-True ($imp2.imported -eq 0 -and $imp2.skipped -eq $imp2.scanned) 'repeated team import is idempotent (all skipped)'
+    Assert-True ((Get-L2Snapshot $SyncMine).Length -eq $syncL2After1.Length) 'idempotent re-import does not append duplicate L2 events'
+    $sTeam = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'syncTeamKnowledgeBeta', '--json') -DataDir $SyncMine).StdOut 'search imported team decision')
+    Assert-True ($sTeam.Count -ge 1 -and @($sTeam | Where-Object { $_.session_id -eq 'team:atlas-team' }).Count -ge 1) 'imported team knowledge is searchable in team namespace session'
+    $sProf = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'syncTeamProfileRuleGamma', '--json') -DataDir $SyncMine).StdOut 'search imported team profile')
+    Assert-True ($sProf.Count -ge 1) 'imported team profile knowledge is searchable'
+
+    # Dry-run import does not modify L2
+    $SyncMate2 = Join-Path $SyncRoot 'mate2'
+    $SyncTeamOkf2 = Join-Path $SyncRoot 'team_okf2'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $SyncMate2
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'syncDryRunTokenDelta 预演导入不应落盘', '--project-root', $RepoB, '--session', 'sync_mate_s2', '--role', 'decision') -DataDir $SyncMate2
+    $null = Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $SyncTeamOkf2) -DataDir $SyncMate2
+    $syncL2BeforeDry = Get-L2Snapshot $SyncMine
+    $impDry = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('import', '--format', 'okf', '--from', $SyncTeamOkf2, '--team', 'dry-team', '--dry-run', '--json') -DataDir $SyncMine).StdOut 'dry-run import'
+    Assert-True ($impDry.dry_run -eq $true -and $impDry.imported -ge 1) 'dry-run import reports would-be imported count'
+    Assert-True ((Get-L2Snapshot $SyncMine) -eq $syncL2BeforeDry) 'dry-run import does not modify L2'
+
+    # Privacy isolation: team-scope export excludes personal events and personal L0 profiles; personal-scope excludes team events
+    $syncTeamOut = Join-Path $SyncRoot 'team_export'
+    $syncPersOut = Join-Path $SyncRoot 'personal_export'
+    $scopeTeam = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $syncTeamOut, '--scope', 'team', '--json') -DataDir $SyncMine).StdOut 'team scope export'
+    $scopePers = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $syncPersOut, '--scope', 'personal', '--json') -DataDir $SyncMine).StdOut 'personal scope export'
+    $teamAllText = (@(Get-ChildItem -LiteralPath $syncTeamOut -Recurse -File | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8) }) -join "`n")
+    $persAllText = (@(Get-ChildItem -LiteralPath $syncPersOut -Recurse -File | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8) }) -join "`n")
+    Assert-True ($teamAllText.Contains('syncTeamKnowledgeBeta') -and $teamAllText.Contains('syncTeamProfileRuleGamma')) 'team-scope export includes imported team knowledge'
+    Assert-True (-not $teamAllText.Contains('syncPersonalSecretAlpha')) 'team-scope export excludes personal L2 events'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $syncTeamOut 'profiles\global.md'))) 'team-scope export excludes personal L0 profiles'
+    Assert-True ($persAllText.Contains('syncPersonalSecretAlpha') -and -not $persAllText.Contains('syncTeamKnowledgeBeta')) 'personal-scope export includes personal events and excludes team events'
+    Assert-True ($scopeTeam.scope -eq 'team' -and $scopePers.scope -eq 'personal') 'export JSON reports requested scope'
+
+    $badImportFmt = Invoke-Memlog -Arguments @('import', '--format', 'badfmt', '--from', $SyncTeamOkf) -DataDir $SyncMine -AllowFailure
+    Assert-True ($badImportFmt.ExitCode -ne 0) 'import rejects non-okf format'
+    $missingImportFrom = Invoke-Memlog -Arguments @('import', '--format', 'okf') -DataDir $SyncMine -AllowFailure
+    Assert-True ($missingImportFrom.ExitCode -ne 0) 'import requires --from directory'
+    $badScope = Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', (Join-Path $SyncRoot 'bad_scope'), '--scope', 'bogus') -DataDir $SyncMine -AllowFailure
+    Assert-True ($badScope.ExitCode -ne 0) 'export rejects invalid --scope'
+    $r = Invoke-Memlog -Arguments @('import', '--format', 'okf', '--from', $SyncTeamOkf, '--team', 'atlas-team') -DataDir $SyncMine
+    Assert-Contains $r.StdOut 'imported 0 team item(s)' 'import text mode reports skipped idempotent import'
+
     Write-Host ""
     Write-Host "============================================================"
     Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"

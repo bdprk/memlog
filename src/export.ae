@@ -18,6 +18,13 @@ struct ExportLink {
 struct ExportState {
     links: Vec[ExportLink],
     written: i64,
+    unchanged: i64,
+}
+
+pub struct ExportOutcome {
+    written: i64,
+    unchanged: i64,
+    total: i64,
 }
 
 struct ExportEventData {
@@ -110,9 +117,25 @@ fn exp_strip_frontmatter(text: &string) -> string {
     return out;
 }
 
-fn exp_write_file(path: &string, text: &string) -> Result[i64, string] {
+fn exp_write_file(path: &string, text: &string, state: &mut ExportState) -> Result[i64, string] {
+    var has_existing = false;
+    var existing = "";
+    match read_text(path) {
+        ReadResult::Ok(t) => {
+            existing = exp_owned(t);
+            has_existing = true;
+        }
+        ReadResult::Err(_) => {}
+    }
+    if has_existing && existing == text {
+        state.unchanged += 1;
+        return Result[i64, string]::Ok(0);
+    }
     match write_text(path, text) {
-        WriteResult::Ok(_) => { return Result[i64, string]::Ok(1); }
+        WriteResult::Ok(_) => {
+            state.written += 1;
+            return Result[i64, string]::Ok(1);
+        }
         WriteResult::Err(reason) => {
             return Result[i64, string]::Err("cannot write " + path + ": " + reason);
         }
@@ -226,13 +249,12 @@ fn exp_write_profiles(
                 } else {
                     fm += "- [Memory Index](../INDEX.md)\n";
                 }
-                match exp_write_file(dest, fm) {
+                match exp_write_file(dest, fm, state) {
                     Result::Ok(_) => {}
                     Result::Err(reason) => {
                         return Result[i64, string]::Err(exp_owned(reason));
                     }
                 }
-                state.written += 1;
                 push(state.links, ExportLink {
                     title: exp_owned(title),
                     rel_path: "profiles/" + exp_owned(sub_rel),
@@ -246,15 +268,26 @@ fn exp_write_profiles(
     return Result[i64, string]::Ok(1);
 }
 
+pub fn exp_scope_allows(session_id: &string, scope: &string) -> bool {
+    if scope == "team" {
+        return starts_with(session_id, "team:");
+    }
+    if scope == "personal" {
+        return !starts_with(session_id, "team:");
+    }
+    return true;
+}
+
 fn exp_collect_event_data(
     events: &Vec[Event],
     project_filter: &string,
+    scope: &string,
     data: &mut ExportEventData
 ) -> () {
     var i = 0;
     while i < len(events) {
         let ev = copy_event(&events[i]);
-        if exp_project_matches(ev.project_root, project_filter) {
+        if exp_scope_allows(ev.session_id, scope) && exp_project_matches(ev.project_root, project_filter) {
             let sid = exp_owned(ev.session_id);
             var next_count = 1;
             match map_get(data.session_counts, sid) {
@@ -368,13 +401,12 @@ fn exp_write_decisions(
         let session_included = exp_vec_contains(exported_sessions, ev_session_id);
         let doc = exp_decision_doc(&ev, session_included, session_rel);
         let dest = child(target_root, replace(rel, "/", "\\"));
-        match exp_write_file(dest, doc) {
+        match exp_write_file(dest, doc, state) {
             Result::Ok(_) => {}
             Result::Err(reason) => {
                 return Result[i64, string]::Err(exp_owned(reason));
             }
         }
-        state.written += 1;
         let summary = exp_summary_inline(ev_content);
         push(state.links, ExportLink {
             title: "Decision " + exp_owned(ev_id) + " (" + exp_owned(summary) + ")",
@@ -479,13 +511,12 @@ fn exp_write_sessions(
         let event_count = aggregate.count;
         let doc = exp_session_doc(sid, &aggregate, decision_ids);
         let dest = child(target_root, replace(rel, "/", "\\"));
-        match exp_write_file(dest, doc) {
+        match exp_write_file(dest, doc, state) {
             Result::Ok(_) => {}
             Result::Err(reason) => {
                 return Result[i64, string]::Err(exp_owned(reason));
             }
         }
-        state.written += 1;
         push(state.links, ExportLink {
             title: "Session " + exp_owned(sid) + " (" + to_string(event_count) + " events)",
             rel_path: exp_owned(rel),
@@ -498,14 +529,12 @@ fn exp_write_sessions(
 
 fn exp_index_doc(
     links: &Vec[ExportLink],
-    generated: i64,
     project_filter_norm: &string
 ) -> string {
     var index = "---\n";
     index += "title: 'memlog Knowledge Index'\n";
     index += "type: index\n";
     index += "format: okf\n";
-    index += "generated_at: " + to_string(generated) + "\n";
     index += "project_root: " + exp_yaml_quote(project_filter_norm) + "\n";
     index += "profile_count: " + to_string(exp_count_kind(links, "profile")) + "\n";
     index += "decision_count: " + to_string(exp_count_kind(links, "decision")) + "\n";
@@ -546,13 +575,14 @@ fn exp_index_doc(
 pub fn export_okf(
     data_dir: &string,
     out_dir: &string,
-    project_root: &string
-) -> Result[i64, string] {
+    project_root: &string,
+    scope: &string
+) -> Result[ExportOutcome, string] {
     let target_root = memlog_abs_dir(out_dir);
     match exp_ensure_dir(target_root) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
     let profiles_dir = child(target_root, "profiles");
@@ -562,47 +592,50 @@ pub fn export_okf(
     match exp_ensure_dir(profiles_dir) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
     match exp_ensure_dir(projects_dir) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
     match exp_ensure_dir(decisions_dir) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
     match exp_ensure_dir(sessions_dir) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
 
     var state = ExportState {
         links: Vec[],
         written: 0,
+        unchanged: 0,
     };
     let project_filter = trim(project_root);
     var project_filter_norm = "";
     if len(project_filter) > 0 {
         project_filter_norm = normalize_project_root(project_filter);
     }
-    match exp_write_profiles(
-        data_dir,
-        profiles_dir,
-        projects_dir,
-        project_filter_norm,
-        &mut state
-    ) {
-        Result::Ok(_) => {}
-        Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+    if scope != "team" {
+        match exp_write_profiles(
+            data_dir,
+            profiles_dir,
+            projects_dir,
+            project_filter_norm,
+            &mut state
+        ) {
+            Result::Ok(_) => {}
+            Result::Err(reason) => {
+                return Result[ExportOutcome, string]::Err(exp_owned(reason));
+            }
         }
     }
 
@@ -613,7 +646,7 @@ pub fn export_okf(
         session_counts: map_new(),
         decision_events: Vec[],
     };
-    exp_collect_event_data(&events, project_filter, &mut data);
+    exp_collect_event_data(&events, project_filter, scope, &mut data);
     let exported_sessions = exp_select_sessions(&data);
     match exp_write_decisions(
         target_root,
@@ -623,7 +656,7 @@ pub fn export_okf(
     ) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
     match exp_write_sessions(
@@ -635,18 +668,20 @@ pub fn export_okf(
     ) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
-    let generated = now_seconds();
-    let index = exp_index_doc(&state.links, generated, project_filter_norm);
+    let index = exp_index_doc(&state.links, project_filter_norm);
     let index_path = child(target_root, "INDEX.md");
-    match exp_write_file(index_path, index) {
+    match exp_write_file(index_path, index, &mut state) {
         Result::Ok(_) => {}
         Result::Err(reason) => {
-            return Result[i64, string]::Err(exp_owned(reason));
+            return Result[ExportOutcome, string]::Err(exp_owned(reason));
         }
     }
-    state.written += 1;
-    return Result[i64, string]::Ok(state.written);
+    return Result[ExportOutcome, string]::Ok(ExportOutcome {
+        written: state.written,
+        unchanged: state.unchanged,
+        total: state.written + state.unchanged,
+    });
 }

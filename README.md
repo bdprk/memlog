@@ -137,13 +137,23 @@ schtasks /create /sc minute /mo 5 /tn memlog-watch /tr "D:\path\to\memlog.exe wa
 
 支持目标：`claude-code`、`codex`、`cursor`、`antigravity`、`gemini-cli`、`pi`、`all`。
 
-## OKF 导出
+## OKF 导出与团队只读同步（OKF Sync）
 
 ```powershell
-.\memlog.exe export --data-dir .\data --format okf --out .\knowledge --project-root D:\repo\demo
+# Git 友好增量导出（内容未变的文件不重写，INDEX.md 无易变时间戳）
+.\memlog.exe export --data-dir .\data --format okf --out .\knowledge --json
+
+# 只导出可分享的团队知识（不含个人 L2 事件与个人 L0 profiles）
+.\memlog.exe export --data-dir .\data --format okf --out .\team_knowledge --scope team
+
+# 只读导入团队 OKF 目录（源目录不变，L2 只追加，重复导入幂等）
+.\memlog.exe import --data-dir .\data --format okf --from .\team_knowledge --team atlas-team --json
+.\memlog.exe import --data-dir .\data --format okf --from .\team_knowledge --team atlas-team --dry-run --json
 ```
 
-导出目录包含 UTF-8 Markdown、YAML frontmatter 与交叉引用 `INDEX.md`，组织为 `profiles/`、`decisions/` 和 `sessions/`。导出只读取 L0/L2，不会修改 `l2/events.jsonl`。
+- 导出目录包含 UTF-8 Markdown、YAML frontmatter 与交叉引用 `INDEX.md`，组织为 `profiles/`、`decisions/` 和 `sessions/`；导出只读取 L0/L2，不会修改 `l2/events.jsonl`。
+- 增量导出：写入前对比现有文件内容，相同则跳过；JSON 输出 `files_written`/`files_unchanged`/`files_total`，`--scope all|team|personal` 控制隐私范围（`team` 仅导出 `team:` 会话事件且不含个人 L0 profiles）。
+- 只读导入：导入事件进入 `team:<name>` 会话命名空间并追加到本地 L2，不覆盖个人 L0；确定性事件 ID 保证重复导入幂等，`--dry-run` 仅预览不落盘。
 
 ## MCP 服务
 

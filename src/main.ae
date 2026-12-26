@@ -38,6 +38,7 @@ use "./embed.ae";
 use "./hybrid.ae";
 use "./l1shards.ae";
 use "./watch.ae";
+use "./okfimport.ae";
 use "./explain.ae";
 use "./eval.ae";
 use "./doctor.ae";
@@ -62,7 +63,8 @@ fn main_usage() {
     print("  doctor    [--json] [--project-root DIR] [--max-lines N]");
     print("            [--deep]");
     print("  setup     <claude-code|codex|cursor|antigravity|gemini-cli|pi|all> [--json]");
-    print("  export    --format okf --out DIR [--project-root DIR] [--json]");
+    print("  export    --format okf --out DIR [--project-root DIR] [--scope all|team|personal] [--json]");
+    print("  import    --format okf --from DIR [--team NAME] [--project-root DIR] [--dry-run] [--json]");
     print("  eval      [--golden FILE] [--events FILE] [--no-fail]");
     print("            [--json] [--out FILE] [--only-failed] [--threshold N]");
     print("            [--save-baseline FILE] [--baseline FILE]");
@@ -146,6 +148,9 @@ fn main_option_takes_value(name: &string) -> bool {
     if name == "--interval-seconds" { return true; }
     if name == "--cycles" { return true; }
     if name == "--min-events" { return true; }
+    if name == "--from" { return true; }
+    if name == "--team" { return true; }
+    if name == "--scope" { return true; }
     return false;
 }
 
@@ -688,17 +693,67 @@ fn main_cmd_export(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         let _err = write_stderr("memlog export: --out DIR is required\n");
         exit(2);
     }
+    var scope = flag_value_or(argv, "--scope", "all");
+    if scope != "all" && scope != "team" && scope != "personal" {
+        let _err = write_stderr("memlog export: invalid --scope '" + main_owned(scope) + "' (expected all|team|personal)\n");
+        exit(2);
+    }
     let project_root = flag_value_or(argv, "--project-root", "");
-    match export_okf(data_dir, out_dir, project_root) {
-        Result::Ok(count) => {
+    match export_okf(data_dir, out_dir, project_root, scope) {
+        Result::Ok(outcome) => {
             if has_flag(argv, "--json") {
-                print("{\"format\":\"okf\",\"out\":" + json_quote(out_dir) + ",\"files_written\":" + to_string(count) + "}");
+                print("{\"format\":\"okf\",\"out\":" + json_quote(out_dir)
+                    + ",\"scope\":" + json_quote(scope)
+                    + ",\"files_written\":" + to_string(outcome.written)
+                    + ",\"files_unchanged\":" + to_string(outcome.unchanged)
+                    + ",\"files_total\":" + to_string(outcome.total) + "}");
             } else {
-                print("exported OKF bundle to " + out_dir + " (" + to_string(count) + " files)");
+                print("exported OKF bundle to " + out_dir + " (" + to_string(outcome.total)
+                    + " files, " + to_string(outcome.written) + " updated, "
+                    + to_string(outcome.unchanged) + " unchanged)");
             }
         }
         Result::Err(reason) => {
             let message = "memlog export: " + reason + "\n";
+            let _err = write_stderr(message);
+            exit(1);
+        }
+    }
+}
+
+fn main_cmd_import(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
+    var format = flag_value_or(argv, "--format", "okf");
+    if format != "okf" {
+        let _err = write_stderr("memlog import: unsupported --format '" + main_owned(format) + "' (only okf is supported)\n");
+        exit(2);
+    }
+    var from_dir = flag_value_or(argv, "--from", "");
+    if len(from_dir) == 0 {
+        let pos = main_collect_positionals(argv, ci + 1);
+        if len(pos) > 0 {
+            from_dir = main_owned(pos[0]);
+        }
+    }
+    if len(from_dir) == 0 {
+        let _err = write_stderr("memlog import: --from DIR is required\n");
+        exit(2);
+    }
+    let team = flag_value_or(argv, "--team", "");
+    let project_override = flag_value_or(argv, "--project-root", "");
+    let dry_run = has_flag(argv, "--dry-run");
+    match okf_import(data_dir, from_dir, team, project_override, dry_run) {
+        Result::Ok(summary) => {
+            if has_flag(argv, "--json") {
+                print(okf_import_summary_to_json(&summary));
+            } else {
+                print("imported " + to_string(summary.imported) + " team item(s) from "
+                    + to_string(summary.scanned) + " file(s) (team=" + summary.team
+                    + ", skipped=" + to_string(summary.skipped)
+                    + ", dry_run=" + to_string(summary.dry_run) + ")");
+            }
+        }
+        Result::Err(reason) => {
+            let message = "memlog import: " + reason + "\n";
             let _err = write_stderr(message);
             exit(1);
         }
@@ -958,6 +1013,10 @@ fn main() {
     }
     if cmd == "export" {
         main_cmd_export(&argv, ci, data_dir);
+        return;
+    }
+    if cmd == "import" {
+        main_cmd_import(&argv, ci, data_dir);
         return;
     }
     if cmd == "eval" {
