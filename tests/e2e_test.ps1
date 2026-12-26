@@ -1401,6 +1401,8 @@ return $served
     $mateExport = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $SyncTeamOkf, '--json') -DataDir $SyncMate).StdOut 'mate team okf export'
     Assert-True ($mateExport.files_written -ge 3 -and $mateExport.files_unchanged -eq 0 -and $mateExport.files_total -eq $mateExport.files_written) 'first OKF export writes all files'
 
+    Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $SyncTeamOkf 'decisions') -File -Filter '*.md').Count -eq 1) 'OKF writes a real decisions subdirectory'
+    Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $SyncTeamOkf 'sessions') -File -Filter '*.md').Count -eq 1) 'OKF writes a real sessions subdirectory'
     $syncOut1 = Join-Path $SyncRoot 'mine_okf'
     $syncL2Hash = Get-Sha256OfFile (Join-Path $SyncMine 'l2/events.jsonl')
     $ex1 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $syncOut1, '--json') -DataDir $SyncMine).StdOut 'mine export first'

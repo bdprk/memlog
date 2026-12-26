@@ -400,7 +400,7 @@ fn exp_write_decisions(
         let session_rel = "sessions/" + session_stem + ".md";
         let session_included = exp_vec_contains(exported_sessions, ev_session_id);
         let doc = exp_decision_doc(&ev, session_included, session_rel);
-        let dest = child(target_root, replace(rel, "/", "\\"));
+        let dest = child(target_root, rel);
         match exp_write_file(dest, doc, state) {
             Result::Ok(_) => {}
             Result::Err(reason) => {
@@ -510,7 +510,7 @@ fn exp_write_sessions(
         let aggregate = exp_session_aggregate(events, sid);
         let event_count = aggregate.count;
         let doc = exp_session_doc(sid, &aggregate, decision_ids);
-        let dest = child(target_root, replace(rel, "/", "\\"));
+        let dest = child(target_root, rel);
         match exp_write_file(dest, doc, state) {
             Result::Ok(_) => {}
             Result::Err(reason) => {
