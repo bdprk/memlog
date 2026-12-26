@@ -1504,6 +1504,31 @@ return $served
     }
     Assert-True ($byId.Count -eq 0) 'all twelve concurrent records persisted exactly once'
 
+    # 23. CJK coverage beyond Han (kana/Hangul tokenize and retrieve) and strict numeric CLI validation.
+    $script:StepCount++
+    $cjkDir = Join-Path $script:TempRoot 'cjk-coverage'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $cjkDir
+    $jaEvt = (Invoke-Memlog -Arguments @('record', '--content', 'quasarJaToken 日本語のベクトル検索設計', '--project-root', $RepoA, '--session', 'sess_cjk_1') -DataDir $cjkDir).StdOut.Trim()
+    $koEvt = (Invoke-Memlog -Arguments @('record', '--content', 'quasarKoToken 한국어 텍스트 검색 설계', '--project-root', $RepoB, '--session', 'sess_cjk_2') -DataDir $cjkDir).StdOut.Trim()
+    $cnEvt = (Invoke-Memlog -Arguments @('record', '--content', 'quasarCnToken 中文向量检索设计', '--project-root', $RepoA, '--session', 'sess_cjk_3') -DataDir $cjkDir).StdOut.Trim()
+    Assert-True ($jaEvt.StartsWith('evt_') -and $koEvt.StartsWith('evt_') -and $cnEvt.StartsWith('evt_')) 'cjk records persist'
+    $rJa = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'quasarJaToken 日本語', '--json') -DataDir $cjkDir).StdOut 'cjk ja search')
+    Assert-True ($rJa.Count -ge 1 -and $rJa[0].event_id -eq $jaEvt) 'japanese query retrieves the japanese event first'
+    $rJaAll = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', '日本語のベクトル', '--json') -DataDir $cjkDir).StdOut 'cjk ja kana-only search')
+    Assert-True (@($rJaAll | Where-Object { $_.event_id -eq $koEvt }).Count -eq 0) 'kana query does not leak hangul events'
+    $rKo = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'quasarKoToken 한국어', '--json') -DataDir $cjkDir).StdOut 'cjk ko search')
+    Assert-True ($rKo.Count -ge 1 -and $rKo[0].event_id -eq $koEvt) 'hangul query retrieves the hangul event first'
+    $rCn = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'quasarCnToken 中文', '--json') -DataDir $cjkDir).StdOut 'cjk cn regression')
+    Assert-True ($rCn.Count -ge 1 -and $rCn[0].event_id -eq $cnEvt) 'han query still retrieves after range extension'
+    $badLimit = Invoke-Memlog -Arguments @('search', 'x', '--limit', 'abc') -DataDir $cjkDir -AllowFailure
+    Assert-True ($badLimit.ExitCode -eq 2) 'search rejects non-integer --limit'
+    $badWeight = Invoke-Memlog -Arguments @('record', '--content', 'x', '--weight', 'nan') -DataDir $cjkDir -AllowFailure
+    Assert-True ($badWeight.ExitCode -eq 2) 'record rejects non-numeric --weight'
+    $badCycles = Invoke-Memlog -Arguments @('watch', '--once', '--cycles', 'xyz') -DataDir $cjkDir -AllowFailure
+    Assert-True ($badCycles.ExitCode -eq 2) 'watch rejects non-integer --cycles'
+    $badDims = Invoke-Memlog -Arguments @('search', 'x', '--embed-dims', '-1') -DataDir $cjkDir -AllowFailure
+    Assert-True ($badDims.ExitCode -eq 2) 'search rejects negative --embed-dims'
+
     Write-Host ""
     Write-Host "============================================================"
     Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"

@@ -1,4 +1,4 @@
-// Hybrid tokenizer for Chinese (CJK Bigram + Trigram) and English/Code identifiers
+// Hybrid tokenizer for CJK (Han + Kana + Hangul: Bigram + Trigram) and English/Code identifiers
 // (camelCase, snake_case, kebab-case, file paths) with zero external dictionary.
 
 use "../../ae/ae/std/alloc/bytes.ae";
@@ -53,6 +53,14 @@ fn is_cjk_3byte(b0: i64, b1: i64, b2: i64) -> bool {
     let cp = ((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128);
     if cp >= 19968 && cp <= 40959 { return true; }
     if cp >= 13312 && cp <= 19903 { return true; }
+    // Hiragana + Katakana (U+3040-U+30FF) and Katakana phonetic extensions.
+    if cp >= 12352 && cp <= 12543 { return true; }
+    if cp >= 12784 && cp <= 12799 { return true; }
+    // Hangul Jamo (U+1100-U+11FF) and Hangul syllables (U+AC00-U+D7A3).
+    if cp >= 4352 && cp <= 4607 { return true; }
+    if cp >= 44032 && cp <= 55203 { return true; }
+    // CJK Compatibility Ideographs (U+F900-U+FAFF).
+    if cp >= 63744 && cp <= 64255 { return true; }
     return false;
 }
 

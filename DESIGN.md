@@ -27,7 +27,7 @@
 - 主索引：`<data_dir>/l1/index.dat`
 - 睡眠状态：`<data_dir>/l1/sleep_state.json`
 - 睡眠锁：`<data_dir>/l1/sleep.lock` 与进程级 `sleep.lock.guard`
-- 检索信号：中英与代码混合分词（下划线 `snake_case` 标识符作为完整原子词项保留）、BM25、idf 加权查询覆盖率、完整标识符加权、时间衰减、Git `stale` 降权。
+- 检索信号：中英日朝与代码混合分词（下划线 `snake_case` 标识符作为完整原子词项保留）、BM25、idf 加权查询覆盖率、完整标识符加权、时间衰减、Git `stale` 降权。
 - `IndexedDoc` 记录只读元字段 `role`、`raw_weight`、`content_len`，用于从单一评分核 `explain_score_doc` 同时输出 `index_search` 命中分数与 `index_explain` 逐项拆解，保证评分公式单一真源。
 - 评分公式：`bm25_raw * effective_weight * coverage_factor * stale_factor * superseded_factor * decay_factor`：
   - `effective_weight = prior_weight_factor(raw_weight) * role_factor * tool_len_factor`，其中 `prior_weight_factor(w) = 1 + (w - 1) * 0.5`（缓和人工权重先验，避免 1.5 倍决策先验压过精确多词项匹配），`role_factor` 为 decision `1.04` / user `1.03` / 其他 `1.0`，长工具输出 `tool_len_factor` 介于 `0.60` 与 `1.0`；
@@ -261,7 +261,7 @@ src/
   main.ae       # CLI 分发与参数解析
   types.ae      # Event、SearchHit、EvalMetrics 等核心类型
   paths.ae      # 可执行文件与数据目录绝对路径解析
-  tokenizer.ae  # 中英/代码混合分词
+  tokenizer.ae  # 中英日朝/代码混合分词
   store.ae      # L2 JSONL 只追加读写、上下文窗口与偏移量
   ingest.ae     # Pi/Claude/Codex/通用 JSONL 增量采集
   index.ae      # 倒排索引（整数键 postings + 候选预筛）、BM25、时间衰减、stale 降权与 RRF 融合
