@@ -277,8 +277,9 @@ fn explain_stale_of(flags: &Map[string, i64], event_id: &string) -> bool {
     return false;
 }
 
-pub fn explain_build_index(data_dir: &string) -> MemoryIndex {
+fn explain_build_index(data_dir: &string, query: &string, root: &string, path: &string, target: &string, vectors: bool) -> MemoryIndex {
     var seg_idx = index_new();
+    index_project(&mut seg_idx, query, hybrid_normalize_root(root), path, target, true, vectors);
     if l1_segments_build_index(&mut seg_idx, data_dir) {
         return seg_idx;
     }
@@ -312,7 +313,7 @@ target_event_id: string,
 now_ts: i64,
 limit: i64
 ) -> ExplainResult {
-    var idx = explain_build_index(data_dir);
+    var idx = explain_build_index(data_dir, query, project_root, file_filter, target_event_id, false);
     let trimmed = trim(project_root);
     var normalized_root = "";
     if len(trimmed) > 0 {
@@ -394,7 +395,7 @@ embed_cfg: EmbedConfig
     if !embed_cfg.enabled {
         return memlog_explain(data_dir, query, project_root, file_filter, target_event_id, now_ts, limit);
     }
-    var idx = explain_build_index(data_dir);
+    var idx = explain_build_index(data_dir, query, project_root, file_filter, target_event_id, true);
     let trimmed_root = trim(project_root);
     var normalized_root = "";
     if len(trimmed_root) > 0 {

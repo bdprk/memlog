@@ -198,7 +198,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 - `--baseline FILE --threshold N`：检测 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases` 回归；存在回归返回退出码 `2`，无回归返回 `0`。
 - `--no-fail`：未指定基线时跳过硬阈值失败；默认硬阈值仍要求 `recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
 
-端到端测试使用真实 `memlog.exe`（21 组场景、512 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+端到端测试使用真实 `memlog.exe`（21 组场景、518 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
 
 ## CI 与发布
 
@@ -228,7 +228,9 @@ E2E 在本地回环地址运行兼容 OpenAI 接口的字符二元组向量服�
 
 ### 分片读取边界
 
-分片有效时，search、explain 和浅睡眠通过字节偏移仅读取 L2 未索引的尾部。检索仍需在内存中建立活跃段的倒排表。若中途遇到损坏分片，检索会丢弃已加载的部分结果再回退。睡眠只将本轮读取范围写入清单，后续追加由下轮处理。全量读取期间若 L2 大小发生变化，本次重建跳过，可重试 sleep。
+分片有效时，search、explain 和浅睡眠通过字节偏移仅读取 L2 未索引的尾部。检索按段扫描，仅为查询词建立倒排表，保留全库文档总数、总词数与查询词的全库文档频率。仅保留符合过滤条件的命中文档、指定解释目标与混合检索所需的向量候选。explain 另保留未命中候选的 ID，以便处理后续撤回。全库高频查询或无过滤的向量检索仍可能保留大量候选。若中途遇到损坏分片，检索会丢弃已加载的部分结果再回退。睡眠只将本轮读取范围写入清单，后续追加由下轮处理。全量读取期间若 L2 大小发生变化，本次重建跳过，可重试 sleep。
+
+在同一份 10 万事件、5 项目的深睡眠索引上，指定项目 proj1 查询“topic1 中文分词”。Windows 单次进程峰值工作集对照（旧版 012ffdb → 查询词索引）为 search 344.4 → 40.1 MiB，explain 344.2 → 50.4 MiB。此处为特定查询的实测值，不代表所有查询的内存上限。
 
 ### Eval 绝对门禁
 

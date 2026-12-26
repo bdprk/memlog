@@ -1172,6 +1172,35 @@ return $served
         Assert-True (@($compactedHits | Where-Object { $_.event_id -eq $expectId }).Count -ge 1) "compacted segment search still finds $expectId"
     }
 
+    # Compare query-scoped loading to a clean L2 rebuild, including excluded DF and late retractions.
+    $projData = Join-Path $script:TempRoot 'projected'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $projData
+    $probeIds = @()
+    foreach ($item in @(
+        @('needle needle visible', $RepoA, 'src/engine.rs'),
+        @('needle needle otherproject', $RepoB, 'src/engine.rs'),
+        @('needle needle otherfile', $RepoA, 'other.txt'),
+        @('unrelated text', $RepoA, 'src/engine.rs'),
+        @('another unrelated', $RepoA, 'src/engine.rs')
+    )) {
+        $probeIds += (Invoke-Memlog -Arguments @('record','--content',$item[0],'--project-root',$item[1],'--touched-files',$item[2]) -DataDir $projData).StdOut.Trim()
+    }
+    $null = Invoke-Memlog -Arguments @('sleep','--shallow') -DataDir $projData
+    $null = Invoke-Memlog -Arguments @('retract','--event',$probeIds[4],'--reason','obsolete','--project-root',$RepoA) -DataDir $projData
+    $rebuild = Join-Path $script:TempRoot 'rebuild'
+    $null = New-Item -ItemType Directory $rebuild
+    Copy-Item (Join-Path $projData 'l2') -Destination $rebuild -Recurse
+    Copy-Item (Join-Path $projData 'l1') -Destination $rebuild -Recurse
+    Remove-Item -LiteralPath (Join-Path $rebuild 'l1/segments') -Recurse -Force
+    foreach ($id in $probeIds) {
+        $opts = @('explain','needle absent','--project-root',$RepoA,'--file-filter','engine.rs','--event',$id,'--now','1800000000','--json')
+        $pr = (Invoke-Memlog -Arguments $opts -DataDir $projData).StdOut
+        $full = (Invoke-Memlog -Arguments $opts -DataDir $rebuild).StdOut
+        Assert-True ($pr -ceq $full) "projected explain matches full rebuild for $id"
+    }
+    $stats = ConvertFrom-MemlogJson $pr 'projection counts'
+    Assert-True ($stats.total_docs -eq 5 -and $stats.candidate_docs -eq 2 -and $stats.matched_docs -eq 1) 'query projection preserves corpus, filtered and matched counts'
+
     # Removing L1 segments falls back to legacy L2 rebuild with identical search/explain scores
     Remove-Item -LiteralPath $segDir -Recurse -Force
     $r = Invoke-Memlog -Arguments @('search', 'segShardAlpha segShardGamma', '--project-root', $RepoA, '--limit', '10', '--now', ([string]$segNow), '--json') -DataDir $SegData

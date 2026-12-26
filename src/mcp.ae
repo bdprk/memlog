@@ -1014,8 +1014,9 @@ stale_flags: &Map[string, i64]
     let _saved = write_atomic(mem_index_cache_path(data_dir), join(out_lines, "\n") + "\n");
 }
 
-pub fn memlog_build_index(data_dir: &string) -> MemoryIndex {
+fn memlog_build_index(data_dir: &string, query: &string, root: &string, path: &string, vectors: bool) -> MemoryIndex {
     var seg_idx = index_new();
+    index_project(&mut seg_idx, query, root, path, "", false, vectors);
     if l1_segments_build_index(&mut seg_idx, data_dir) {
         return seg_idx;
     }
@@ -1065,7 +1066,7 @@ limit: i64,
 now_ts: i64
 ) -> Vec[MemHit] {
     let normalized_project_root = normalize_project_root(project_root);
-    let idx = memlog_build_index(data_dir);
+    let idx = memlog_build_index(data_dir, query, normalized_project_root, file_filter, false);
     let hits = index_search(
         &idx,
         mem_owned(query),
@@ -2452,7 +2453,7 @@ limit: i64,
 now_ts: i64,
 embed_cfg: EmbedConfig
 ) -> Vec[MemHit] {
-    let idx = memlog_build_index(data_dir);
+    let idx = memlog_build_index(data_dir, query, hybrid_normalize_root(project_root), file_filter, true);
     let out = hybrid_search_with_index(&idx, data_dir, query, project_root, file_filter, now_ts, limit, &embed_cfg, "");
     var hits: Vec[MemHit] = Vec[];
     var i = 0;

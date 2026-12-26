@@ -98,6 +98,15 @@ pub struct MemoryIndex {
     superseded_ids: Map[string, i64],
     retracted_ids: Map[string, i64],
     total_len: i64,
+    corpus_size: i64,
+    projected: bool,
+    project_filter: string,
+    path_filter: string,
+    explain_id: string,
+    count_candidates: bool,
+    include_vectors: bool,
+    unmatched_ids: Vec[string],
+    skipped_df_seen: Map[i64, i64],
 }
 
 pub fn index_new() -> MemoryIndex {
@@ -113,6 +122,15 @@ pub fn index_new() -> MemoryIndex {
         superseded_ids: map_new(),
         retracted_ids: map_new(),
         total_len: 0,
+        corpus_size: 0,
+        projected: false,
+        project_filter: "",
+        path_filter: "",
+        explain_id: "",
+        count_candidates: false,
+        include_vectors: false,
+        unmatched_ids: Vec[],
+        skipped_df_seen: imap_new(),
     };
 }
 
@@ -185,6 +203,35 @@ pub fn index_mark_retracted(idx: &mut MemoryIndex, target_id: &string) -> () {
     }
 }
 
+// A query-scoped index keeps corpus statistics but only the requested postings.
+// Configure before reading any documents, never reuse across queries.
+pub fn index_project(idx: &mut MemoryIndex, query: &string, root: &string, path: &string,
+                     target: &string, explain: bool, vectors: bool) -> () {
+    idx.projected = true;
+    idx.project_filter = slice(root, 0, len(root));
+    idx.path_filter = slice(path, 0, len(path));
+    idx.explain_id = slice(target, 0, len(target));
+    idx.count_candidates = explain;
+    idx.include_vectors = vectors;
+    let raw = tokenize_text(slice(query, 0, len(query)));
+    let terms = dedup_query_tokens(&raw);
+    var i = 0;
+    while i < len(terms) {
+        idx.term_ids[slice(terms[i], 0, len(terms[i]))] = i;
+        i += 1;
+    }
+    idx.next_term_id = len(terms);
+}
+
+fn index_count_filtered_term(idx: &mut MemoryIndex, tid: i64) -> () {
+    match map_get(idx.skipped_df_seen, tid) {
+        IntResult::Ok(last) => { if last == idx.corpus_size { return; } }
+        IntResult::Err(_) => {}
+    }
+    idx.skipped_df_seen[tid] = idx.corpus_size;
+    let _df = map_inc(idx.df_map, tid, 1);
+}
+
 pub fn index_add_pretokenized_doc(
 idx: &mut MemoryIndex,
 event_id: &string,
@@ -201,6 +248,12 @@ tokens: &Vec[string]
 ) -> i64 {
     let doc_id = len(idx.docs);
     let doc_len = len(tokens);
+    idx.corpus_size += 1;
+    let target = len(idx.explain_id) > 0 && idx.explain_id == event_id;
+    let eligible = !idx.projected || target || (
+        (len(idx.project_filter) == 0 || project_root == idx.project_filter)
+        && (len(idx.path_filter) == 0 || contains(touched_files, idx.path_filter)));
+    var keep = !idx.projected || target || (eligible && idx.include_vectors);
     var i = 0;
     while i < doc_len {
         let tok_ref = tokens[i];
@@ -208,28 +261,44 @@ tokens: &Vec[string]
         match map_get(idx.term_ids, tok_ref) {
             IntResult::Ok(found_tid) => { tid = found_tid; }
             IntResult::Err(_) => {
-                tid = idx.next_term_id;
-                idx.next_term_id = tid + 1;
-                idx.term_ids[slice(tok_ref, 0, len(tok_ref))] = tid;
+                if !idx.projected {
+                    tid = idx.next_term_id;
+                    idx.next_term_id = tid + 1;
+                    idx.term_ids[slice(tok_ref, 0, len(tok_ref))] = tid;
+                }
             }
         }
-        let pkey = tid * 4294967296 + doc_id;
-        let next_tf = map_inc(idx.postings, pkey, 1);
-        if next_tf == 1 {
-            let _r = map_inc(idx.df_map, tid, 1);
-            var prev_head = -1;
-            match map_get(idx.inv_head_map, tid) {
-                IntResult::Ok(h) => { prev_head = h; }
-                IntResult::Err(_) => { prev_head = -1; }
+        if tid >= 0 && !eligible {
+            index_count_filtered_term(idx, tid);
+        }
+        if tid >= 0 && eligible {
+            keep = true;
+            let pkey = tid * 4294967296 + doc_id;
+            let next_tf = map_inc(idx.postings, pkey, 1);
+            if next_tf == 1 {
+                let _r = map_inc(idx.df_map, tid, 1);
+                var prev_head = -1;
+                match map_get(idx.inv_head_map, tid) {
+                    IntResult::Ok(h) => { prev_head = h; }
+                    IntResult::Err(_) => { prev_head = -1; }
+                }
+                let node_idx = len(idx.inv_doc);
+                push(idx.inv_doc, doc_id);
+                push(idx.inv_next, prev_head);
+                idx.inv_head_map[tid] = node_idx;
             }
-            let node_idx = len(idx.inv_doc);
-            push(idx.inv_doc, doc_id);
-            push(idx.inv_next, prev_head);
-            idx.inv_head_map[tid] = node_idx;
         }
         i += 1;
     }
 
+    idx.total_len = idx.total_len + doc_len;
+    if !keep {
+        // A later segment or unslept tail may retract an otherwise visible row.
+        if eligible && idx.count_candidates {
+            push(idx.unmatched_ids, slice(event_id, 0, len(event_id)));
+        }
+        return 0;
+    }
     let eff_weight = prior_weight_factor(raw_weight) * role_weight(role) * tool_output_weight(role, content_len);
     let doc = IndexedDoc {
         event_id: slice(event_id, 0, len(event_id)),
@@ -246,7 +315,6 @@ tokens: &Vec[string]
         doc_len: doc_len,
     };
     push(idx.docs, doc);
-    idx.total_len = idx.total_len + doc_len;
     return 1;
 }
 
@@ -335,7 +403,7 @@ safe_avgdl: f64,
 now_ts: i64
 ) -> ExplainScore {
     let q_len = len(q_tokens);
-    let n_docs = len(idx.docs);
+    let n_docs = idx.corpus_size;
     let k1 = 1.5;
     let b = 0.75;
     var bm25_raw = 0.0;
@@ -574,7 +642,7 @@ limit: i64
     let raw_q_tokens = tokenize_text(query);
     let q_tokens = dedup_query_tokens(&raw_q_tokens);
     let q_len = len(q_tokens);
-    let n_docs = len(idx.docs);
+    let n_docs = idx.corpus_size;
     var results: Vec[SearchHit] = Vec[];
     if q_len == 0 || n_docs == 0 || limit <= 0 {
         return results;
@@ -586,7 +654,7 @@ limit: i64
 
     let cand_flags = index_mark_candidates(idx, &q_tokens);
     var di = 0;
-    while di < n_docs {
+    while di < len(idx.docs) {
         if cand_flags[di] != 0 && index_doc_passes_filter(idx, di, project_root, file_filter) {
             let score = explain_score_doc(idx, di, &q_tokens, safe_avgdl, now_ts);
             if score.bm25_raw > 0.0 {
@@ -738,7 +806,7 @@ limit: i64
 ) -> ExplainResult {
     let raw_q_tokens = tokenize_text(query);
     let q_tokens = dedup_query_tokens(&raw_q_tokens);
-    let n_docs = len(idx.docs);
+    let n_docs = idx.corpus_size;
     var avgdl = 0.0;
     var safe_avgdl = 1.0;
     if n_docs > 0 {
@@ -767,11 +835,16 @@ limit: i64
 
     var hits: Vec[ExplainDoc] = Vec[];
     var candidate_docs = 0;
+    var unmatched_i = 0;
+    while unmatched_i < len(idx.unmatched_ids) {
+        if !index_is_retracted(idx, idx.unmatched_ids[unmatched_i]) { candidate_docs += 1; }
+        unmatched_i += 1;
+    }
     var matched_docs = 0;
     var target_doc_index = -1;
     let cand_flags = index_mark_candidates(idx, &q_tokens);
     var di = 0;
-    while di < n_docs {
+    while di < len(idx.docs) {
         if len(target_event_id) > 0 && idx.docs[di].event_id == target_event_id {
             target_doc_index = di;
         }
