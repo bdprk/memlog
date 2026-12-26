@@ -1528,6 +1528,10 @@ return $served
     Assert-True ($badCycles.ExitCode -eq 2) 'watch rejects non-integer --cycles'
     $badDims = Invoke-Memlog -Arguments @('search', 'x', '--embed-dims', '-1') -DataDir $cjkDir -AllowFailure
     Assert-True ($badDims.ExitCode -eq 2) 'search rejects negative --embed-dims'
+    $badRole = Invoke-Memlog -Arguments @('record', '--content', 'role probe', '--role', 'bogusrole') -DataDir $cjkDir -AllowFailure
+    Assert-True ($badRole.ExitCode -eq 2) 'record rejects invalid --role the L2 reader would reject'
+    $roleL2 = Get-L2Snapshot $cjkDir
+    Assert-True (-not $roleL2.Contains('bogusrole')) 'rejected --role never reaches L2'
     # Streaming read-context edge cases: head anchor, empty session, corrupt line tolerance.
     $rHead = Invoke-Memlog -Arguments @('read', '--event', $jaEvt, '--session', 'sess_cjk_1', '--before', '5', '--after', '5') -DataDir $cjkDir
     Assert-Contains $rHead.StdOut 'quasarJaToken' 'read at log head returns the anchor'

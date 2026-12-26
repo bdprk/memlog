@@ -355,6 +355,11 @@ fn main_cmd_record(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         touched = flag_value_or(argv, "--touched", "");
     }
     let role = flag_value_or(argv, "--role", "decision");
+    if role != "user" && role != "assistant" && role != "tool" && role != "decision" {
+        let _err = write_stderr("memlog record: invalid --role '" + main_owned(role)
+        + "' (expected user|assistant|tool|decision)\n");
+        exit(2);
+    }
     var weight = 1.0;
     if role == "decision" {
         weight = 1.5;
