@@ -2720,6 +2720,7 @@ fn sleep_stale_flags_for_meta(meta: &Vec[MetaEvent], project_root: &string) -> V
 
 // Incremental shallow sleep: O(delta) segment/meta append + metadata-only stale refresh.
 fn sleep_run_shallow_incremental(
+    snapshot_bytes: i64,
     data_dir: &string,
     all_meta: &Vec[MetaEvent],
     delta_events: &Vec[Event],
@@ -2781,7 +2782,7 @@ fn sleep_run_shallow_incremental(
     }
     let _st = l1_stale_ids_save_from_meta(data_dir, all_meta, &flags);
     if len(delta_events) > 0 {
-        let _seg_ok = l1_segments_append_delta(data_dir, delta_events, len(all_meta));
+        let _seg_ok = l1_segments_append_delta(data_dir, delta_events, len(all_meta), snapshot_bytes);
         let _meta_ok = l1_meta_append_delta(data_dir, delta_events);
     }
     var stats: Vec[i64] = Vec[];
@@ -2791,6 +2792,7 @@ fn sleep_run_shallow_incremental(
 }
 
 fn sleep_run_shallow_locked(
+    snapshot_bytes: i64,
     data_dir: &string,
     events: &Vec[Event],
     project_root: &string,
@@ -2843,7 +2845,7 @@ fn sleep_run_shallow_locked(
             StatusResult::Ok => {}
             StatusResult::Err(_) => {}
         }
-        let seg_res = l1_segments_persist(data_dir, events, &stale_flags_vec, true);
+        let seg_res = l1_segments_persist(data_dir, events, &stale_flags_vec, true, snapshot_bytes);
         let _keep_seg = seg_res;
         let _meta_saved = l1_meta_save_all(data_dir, events);
         let sess_ids_full = l1_sessions_from_events(events);
@@ -2927,7 +2929,7 @@ fn sleep_run_shallow_locked(
             }
         }
     }
-    let seg_res2 = l1_segments_persist(data_dir, events, &stale_flags_vec, false);
+    let seg_res2 = l1_segments_persist(data_dir, events, &stale_flags_vec, false, snapshot_bytes);
     let _keep_seg2 = seg_res2;
     let _meta_saved2 = l1_meta_save_all(data_dir, events);
     let sess_ids_full2 = l1_sessions_from_events(events);
@@ -2998,12 +3000,10 @@ fn sleep_run_locked(
     if m_seg.ok && meta_loaded.ok && len(meta_loaded.records) == m_seg.indexed_l2_count && l2_size >= m_seg.indexed_l2_bytes {
         var tail_text = "";
         var read_ok = false;
-        match read_text(l2_path) {
-            ReadResult::Ok(full_text) => {
-                if len(full_text) >= m_seg.indexed_l2_bytes {
-                    tail_text = slice(full_text, m_seg.indexed_l2_bytes, len(full_text));
-                    read_ok = true;
-                }
+        match l1_read_tail(l2_path, m_seg.indexed_l2_bytes, l2_size) {
+            ReadResult::Ok(text) => {
+                tail_text = slice(text, 0, len(text));
+                read_ok = true;
             }
             ReadResult::Err(_) => {}
         }
@@ -3056,6 +3056,11 @@ fn sleep_run_locked(
         pre_new_sessions_since_deep = sleep_new_sessions_from_ids(&fast_sessions, &state);
     } else {
         full_events = load_events_from_data_dir(data_dir);
+        if sleep_file_size_or_zero(l2_path) != l2_size {
+            report.reason = "L2 changed during rebuild; retry sleep";
+            report.skipped = true;
+            return report;
+        }
         has_full = true;
         event_count = len(full_events);
         session_count = sleep_count_sessions(&full_events);
@@ -3102,9 +3107,14 @@ fn sleep_run_locked(
     if do_deep {
         if !has_full {
             full_events = load_events_from_data_dir(data_dir);
+            if sleep_file_size_or_zero(l2_path) != l2_size {
+                report.reason = "L2 changed during rebuild; retry sleep";
+                report.skipped = true;
+                return report;
+            }
             has_full = true;
         }
-        let shallow_stats = sleep_run_shallow_locked(data_dir, &full_events, project_root, true);
+        let shallow_stats = sleep_run_shallow_locked(l2_size, data_dir, &full_events, project_root, true);
         report.stale = shallow_stats[0];
         report.newly_indexed = shallow_stats[1];
         report.indexed = event_count;
@@ -3128,18 +3138,14 @@ fn sleep_run_locked(
     } else {
         var shallow_stats: Vec[i64] = Vec[];
         if fast_ok {
-            shallow_stats = sleep_run_shallow_incremental(data_dir, &fast_meta, &delta_events, existing_meta_count, project_root);
+            shallow_stats = sleep_run_shallow_incremental(l2_size, data_dir, &fast_meta, &delta_events, existing_meta_count, project_root);
             // Persist updated session ids when new sessions appeared.
             let prev_ids = l1_sessions_load_ids(data_dir);
             if len(fast_sessions) > len(prev_ids) {
                 let _saved_sess = l1_sessions_save_ids(data_dir, &fast_sessions);
             }
         } else {
-            if !has_full {
-                full_events = load_events_from_data_dir(data_dir);
-                has_full = true;
-            }
-            shallow_stats = sleep_run_shallow_locked(data_dir, &full_events, project_root, false);
+            shallow_stats = sleep_run_shallow_locked(l2_size, data_dir, &full_events, project_root, false);
         }
         report.stale = shallow_stats[0];
         report.newly_indexed = shallow_stats[1];

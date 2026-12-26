@@ -198,7 +198,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 - `--baseline FILE --threshold N`：检测 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases` 回归；存在回归返回退出码 `2`，无回归返回 `0`。
 - `--no-fail`：未指定基线时跳过硬阈值失败；默认硬阈值仍要求 `recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
 
-端到端测试使用真实 `memlog.exe`（21 组场景、506 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+端到端测试使用真实 `memlog.exe`（21 组场景、510 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
 
 ## CI 与发布
 
@@ -217,6 +217,10 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 ```
 
 内置金标 `eval/golden.jsonl` 包含 50 条用例（覆盖中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离、长上下文工具噪声、A→B→C 决策链、跨 worktree 路径归一化与中英混排代码符号），当前基线：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9915`、`stale_acc=1.0`、`forbidden_cases=0`。
+
+### 分片读取边界
+
+分片有效时，search、explain 和浅睡眠通过字节偏移仅读取 L2 未索引的尾部。检索仍需在内存中建立活跃段的倒排表。若中途遇到损坏分片，检索会丢弃已加载的部分结果再回退。睡眠只将本轮读取范围写入清单，后续追加由下轮处理。全量读取期间若 L2 大小发生变化，本次重建跳过，可重试 sleep。
 
 ### Eval 绝对门禁
 

@@ -105,7 +105,7 @@ pub fn l1_manifest_load(data_dir: &string) -> SegManifest {
             m.indexed_l2_bytes = seg_i64(&doc, "indexed_l2_bytes", 0);
             m.next_seq = seg_i64(&doc, "next_seq", 1);
             let csv = seg_str(&doc, "segs");
-            if m.indexed_l2_count < 0 || m.next_seq < 1 {
+            if m.indexed_l2_bytes < 0 || m.indexed_l2_count < 0 || m.next_seq < 1 {
                 return m;
             }
             var names: Vec[string] = Vec[];
@@ -260,7 +260,8 @@ pub fn l1_segments_persist(
 data_dir: &string,
 events: &Vec[Event],
 stale_flags_vec: &Vec[i64],
-compact: bool
+compact: bool,
+l2_bytes: i64
 ) -> i64 {
     let seg_dir = l1_segments_dir(data_dir);
     if !is_dir(seg_dir) { let _mk = mkdir(seg_dir); }
@@ -269,7 +270,6 @@ compact: bool
     }
     let m = l1_manifest_load(data_dir);
     let total = len(events);
-    let l2_bytes = l2_file_bytes(data_dir);
     let full = compact || !m.ok || m.indexed_l2_count > total;
 
     var next_seq = 1;
@@ -399,14 +399,33 @@ fn load_segment_line(idx: &mut MemoryIndex, row: &string, stale_map: &Map[string
     return res;
 }
 
+// Read exactly the snapshot range. Appends beyond end belong to the next read.
+pub fn l1_read_tail(path: &string, start: i64, end: i64) -> ReadResult {
+    if start < 0 || start > end { return ReadResult::Err("invalid L2 range"); }
+    if start == end { return ReadResult::Ok(""); }
+    match read_bytes_value(path, start, end - start) {
+        ByteReadResult::Ok(data) => {
+            if bytes_length(&data) == end - start {
+                return ReadResult::Ok(bytes_as_text(&data));
+            }
+        }
+        ByteReadResult::Err(_) => {}
+    }
+    return ReadResult::Err("short L2 read");
+}
+
 // Build MemoryIndex from persisted segments + unslept L2 tail. Pure read-only:
 // writes nothing to disk. Returns false (caller falls back) if segments absent or invalid.
-pub fn l1_segments_build_index(idx: &mut MemoryIndex, data_dir: &string, events: &Vec[Event]) -> bool {
+pub fn l1_segments_build_index(idx: &mut MemoryIndex, data_dir: &string) -> bool {
     let m = l1_manifest_load(data_dir);
     if !m.ok { return false; }
-    if m.indexed_l2_count > len(events) { return false; }
     if m.indexed_l2_count > 0 && len(m.seg_names) == 0 { return false; }
-    if l2_file_bytes(data_dir) < m.indexed_l2_bytes { return false; }
+    let end = l2_file_bytes(data_dir);
+    var events: Vec[Event] = Vec[];
+    match l1_read_tail(l2_events_path(data_dir), m.indexed_l2_bytes, end) {
+        ReadResult::Ok(text) => { events = events_from_jsonl(text); }
+        ReadResult::Err(_) => { return false; }
+    }
 
     let stale_path = l1_stale_ids_path(data_dir);
     if !exists(stale_path) { return false; }
@@ -438,7 +457,7 @@ pub fn l1_segments_build_index(idx: &mut MemoryIndex, data_dir: &string, events:
     if loaded_lines != m.indexed_l2_count { return false; }
 
     // Index unslept L2 tail events directly in memory (same order and kernel).
-    var ti = m.indexed_l2_count;
+    var ti = 0;
     while ti < len(events) {
         let st_flag = stale_table_has(&stale_map, events[ti].id);
         let _a = index_add_event(idx, &events[ti], st_flag);
@@ -447,7 +466,7 @@ pub fn l1_segments_build_index(idx: &mut MemoryIndex, data_dir: &string, events:
     return true;
 }
 
-pub fn l1_segments_append_delta(data_dir: &string, delta_events: &Vec[Event], new_total_count: i64) -> bool {
+pub fn l1_segments_append_delta(data_dir: &string, delta_events: &Vec[Event], new_total_count: i64, l2_bytes: i64) -> bool {
     let m = l1_manifest_load(data_dir);
     if !m.ok { return false; }
     if len(delta_events) == 0 { return true; }
@@ -461,6 +480,5 @@ pub fn l1_segments_append_delta(data_dir: &string, delta_events: &Vec[Event], ne
     }
     var active_names = copy_string_vec(&m.seg_names);
     push(active_names, name);
-    let l2_bytes = l2_file_bytes(data_dir);
     return l1_manifest_save(data_dir, &active_names, new_total_count, l2_bytes, next_seq);
 }

@@ -1098,6 +1098,10 @@ return $served
     $segFile1Hash = Get-Sha256OfFile $segFile1
 
     $segC = (Invoke-Memlog -Arguments @('record', '--content', 'segShardGamma 事件驱动 同步 增量追加', '--project-root', $RepoA, '--session', 'seg_s2', '--role', 'decision') -DataDir $SegData).StdOut.Trim()
+    $tailSearch = Invoke-Memlog -Arguments @('search', '增量追加', '--json') -DataDir $SegData
+    Assert-Contains $tailSearch.StdOut $segC 'search finds unslept UTF-8 tail'
+    $tailExplain = Invoke-Memlog -Arguments @('explain', '增量追加', '--event', $segC, '--json') -DataDir $SegData
+    Assert-True ((ConvertFrom-MemlogJson $tailExplain.StdOut 'tail explain').target.found) 'explain finds unslept UTF-8 tail'
     $indexBeforeInc = Get-Sha256OfFile (Join-Path $SegData 'l1/index.dat')
     $indexBeforeIncText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1/index.dat'), [System.Text.Encoding]::UTF8)
     $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $SegData
@@ -1130,6 +1134,14 @@ return $served
     foreach ($f in $l1AllFiles) {
         Assert-True ((Get-Sha256OfFile $f) -eq $l1Hashes[$f]) "segment-backed search/explain leaves L1 file untouched: $(Split-Path -Leaf $f)"
     }
+
+    $badData = Join-Path $script:TempRoot 'broken_segment'
+    Copy-Item -LiteralPath $SegData -Destination $badData -Recurse
+    Write-Utf8NoBom (Join-Path $badData "l1/segments/$($segNames2[1])") 'broken'
+    $fallback = Invoke-Memlog -Arguments @('explain', 'segShardAlpha segShardGamma', '--project-root', $RepoA, '--limit', '10', '--now', ([string]$segNow), '--json') -DataDir $badData
+    $recovered = ConvertFrom-MemlogJson $fallback.StdOut 'corrupt segment fallback'
+    Assert-True (@($recovered.docs).Count -eq $segSearchHits.Count) 'failed second segment discards partial index before full rebuild'
+    Assert-True (@($recovered.docs | Where-Object event_id -eq $segA).Count -eq 1) 'fallback returns first segment event exactly once'
 
     # Deep sleep compaction rewrites segments into one consolidated file and removes old segment files
     $null = Invoke-Memlog -Arguments @('sleep', '--deep') -DataDir $SegData
