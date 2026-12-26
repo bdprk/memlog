@@ -32,6 +32,34 @@ fn hyb_copy(text: &string) -> string {
     return slice(text, 0, len(text));
 }
 
+fn hyb_copy_hit(hit: &SearchHit) -> SearchHit {
+    return SearchHit {
+        event_id: slice(hit.event_id, 0, len(hit.event_id)),
+        session_id: slice(hit.session_id, 0, len(hit.session_id)),
+        project_root: slice(hit.project_root, 0, len(hit.project_root)),
+        timestamp: hit.timestamp,
+        score: hit.score,
+        stale: hit.stale,
+        snippet: slice(hit.snippet, 0, len(hit.snippet)),
+        touched_files: slice(hit.touched_files, 0, len(hit.touched_files)),
+    };
+}
+
+// index_search already returns score-descending hits; the top-limit window of
+// a wider candidate run is identical to a fresh limit-sized run, so slice it.
+fn hyb_take_first(cands: &Vec[SearchHit], n: i64) -> Vec[SearchHit] {
+    var out: Vec[SearchHit] = Vec[];
+    var take = n;
+    if len(cands) < take { take = len(cands); }
+    if take < 0 { take = 0; }
+    var i = 0;
+    while i < take {
+        push(out, hyb_copy_hit(&cands[i]));
+        i += 1;
+    }
+    return out;
+}
+
 fn hyb_top_search_hits(cands: &Vec[SearchHit], limit: i64) -> Vec[SearchHit] {
     var out: Vec[SearchHit] = Vec[];
     let n = len(cands);
@@ -229,8 +257,7 @@ target_event_id: &string
     var vector_ranks: Map[string, i64] = map_new();
     var vector_scores: Map[string, f64] = f64map_new();
     var rrf_scores: Map[string, f64] = f64map_new();
-    let bm25_top = index_search(idx, hyb_copy(query), hyb_copy(pr_norm), hyb_copy(ff), now_ts, limit);
-    var fused_hits: Vec[SearchHit] = bm25_top;
+    var fused_hits: Vec[SearchHit] = hyb_take_first(&bm25_cands, limit);
 
     var active = false;
     var note = "";
