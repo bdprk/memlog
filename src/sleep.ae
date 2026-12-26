@@ -9,6 +9,7 @@ use "./embed.ae";
 use "./vectors.ae";
 use "./l1shards.ae";
 use "./l1meta.ae";
+
 use "../../ae/ae/std/core/json_value.ae";
 use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/std/fs_atomic.ae";
@@ -136,7 +137,7 @@ fn sleep_lower_byte(b: i64) -> i64 {
     return b;
 }
 
-fn sleep_effective_repo(project_root: &string) -> string {
+pub fn sleep_effective_repo(project_root: &string) -> string {
     let root = trim(project_root);
     if len(root) > 0 {
         return normalize(root);
@@ -199,7 +200,7 @@ fn sleep_path_has_prefix(path: &string, root: &string) -> bool {
     return slice(path, len(root), len(root) + 1) == "/";
 }
 
-fn sleep_relative_to_root(root: &string, path: &string) -> string {
+pub fn sleep_relative_to_root(root: &string, path: &string) -> string {
     if len(root) == 0 || len(path) <= len(root) {
         return "";
     }
@@ -882,13 +883,13 @@ fn sleep_strip_list_marker(line: &string) -> string {
     return text;
 }
 
-fn sleep_rule_key(line: &string) -> string {
+pub fn sleep_rule_key(line: &string) -> string {
     let unquoted = sleep_strip_blockquote(line);
     let unmarked = sleep_strip_list_marker(unquoted);
     return collapse_whitespace(unmarked);
 }
 
-fn sleep_is_rule_candidate(line: &string) -> bool {
+pub fn sleep_is_rule_candidate(line: &string) -> bool {
     let text = trim(line);
     if len(text) == 0 {
         return false;
@@ -1002,7 +1003,7 @@ fn sleep_trim_token_edges(text: &string) -> string {
     return out;
 }
 
-fn sleep_extract_path_tokens(line: &string) -> Vec[string] {
+pub fn sleep_extract_path_tokens(line: &string) -> Vec[string] {
     var tokens: Vec[string] = Vec[];
     let raw = bytes(line);
     let n = len(raw);
@@ -1025,7 +1026,7 @@ fn sleep_extract_path_tokens(line: &string) -> Vec[string] {
     return tokens;
 }
 
-fn sleep_strip_line_suffix(path: &string) -> string {
+pub fn sleep_strip_line_suffix(path: &string) -> string {
     var out = sleep_copy(path);
     while len(out) > 2 {
         let raw = bytes(out);
@@ -1108,7 +1109,7 @@ fn sleep_extension_plausible(ext: &string) -> bool {
     return has_alpha;
 }
 
-fn sleep_looks_like_path(token: &string) -> bool {
+pub fn sleep_looks_like_path(token: &string) -> bool {
     if len(token) == 0 || len(token) > 512 {
         return false;
     }
@@ -1146,7 +1147,7 @@ fn sleep_looks_like_path(token: &string) -> bool {
     return sleep_known_extension(ext);
 }
 
-fn sleep_resolve_markdown_path(root: &string, reference: &string) -> string {
+pub fn sleep_resolve_markdown_path(root: &string, reference: &string) -> string {
     let posix = replace(reference, "\\", "/");
     if is_absolute(posix) {
         return normalize(posix);
@@ -2519,33 +2520,50 @@ pub struct SleepRunReport {
     new_sessions_since_deep: i64,
     vec_written: i64,
     vec_error: string,
+    l0_apply: bool,
+    l0_apply_suggestions: i64,
+    l0_apply_files: i64,
+    l0_apply_duplicates_removed: i64,
+    l0_apply_broken_removed: i64,
+    l0_apply_manual_review: i64,
+    l0_apply_diff: string,
+    l0_apply_notes: string,
 }
 
 pub fn sleep_run_report_to_json(report: &SleepRunReport) -> string {
-    return "{\"mode\":" + json_quote(report.mode)
+    var out = "{\"mode\":" + json_quote(report.mode)
         + ",\"requested_mode\":" + json_quote(report.requested_mode)
         + ",\"action\":" + json_quote(report.action)
         + ",\"executed\":" + lifecycle_json_bool(report.executed)
         + ",\"skipped\":" + lifecycle_json_bool(report.skipped)
         + ",\"reason\":" + json_quote(report.reason)
-        + ",\"locked\":" + lifecycle_json_bool(report.locked)
-        + ",\"indexed\":" + to_string(report.indexed)
+        + ",\"locked\":" + lifecycle_json_bool(report.locked);
+    out += ",\"indexed\":" + to_string(report.indexed)
         + ",\"newly_indexed\":" + to_string(report.newly_indexed)
         + ",\"stale\":" + to_string(report.stale)
         + ",\"issues\":" + to_string(report.issues)
         + ",\"l0_issues\":" + to_string(report.l0_issues)
         + ",\"l0_over_budget_files\":" + to_string(report.l0_over_budget_files)
-        + ",\"l0_warnings\":" + lifecycle_json_str_array(&report.l0_warnings)
-        + ",\"event_count\":" + to_string(report.event_count)
+        + ",\"l0_warnings\":" + lifecycle_json_str_array(&report.l0_warnings);
+    out += ",\"event_count\":" + to_string(report.event_count)
         + ",\"session_count\":" + to_string(report.session_count)
         + ",\"new_events\":" + to_string(report.new_events)
         + ",\"new_sessions\":" + to_string(report.new_sessions)
         + ",\"new_sessions_since_deep\":" + to_string(report.new_sessions_since_deep)
         + ",\"vec_written\":" + to_string(report.vec_written)
-        + ",\"vec_error\":" + json_quote(report.vec_error)
-        + ",\"last_shallow_ts\":" + to_string(report.last_shallow_ts)
+        + ",\"vec_error\":" + json_quote(report.vec_error);
+    out += ",\"l0_apply\":" + lifecycle_json_bool(report.l0_apply)
+        + ",\"l0_apply_suggestions\":" + to_string(report.l0_apply_suggestions)
+        + ",\"l0_apply_files\":" + to_string(report.l0_apply_files)
+        + ",\"l0_apply_duplicates_removed\":" + to_string(report.l0_apply_duplicates_removed)
+        + ",\"l0_apply_broken_removed\":" + to_string(report.l0_apply_broken_removed)
+        + ",\"l0_apply_manual_review\":" + to_string(report.l0_apply_manual_review)
+        + ",\"l0_apply_diff\":" + json_quote(report.l0_apply_diff)
+        + ",\"l0_apply_notes\":" + json_quote(report.l0_apply_notes);
+    out += ",\"last_shallow_ts\":" + to_string(report.last_shallow_ts)
         + ",\"last_deep_ts\":" + to_string(report.last_deep_ts)
         + "}";
+    return out;
 }
 
 pub fn sleep_run_report_json(report: &SleepRunReport) -> string {
@@ -3173,6 +3191,14 @@ fn sleep_empty_run_report(mode: &string) -> SleepRunReport {
         new_sessions_since_deep: 0,
         vec_written: 0,
         vec_error: "",
+        l0_apply: false,
+        l0_apply_suggestions: 0,
+        l0_apply_files: 0,
+        l0_apply_duplicates_removed: 0,
+        l0_apply_broken_removed: 0,
+        l0_apply_manual_review: 0,
+        l0_apply_diff: "",
+        l0_apply_notes: "",
     };
 }
 
@@ -3205,14 +3231,15 @@ pub fn memlog_run_sleep(data_dir: &string, mode: &string, force: bool, project_r
 }
 
 
-pub fn memlog_run_sleep_embed(
+pub fn memlog_run_sleep_embed_apply(
 data_dir: &string,
 mode: &string,
 force: bool,
 project_root: &string,
-embed_cfg: EmbedConfig
+embed_cfg: EmbedConfig,
+apply_l0: bool
 ) -> SleepRunReport {
-    if !embed_cfg.enabled {
+    if !embed_cfg.enabled && !apply_l0 {
         return memlog_run_sleep(data_dir, mode, force, project_root);
     }
     let l1 = child(data_dir, "l1");
@@ -3232,13 +3259,293 @@ embed_cfg: EmbedConfig
     } else {
         report = sleep_run_locked(data_dir, run_mode, force, project_root);
         if report.executed && !report.skipped {
-            let events = load_events_from_data_dir(data_dir);
-            let vs = vectors_sync(data_dir, &events, &embed_cfg, run_mode == "deep");
-            report.vec_written = vs.written;
-            report.vec_error = vec_copy_safe(vs.error);
+            if apply_l0 && report.mode == "deep" {
+                let maint = sleep_l0_maintenance(data_dir, project_root);
+                report.l0_apply = true;
+                report.l0_apply_suggestions = maint.suggestions;
+                report.l0_apply_files = maint.files_changed;
+                report.l0_apply_duplicates_removed = maint.duplicate_lines_removed;
+                report.l0_apply_broken_removed = maint.broken_lines_removed;
+                report.l0_apply_manual_review = maint.manual_review;
+                report.l0_apply_diff = slice(maint.diff, 0, len(maint.diff));
+                report.l0_apply_notes = slice(maint.notes, 0, len(maint.notes));
+            }
+            if embed_cfg.enabled {
+                let events = load_events_from_data_dir(data_dir);
+                let vs = vectors_sync(data_dir, &events, &embed_cfg, run_mode == "deep");
+                report.vec_written = vs.written;
+                report.vec_error = vec_copy_safe(vs.error);
+            }
         }
     }
     sleep_lock_release(&mut lock);
     return report;
 }
+
+pub fn memlog_run_sleep_embed(
+data_dir: &string,
+mode: &string,
+force: bool,
+project_root: &string,
+embed_cfg: EmbedConfig
+) -> SleepRunReport {
+    return memlog_run_sleep_embed_apply(data_dir, mode, force, project_root, embed_cfg, false);
+}
 fn vec_copy_safe(t: &string) -> string { return slice(t, 0, len(t)); }
+
+// ---- L0 maintenance suggestions (sleep --deep --apply) ----
+
+pub struct L0Maintenance {
+    suggestions: i64,
+    files_changed: i64,
+    duplicate_lines_removed: i64,
+    broken_lines_removed: i64,
+    manual_review: i64,
+    diff: string,
+    notes: string,
+}
+
+fn l0a_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn l0a_is_marker_token(tok: &string) -> bool {
+    if tok == "-" || tok == "*" || tok == "+" || tok == ":" || tok == "," || tok == ";" {
+        return true;
+    }
+    if tok == "(" || tok == ")" || tok == "[" || tok == "]" || tok == "\"" || tok == "'" {
+        return true;
+    }
+    if tok == "." || tok == ".." || tok == "`" {
+        return true;
+    }
+    return false;
+}
+
+fn l0a_has_word_content(text: &string) -> bool {
+    let raw = bytes(text);
+    var i = 0;
+    while i < len(raw) {
+        let b = raw[i];
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn l0a_ref_in_joined(joined: &string, cleaned: &string) -> bool {
+    if len(joined) == 0 { return false; }
+    let parts = split(joined, "|");
+    var i = 0;
+    while i < len(parts) {
+        if parts[i] == cleaned { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Returns true when a rule line contains only broken path tokens / list markers
+// and no remaining prose, making it safe to propose removal.
+fn l0a_line_is_path_only(rows_line: &string, refs_joined: &string) -> bool {
+    let trimmed = trim(rows_line);
+    if !sleep_is_rule_candidate(trimmed) {
+        return false;
+    }
+    let body = sleep_rule_key(trimmed);
+    if len(body) == 0 {
+        return true;
+    }
+    let parts = split(body, " ");
+    var i = 0;
+    while i < len(parts) {
+        let tok = trim(parts[i]);
+        if len(tok) > 0 {
+            let cleaned = sleep_strip_line_suffix(tok);
+            if l0a_ref_in_joined(refs_joined, cleaned) {
+                i += 1;
+                continue;
+            }
+            if !l0a_is_marker_token(tok) && !l0a_is_marker_token(cleaned) && l0a_has_word_content(tok) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn l0a_dup_line_flags(rows: &Vec[string], n: i64) -> Vec[i64] {
+    var flags: Vec[i64] = Vec[];
+    var i = 0;
+    while i < n {
+        push(flags, 0);
+        i += 1;
+    }
+    var seen: Map[string, i64] = map_new();
+    var in_code = false;
+    i = 0;
+    while i < n {
+        let trimmed = trim(rows[i]);
+        let fence = starts_with(trimmed, "```") || starts_with(trimmed, "~~~");
+        if fence {
+            if in_code { in_code = false; } else { in_code = true; }
+            i += 1;
+            continue;
+        }
+        if !in_code && sleep_is_rule_candidate(trimmed) {
+            let rule = sleep_rule_key(trimmed);
+            if len(rule) > 0 {
+                match map_get(seen, rule) {
+                    IntResult::Ok(_) => { flags[i] = 1; }
+                    IntResult::Err(_) => {
+                        seen[slice(rule, 0, len(rule))] = 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return flags;
+}
+
+pub fn sleep_l0_maintenance(data_dir: &string, project_root: &string) -> L0Maintenance {
+    var total_suggestions = 0;
+    var files_changed = 0;
+    var dup_removed = 0;
+    var broken_removed = 0;
+    var manual_review = 0;
+    var diff_parts: Vec[string] = Vec[];
+    var note_parts: Vec[string] = Vec[];
+
+    let files = profile_l0_files(data_dir);
+    var fi = 0;
+    while fi < len(files) {
+        let path = files[fi];
+        match read_text(path) {
+            ReadResult::Ok(text) => {
+                let rows = lines(text);
+                let n = len(rows);
+                let dup_flags = l0a_dup_line_flags(&rows, n);
+                let broken = sleep_find_broken_references(text, project_root, path);
+                var broken_per_line: Map[i64, i64] = imap_new();
+                var refs_by_line: Map[i64, string] = istrmap_new();
+                var bi = 0;
+                while bi < len(broken) {
+                    let ln = broken[bi].line;
+                    var prev = 0;
+                    match map_get(broken_per_line, ln) {
+                        IntResult::Ok(v) => { prev = v; }
+                        IntResult::Err(_) => { prev = 0; }
+                    }
+                    broken_per_line[ln] = prev + 1;
+                    var joined_prev = "";
+                    match map_get(refs_by_line, ln) {
+                        ReadResult::Ok(jv) => { joined_prev = slice(jv, 0, len(jv)); }
+                        ReadResult::Err(_) => { joined_prev = ""; }
+                    }
+                    if len(joined_prev) > 0 {
+                        refs_by_line[ln] = joined_prev + "|" + broken[bi].reference;
+                    } else {
+                        refs_by_line[ln] = broken[bi].reference;
+                    }
+                    bi += 1;
+                }
+                var remove_flags: Vec[i64] = Vec[];
+                var i = 0;
+                while i < n {
+                    push(remove_flags, 0);
+                    i += 1;
+                }
+                var file_dups = 0;
+                var file_broken_removed = 0;
+                var file_manual = 0;
+                i = 0;
+                while i < n {
+                    let line_no = i + 1;
+                    var bcount = 0;
+                    match map_get(broken_per_line, line_no) {
+                        IntResult::Ok(bc) => { bcount = bc; }
+                        IntResult::Err(_) => { bcount = 0; }
+                    }
+                    if dup_flags[i] != 0 {
+                        remove_flags[i] = 1;
+                        file_dups += 1;
+                        if bcount > 0 {
+                            file_manual += bcount;
+                        }
+                    } else if bcount > 0 {
+                        var refs_joined = "";
+                        match map_get(refs_by_line, line_no) {
+                            ReadResult::Ok(rv) => { refs_joined = slice(rv, 0, len(rv)); }
+                            ReadResult::Err(_) => { refs_joined = ""; }
+                        }
+                        if l0a_line_is_path_only(rows[i], refs_joined) {
+                            remove_flags[i] = 1;
+                            file_broken_removed += bcount;
+                        } else {
+                            file_manual += bcount;
+                            var rj = 0;
+                            while rj < len(broken) {
+                                if broken[rj].line == line_no {
+                                    let rel = sleep_relative_to_root(data_dir, path);
+                                    var label = rel;
+                                    if len(label) == 0 { label = slice(path, 0, len(path)); }
+                                    push(note_parts, label + ":" + to_string(line_no)
+                                        + " missing reference '" + broken[rj].reference
+                                        + "' (" + broken[rj].reason + ")");
+                                }
+                                rj += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                var removed_total = file_dups + file_broken_removed;
+                dup_removed += file_dups;
+                broken_removed += file_broken_removed;
+                manual_review += file_manual;
+                total_suggestions += removed_total + file_manual;
+                if removed_total > 0 {
+                    files_changed += 1;
+                    var rel_path = sleep_relative_to_root(data_dir, path);
+                    if len(rel_path) == 0 { rel_path = slice(path, 0, len(path)); }
+                    push(diff_parts, "--- a/" + slice(rel_path, 0, len(rel_path)));
+                    push(diff_parts, "+++ b/" + rel_path);
+                    let new_count = n - removed_total;
+                    push(diff_parts, "@@ -1," + to_string(n) + " +1," + to_string(new_count) + " @@");
+                    i = 0;
+                    while i < n {
+                        if remove_flags[i] != 0 {
+                            push(diff_parts, "-" + rows[i]);
+                        } else {
+                            push(diff_parts, " " + rows[i]);
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            ReadResult::Err(_) => {}
+        }
+        fi += 1;
+    }
+
+    var diff_text = "";
+    if len(diff_parts) > 0 {
+        diff_text = join(diff_parts, "\n") + "\n";
+    }
+    var notes_text = "";
+    if len(note_parts) > 0 {
+        notes_text = join(note_parts, "\n");
+    }
+    return L0Maintenance {
+        suggestions: total_suggestions,
+        files_changed: files_changed,
+        duplicate_lines_removed: dup_removed,
+        broken_lines_removed: broken_removed,
+        manual_review: manual_review,
+        diff: diff_text,
+        notes: notes_text,
+    };
+}

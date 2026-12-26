@@ -1142,6 +1142,68 @@ return $served
         Assert-True ($null -ne $sh -and [Math]::Abs([double]$sh.score - [double]$sd.final_score) -lt 1e-12) 'fallback search and explain share identical scores'
     }
 
+    # 19. sleep --deep --apply: reviewable L0 cleanup diff (never silently edits L0)
+    $script:StepCount++
+    $L0ApplyData = Join-Path $script:TempRoot 'l0_apply_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $L0ApplyData
+    $globalL0Apply = Join-Path $L0ApplyData 'l0\global.md'
+    $dirtyL0 = @(
+        '# Global Memory',
+        '',
+        '- Use consistent naming across modules.',
+        '- Use consistent naming across modules.',
+        '- docs/legacy_missing_plan.md',
+        '- Keep local-first append-only L2.',
+        '- Use consistent naming across modules.',
+        'See docs/missing_design.md for the old design.'
+    ) -join "`n"
+    Write-Utf8NoBom $globalL0Apply ($dirtyL0 + "`n")
+    $l0HashBeforeApply = Get-Sha256OfFile $globalL0Apply
+    $l2HashBeforeApply = Get-Sha256OfFile (Join-Path $L0ApplyData 'l2\events.jsonl')
+
+    $r = Invoke-Memlog -Arguments @('sleep', '--deep', '--apply', '--json') -DataDir $L0ApplyData
+    $applyJson = ConvertFrom-MemlogJson $r.StdOut 'sleep --deep --apply --json'
+    Assert-True ($applyJson.l0_apply -eq $true) 'sleep --deep --apply reports l0_apply=true'
+    Assert-True ($applyJson.l0_apply_duplicates_removed -eq 2) 'l0 apply detects 2 duplicate rule lines'
+    Assert-True ($applyJson.l0_apply_broken_removed -eq 1) 'l0 apply detects 1 broken-reference-only rule line'
+    Assert-True ($applyJson.l0_apply_manual_review -eq 1) 'l0 apply flags prose broken reference for manual review'
+    Assert-True ($applyJson.l0_apply_suggestions -eq 4 -and $applyJson.l0_apply_files -eq 1) 'l0 apply reports suggestion and file counts'
+    $applyDiff = [string]$applyJson.l0_apply_diff
+    Assert-Contains $applyDiff '--- a/l0/global.md' 'l0 apply diff has a/ header'
+    Assert-Contains $applyDiff '+++ b/l0/global.md' 'l0 apply diff has b/ header'
+    Assert-Contains $applyDiff '@@ -1,8 +1,5 @@' 'l0 apply diff has unified hunk header'
+    Assert-Contains $applyDiff '-- Use consistent naming across modules.' 'l0 apply diff removes duplicate rule line'
+    Assert-Contains $applyDiff '-- docs/legacy_missing_plan.md' 'l0 apply diff removes broken-reference-only bullet'
+    Assert-Contains $applyDiff ' See docs/missing_design.md for the old design.' 'l0 apply keeps prose broken-reference line as context'
+    Assert-Contains ([string]$applyJson.l0_apply_notes) 'missing_design.md' 'l0 apply notes list manual review reference'
+    Assert-True ((Get-Sha256OfFile $globalL0Apply) -eq $l0HashBeforeApply) 'sleep --deep --apply never modifies L0 files'
+    Assert-True ((Get-Sha256OfFile (Join-Path $L0ApplyData 'l2\events.jsonl')) -eq $l2HashBeforeApply) 'sleep --deep --apply never modifies L2'
+
+    $r = Invoke-Memlog -Arguments @('sleep', '--deep', '--apply') -DataDir $L0ApplyData
+    Assert-Contains $r.StdOut '[l0-apply]' 'sleep --deep --apply text mode prints summary'
+    Assert-Contains $r.StdOut '--- a/l0/global.md' 'sleep --deep --apply text mode prints reviewable diff'
+    Assert-Contains $r.StdOut '[l0-review]' 'sleep --deep --apply text mode prints manual review notes'
+
+    $r = Invoke-Memlog -Arguments @('sleep', '--deep', '--json') -DataDir $L0ApplyData
+    $noApplyJson = ConvertFrom-MemlogJson $r.StdOut 'sleep --deep without --apply'
+    Assert-True ($noApplyJson.l0_apply -eq $false -and $noApplyJson.l0_apply_diff -eq '') 'sleep --deep without --apply emits no cleanup diff'
+
+    $r = Invoke-Memlog -Arguments @('sleep', '--shallow', '--apply', '--json') -DataDir $L0ApplyData
+    $shallowApplyJson = ConvertFrom-MemlogJson $r.StdOut 'sleep --shallow --apply'
+    Assert-True ($shallowApplyJson.l0_apply -eq $false) 'sleep --shallow --apply does not run deep L0 maintenance'
+
+    $cleanL0 = @(
+        '# Global Memory',
+        '',
+        '- Use consistent naming across modules.',
+        '- Keep local-first append-only L2.',
+        'See docs/missing_design.md for the old design.'
+    ) -join "`n"
+    Write-Utf8NoBom $globalL0Apply ($cleanL0 + "`n")
+    $r = Invoke-Memlog -Arguments @('sleep', '--deep', '--apply', '--json') -DataDir $L0ApplyData
+    $cleanApplyJson = ConvertFrom-MemlogJson $r.StdOut 'clean l0 apply'
+    Assert-True ($cleanApplyJson.l0_apply -eq $true -and $cleanApplyJson.l0_apply_diff -eq '' -and $cleanApplyJson.l0_apply_duplicates_removed -eq 0 -and $cleanApplyJson.l0_apply_broken_removed -eq 0) 'clean L0 profile produces empty cleanup diff'
+
     Write-Host ""
     Write-Host "============================================================"
     Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"

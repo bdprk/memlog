@@ -56,7 +56,7 @@ fn main_usage() {
     print("  read      --event ID [--session ID] [--before N] [--after N] [--max-bytes N]");
     print("  profile   get|update [--project-root DIR] [--content TEXT]");
     print("  sleep     [--shallow | --deep | --auto | --mode shallow|deep|auto] [--force]");
-    print("            [--project-root DIR] [--json]");
+    print("            [--apply] [--project-root DIR] [--json]");
     print("  status    [--json] [--project-root DIR] [--max-lines N]");
     print("  doctor    [--json] [--project-root DIR] [--max-lines N]");
     print("            [--deep]");
@@ -545,7 +545,8 @@ fn main_cmd_sleep(argv: &Vec[string], data_dir: &string) -> () {
     let force = has_flag(argv, "--force");
     let project_root = flag_value_or(argv, "--project-root", "");
     let embed_cfg = embed_config_resolve(argv);
-    let report = memlog_run_sleep_embed(data_dir, mode, force, project_root, embed_cfg);
+    let apply_l0 = has_flag(argv, "--apply");
+    let report = memlog_run_sleep_embed_apply(data_dir, mode, force, project_root, embed_cfg, apply_l0);
     if has_flag(argv, "--json") {
         print(sleep_run_report_to_json(&report));
     } else {
@@ -567,6 +568,21 @@ fn main_cmd_sleep(argv: &Vec[string], data_dir: &string) -> () {
         while wi < len(report.l0_warnings) {
             print("[l0-warning] " + report.l0_warnings[wi]);
             wi += 1;
+        }
+        if report.l0_apply {
+            print("[l0-apply] suggestions=" + to_string(report.l0_apply_suggestions)
+                + " files=" + to_string(report.l0_apply_files)
+                + " duplicates_removed=" + to_string(report.l0_apply_duplicates_removed)
+                + " broken_lines_removed=" + to_string(report.l0_apply_broken_removed)
+                + " manual_review=" + to_string(report.l0_apply_manual_review));
+            if len(report.l0_apply_notes) > 0 {
+                let _wn = write_stdout("[l0-review]\n" + report.l0_apply_notes + "\n");
+            }
+            if len(report.l0_apply_diff) > 0 {
+                let _wd = write_stdout(report.l0_apply_diff);
+            } else {
+                print("(no L0 cleanup diff)");
+            }
         }
     }
 }

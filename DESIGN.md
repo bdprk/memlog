@@ -80,7 +80,14 @@ CLI 与 MCP 只执行读取、检索或向 L2 追加事件；不会隐式重建�
 
 ### 深层睡眠
 
-零 LLM。执行 L0 行数预算、重复规则和失效引用检查，然后从 L2 全量压缩重建 L1，同时更新 `stale` 标记。深层睡眠保持 L2 字节不变。
+零 LLM。执行 L0 行数预算、重复规则和失效引用检查，然后从 L2 全量压缩重建 L1（含段合并 Compaction），同时更新 `stale` 标记。深层睡眠保持 L2 字节不变。
+
+可选 L0 维护建议模式：`sleep --deep --apply`（或 `sleep --auto --force --apply`）在深层睡眠后生成**待审统一 diff**（仅输出，绝不静默修改 L0/L1/L2）：
+
+- 重复规则清理：按 `sleep_rule_key` 保留首次出现，后续重复规则行在 diff 中以 `-` 提案删除。
+- 失效文件引用清理：仅当规则行只包含失效路径 token（无剩余正文）时提案整行删除；包含正文的失效引用行保留为 diff 上下文，并在 `[l0-review]` / `l0_apply_notes` 中列出文件、行号、引用与原因供人工确认。
+- diff 为单 hunk 统一格式（`--- a/<relative>` / `+++ b/<relative>` / `@@ -1,N +1,M @@`），可直接保存后人工审阅或 `git apply`；`sleep --deep --apply --json` 输出 `l0_apply`、`l0_apply_suggestions`、`l0_apply_files`、`l0_apply_duplicates_removed`、`l0_apply_broken_removed`、`l0_apply_manual_review`、`l0_apply_diff`、`l0_apply_notes`。
+- 未传 `--apply` 时保持原行为，所有 `l0_apply*` 字段为默认空值；`--apply` 在非 deep 模式不执行。
 
 ### 门控自动睡眠
 

@@ -57,10 +57,12 @@
 .\memlog.exe sleep --deep
 .\memlog.exe sleep --auto
 .\memlog.exe sleep --auto --force
+.\memlog.exe sleep --deep --apply
 ```
 
 - 浅层睡眠：零 LLM，增量索引新增 L2 事件并检测 Git `stale`。
-- 深层睡眠：执行 L0 行数/重复/失效引用体检，并压缩重建 L1；不会改写 L2。
+- 深层睡眠：执行 L0 行数/重复/失效引用体检，并压缩重建 L1（含分段 Compaction）；不会改写 L2。
+- L0 维护建议（`--apply`）：`sleep --deep --apply` 仅输出可审阅统一 diff（清理重复规则与纯失效路径规则行，含正文的失效引用列入 `[l0-review]`），不静默修改 L0 文件。
 - 自动睡眠：有新增事件时执行浅层睡眠；距上次深层睡眠超过 24 小时且新增会话数至少为 3 时执行深层睡眠；`--force` 可强制深层睡眠。
 - 互斥锁：`l1/sleep.lock` 保存时间戳与 token，配合进程内核文件锁；默认 600 秒超时后可自动恢复陈旧锁。
 - 睡眠状态：`l1/sleep_state.json` 保存 `last_shallow_ts`、`last_deep_ts`、`last_event_count`、`last_session_count`。
