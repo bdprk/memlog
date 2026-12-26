@@ -1,0 +1,8 @@
+# Deterministic line endings across the Windows/Ubuntu/macOS CI matrix.
+# Repo and working tree stay LF; git never rewrites sources to CRLF on checkout.
+* text=auto eol=lf
+
+*.exe binary
+*.zip binary
+*.tar.gz binary
+*.bak binary
