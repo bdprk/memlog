@@ -81,24 +81,22 @@ fn status_str_array(items: &Vec[string]) -> string {
 }
 
 fn status_count_distinct(values: &Vec[string]) -> i64 {
-    var seen: Vec[string] = Vec[];
+    var seen: Map[string, i64] = map_new();
+    var count = 0;
     var i = 0;
     while i < len(values) {
-        var found = false;
-        var j = 0;
-        while j < len(seen) {
-            if seen[j] == values[i] {
-                found = true;
-                break;
+        if len(values[i]) > 0 {
+            match map_get(seen, values[i]) {
+                IntResult::Ok(_) => {}
+                IntResult::Err(_) => {
+                    seen[status_owned(values[i])] = 1;
+                    count += 1;
+                }
             }
-            j += 1;
-        }
-        if !found && len(values[i]) > 0 {
-            push(seen, status_owned(values[i]));
         }
         i += 1;
     }
-    return len(seen);
+    return count;
 }
 
 fn status_index_stale_table(data_dir: &string) -> Map[string, i64] {

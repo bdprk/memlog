@@ -256,25 +256,31 @@ fn doc_add_repair(report: &mut DoctorDeepReport, command: &string) -> () {
 
 fn doc_audit_l2(report: &mut DoctorDeepReport, events_path: &string) -> Vec[string] {
     var l2_ids: Vec[string] = Vec[];
-    var seen_vec: Vec[string] = Vec[];
+    var seen_ids: Map[string, i64] = map_new();
     var text = "";
     match read_text(events_path) {
         ReadResult::Ok(value) => { text = doc_copy(value); }
         ReadResult::Err(_) => { return l2_ids; }
     }
     let total = len(text);
+    let raw_text = bytes(text);
     var cursor = 0;
     var line_no = 0;
     while cursor < total {
-        let nl = find(slice(text, cursor, total), "\n");
+        var nl_pos = -1;
+        var k = cursor;
+        while k < total {
+            if raw_text[k] == 10 {
+                nl_pos = k;
+                break;
+            }
+            k += 1;
+        }
         var line_end = total;
         var next = total;
-        match nl {
-            IntResult::Ok(pos) => {
-                line_end = cursor + pos;
-                next = line_end + 1;
-            }
-            IntResult::Err(_) => {}
+        if nl_pos >= 0 {
+            line_end = nl_pos;
+            next = nl_pos + 1;
         }
         line_no += 1;
         var content_end = line_end;
@@ -399,13 +405,9 @@ fn doc_audit_l2(report: &mut DoctorDeepReport, events_path: &string) -> Vec[stri
         }
         push(l2_ids, doc_copy(id));
         var is_duplicate = false;
-        var si = 0;
-        while si < len(seen_vec) {
-            if seen_vec[si] == id {
-                is_duplicate = true;
-                break;
-            }
-            si += 1;
+        match map_get(seen_ids, id) {
+            IntResult::Ok(_) => { is_duplicate = true; }
+            IntResult::Err(_) => {}
         }
         if is_duplicate {
                 var issue = doc_new_issue(
@@ -421,7 +423,7 @@ fn doc_audit_l2(report: &mut DoctorDeepReport, events_path: &string) -> Vec[stri
                 report.l2_duplicate_event_ids += 1;
                 doc_push_issue(report, issue);
         } else {
-            push(seen_vec, id);
+            seen_ids[doc_copy(id)] = 1;
             report.l2_valid_events += 1;
         }
         cursor = next;
@@ -608,20 +610,18 @@ fn doc_audit_l1_sync(
         }
         return;
     }
+    var l2_id_set: Map[string, i64] = map_new();
     var i = 0;
     while i < len(l2_ids) {
+        l2_id_set[doc_copy(l2_ids[i])] = 1;
         i += 1;
     }
     i = 0;
     while i < len(l1_ids) {
         var in_l2 = false;
-        var j = 0;
-        while j < len(l2_ids) {
-            if l2_ids[j] == l1_ids[i] {
-                in_l2 = true;
-                break;
-            }
-            j += 1;
+        match map_get(l2_id_set, l1_ids[i]) {
+            IntResult::Ok(_) => { in_l2 = true; }
+            IntResult::Err(_) => {}
         }
         if !in_l2 {
                 var issue = doc_new_issue(
@@ -637,16 +637,18 @@ fn doc_audit_l1_sync(
         }
         i += 1;
     }
+    var l1_id_set: Map[string, i64] = map_new();
+    i = 0;
+    while i < len(l1_ids) {
+        l1_id_set[doc_copy(l1_ids[i])] = 1;
+        i += 1;
+    }
     i = 0;
     while i < len(l2_ids) {
         var in_l1 = false;
-        var j = 0;
-        while j < len(l1_ids) {
-            if l1_ids[j] == l2_ids[i] {
-                in_l1 = true;
-                break;
-            }
-            j += 1;
+        match map_get(l1_id_set, l2_ids[i]) {
+            IntResult::Ok(_) => { in_l1 = true; }
+            IntResult::Err(_) => {}
         }
         if !in_l1 {
                 var issue = doc_new_issue(
