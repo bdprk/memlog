@@ -79,9 +79,9 @@ jobs:
           $baseName = if ($IsWindows) { "memlog-windows-x64" } elseif ($IsMacOS) { "memlog-macos-${{ runner.arch }}" } else { "memlog-linux-x64" }
           $stage = Join-Path $dist $baseName
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item README.md, DESIGN.md, eval/baseline.json -Destination $stage
+          Copy-Item README.md, DESIGN.md -Destination $stage
           New-Item -ItemType Directory -Path (Join-Path $stage "eval/sessions") -Force | Out-Null
-          Copy-Item eval/golden.jsonl -Destination (Join-Path $stage "eval")
+          Copy-Item eval/baseline.json, eval/golden.jsonl -Destination (Join-Path $stage "eval")
           Copy-Item eval/sessions/sample_cn_code.jsonl -Destination (Join-Path $stage "eval/sessions")
           if ($IsWindows) {
             Copy-Item memlog.exe -Destination $stage
@@ -91,6 +91,26 @@ jobs:
             chmod +x (Join-Path $stage "memlog")
             tar -czf (Join-Path $dist "$baseName.tar.gz") -C $dist $baseName
           }
+          # Test the shipped layout with no files from the checkout in the working directory.
+          $verify = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $verify | Out-Null
+          if ($IsWindows) {
+            Expand-Archive -LiteralPath (Join-Path $dist "$baseName.zip") -DestinationPath $verify
+            $bin = './memlog.exe'
+          } else {
+            if ($LASTEXITCODE -ne 0) { throw 'archive creation failed' }
+            tar -xzf (Join-Path $dist "$baseName.tar.gz") -C $verify
+            if ($LASTEXITCODE -ne 0) { throw 'archive extraction failed' }
+            $verify = Join-Path $verify $baseName
+            $bin = './memlog'
+          }
+          Push-Location $verify
+          try {
+            $report = & $bin eval --json --baseline eval/baseline.json | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $report.has_regression -ne $false -or $report.total_cases -lt 40) {
+              throw 'packaged eval failed'
+            }
+          } finally { Pop-Location }
           Get-ChildItem $dist | Format-Table Name, Length
 
       - name: Upload release artifact

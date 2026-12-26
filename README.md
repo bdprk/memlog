@@ -218,6 +218,10 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 
 内置金标 `eval/golden.jsonl` 包含 50 条用例（覆盖中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离、长上下文工具噪声、A→B→C 决策链、跨 worktree 路径归一化与中英混排代码符号），当前基线：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9915`、`stale_acc=1.0`、`forbidden_cases=0`。
 
+### 发布包自检
+
+CI 将基线与金标一起放在发布包的 eval/ 目录。上传前在独立临时目录解包并运行包内二进制的 eval --json --baseline eval/baseline.json，确认可执行权限、样本和基线可用。
+
 ### 外部向量接口验证
 
 E2E 在本地回环地址运行兼容 OpenAI 接口的字符二元组向量服务。服务对每段输入独立计算 256 维归一化频率向量。测试通过真实 sleep 和 explain 检查不同查询的向量首位结果，并覆盖服务不可用时的 BM25 回退。该用例验证接口与排序，不衡量神经模型的语义质量。
