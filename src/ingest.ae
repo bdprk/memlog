@@ -2395,6 +2395,16 @@ pub fn ingest_source(
     }
     let events_path = l2_events_path(data_dir);
     let offsets_path = l2_offsets_path(data_dir);
+    // Serialize concurrent ingests: offset read → L2 append → offset save must
+    // not interleave across processes, or two ingests of the same source would
+    // both replay the same bytes and duplicate every event. The lock blocks
+    // until granted and is released by the OS if this process dies.
+    let ingest_guard = lock_exclusive(child(l2_dir(data_dir), "ingest.lock"));
+    if !ingest_guard.held() {
+        return Result[IngestSummary, string]::Err(
+            "could not acquire the ingest lock (" + ingest_copy(ingest_guard.error_text()) + ")"
+        );
+    }
     if !is_dir(source) && ingest_path_is_within(source, data_dir) {
         return Result[IngestSummary, string]::Err(
             "source path is inside the memlog data directory; refusing to ingest memlog's own L2"

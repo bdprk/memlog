@@ -1512,6 +1512,35 @@ return $served
     }
     Assert-True ($byId.Count -eq 0) 'all twelve concurrent records persisted exactly once'
 
+    # Concurrent ingest of the same source must serialize: no duplicated events.
+    $raceDir = Join-Path $script:TempRoot 'ingest-race'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $raceDir
+    $raceSrc = Join-Path $script:TempRoot 'ingest-race-src.jsonl'
+    $raceLines = foreach ($n in 1..30) {
+        @{ id = "evt_race_$n"; session_id = 'sess_race'; project_root = $RepoA; timestamp = 1700000000 + $n; role = 'user'; content = "race probe event $n alpha"; tool_name = ''; touched_files = ''; weight = 1.0 } | ConvertTo-Json -Compress
+    }
+    Write-Utf8NoBom $raceSrc (($raceLines -join "`n") + "`n")
+    $raceProcs = foreach ($n in 1..3) {
+        $psi = [Diagnostics.ProcessStartInfo]::new($MemlogExe)
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        foreach ($arg in @('ingest', '--data-dir', $raceDir, '--source', $raceSrc, '--format', 'jsonl')) {
+            $psi.ArgumentList.Add($arg)
+        }
+        [Diagnostics.Process]::Start($psi)
+    }
+    $raceTotal = 0
+    foreach ($proc in $raceProcs) {
+        try {
+            if (!$proc.WaitForExit(60000) -or $proc.ExitCode -ne 0) { throw 'concurrent ingest failed' }
+            $raceOut = $proc.StandardOutput.ReadToEnd().Trim()
+            if ($raceOut -match 'ingested (\d+)') { $raceTotal += [int]$Matches[1] }
+        } finally { $proc.Dispose() }
+    }
+    Assert-True ($raceTotal -eq 30) "concurrent ingests of one source total exactly 30 events (got $raceTotal)"
+    $raceL2 = @((Get-L2Snapshot $raceDir) -split "`n" | Where-Object { $_ })
+    Assert-True ($raceL2.Count -eq 30) 'L2 holds no duplicated events after concurrent ingests'
+
     # 23. CJK coverage beyond Han (kana/Hangul tokenize and retrieve) and strict numeric CLI validation.
     $script:StepCount++
     $cjkDir = Join-Path $script:TempRoot 'cjk-coverage'
