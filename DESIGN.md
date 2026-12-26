@@ -35,7 +35,15 @@
   - 词项权重：完整 snake_case 标识符（含 `_`）采用 `2.5` 精确标识符权重，普通 ASCII 词项为 `1.0`，CJK 2-gram/3-gram 分别为 `0.45`/`0.25` 平衡重叠 n-gram 膨胀；
   - `stale_factor = 0.45`（stale 时）或 `1.0`，`superseded_factor = 0.20`（被取代决策，支持 A→B→C 链式标记）或 `1.0`，`decay_factor = 1/(1 + age_days * 0.005)`；已撤回事件（`retract`）在索引过滤阶段直接排除。
 - `project_root` 在 `record`（CLI 与 MCP）、`search`、`explain` 与 `eval` 加载/查询边界统一走 `normalize_project_root`：斜杠/反斜杠、`.`/`..`、尾斜杠归一化，真实存在的 Git worktree 目录解析到主仓库根。
-- L1 预分词缓存（`l1/index_cache.jsonl`，版本 `2`）按 L2/L1 文件字节数校验有效性，避免重复分词；L2 追加写入通过 `events.jsonl.lock` 排他锁保证并发安全。
+- 倒排与候选预筛：`MemoryIndex` 使用整数键 `term_ids: Map[string, i64]` + `postings: Map[i64, i64]`（键 `tid * 2^32 + doc_id`）+ `df_map: Map[i64, i64]` + `inv_head_map/inv_doc/inv_next` 倒排链表，`index_search`/`index_explain` 先经倒排查出含至少一个查询词项的候选文档再调用 `explain_score_doc`，结果集合与逐项得分与原全量扫描完全一致。
+- L1 分段持久化（`src/l1shards.ae` + `src/l1meta.ae`）：
+  - `<data_dir>/l1/segments/seg_XXXXXXXX.jsonl`：按 L2 时间/追加顺序分段的预分词文档流，每行一个文档（`tk` 为空格分隔 token 列表，原生 `split` 加载，避免嵌套 JSON 数组解析）或撤回标记（`{"k":"r","id":...}`）。
+  - `<data_dir>/l1/segments/manifest.json`：原子提交清单（`indexed_l2_count` 已覆盖的 L2 有效事件数、`indexed_l2_bytes` 已覆盖的 L2 字节水位、`next_seq`、`segs` 活跃段列表）。
+  - `<data_dir>/l1/events_meta.tsv`：轻量事件元数据（TSV），供浅层睡眠 O(delta) 会话统计/陈旧标记计算；`l1/sessions.txt` 会话缓存；`l1/stale_ids.txt` 当前 stale 事件 ID 集合（段加载权威 stale 来源）。
+  - 浅层睡眠：读取 manifest 水位后的 L2 尾部字节，仅解析新增事件，**追加一个新段文件**并原子更新 manifest/meta/sessions/stale_ids，不重写既有段；`l1/index.dat` 仅追加新事件与 stale 变化行。
+  - 深层睡眠：执行 Compaction，将全部事件重写为每段 ≤4096 行的合并段，原子提交新 manifest 后删除 `l1/segments/` 内未被引用的旧段文件；同时重建 meta/sessions/stale_ids。
+  - 搜索与 `explain` 共用 `l1_segments_build_index` 只读加载活跃段并补齐未睡眠的 L2 尾部，结果与全量 L2 重建一致；无段时回退到 `l1/index_cache.jsonl`（`search`）或全量 L2 重建（`explain`）。分段加载路径下 `search` 与 `explain` 均不写任何 L1/L0/L2 文件。
+- L2 追加写入通过 `events.jsonl.lock` 排他锁保证并发安全。
 
 ### L2：原始事件流
 
@@ -153,6 +161,24 @@ out/
 - `INDEX.md` 与文档内链接形成双向可导航的交叉引用。
 - 导出目标之外不写入任何文件，L2 保持字节不变。
 
+## 6.2 性能压测基线（P1.2）
+
+`scripts/bench_perf.ps1` 在 10k / 50k / 100k 事件规模下生成 L2 并测量 P95（默认 3 次冷启动、20 次 `record`、10 次增量浅层睡眠、20 次 `search`、10 次 `explain`、1 次深层 Compaction）：
+
+```powershell
+pwsh -NoProfile -File scripts\bench_perf.ps1 -OutFile scripts\bench_baseline.json
+```
+
+本机（AE 1.0.2，Windows）实测基线：
+
+| 事件数 | 冷启动 shallow P95 | 增量 record P95 | 增量 shallow P95 | search P95 | explain P95 | deep Compaction | 合并后段数 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 1946.1 ms | 13.7 ms | 1159.7 ms | 178.0 ms | 184.7 ms | 1949.9 ms | 3 |
+| 50,000 | 5235.0 ms | 14.4 ms | 1286.3 ms | 870.1 ms | 898.9 ms | 5416.3 ms | 13 |
+| 100,000 | 9323.4 ms | 13.8 ms | 1463.9 ms | 1736.7 ms | 1743.3 ms | 9750.6 ms | 25 |
+
+增量浅层睡眠与增量写入随事件规模近常数（100k 下 1.46s vs 10k 下 1.16s），不再全量重写 L1；`explain` 在 100k 下与 `search` 同为 ~1.74s（旧实现每次 `explain` 需全量重分词 L2）。
+
 ## 6.5 可选混合检索（Hybrid Search，默认关闭）
 
 向量检索通道完全可选，默认 `--embed-backend none`（或 `MEMLOG_EMBED_BACKEND` 未设置），保持零外部依赖、纯离线行为，原有 `search` 与 `eval` 分数完全不变。
@@ -203,7 +229,9 @@ src/
   tokenizer.ae  # 中英/代码混合分词
   store.ae      # L2 JSONL 只追加读写、上下文窗口与偏移量
   ingest.ae     # Pi/Claude/Codex/通用 JSONL 增量采集
-  index.ae      # 倒排索引、BM25、时间衰减、stale 降权与 RRF 融合
+  index.ae      # 倒排索引（整数键 postings + 候选预筛）、BM25、时间衰减、stale 降权与 RRF 融合
+  l1shards.ae   # L1 时间/追加顺序分段存储、增量追加与深层 Compaction
+  l1meta.ae     # L1 轻量事件元数据 TSV、会话缓存与 stale_ids.txt
   embed.ae      # 可插拔 Embedding 后端（none / local-hash / OpenAI 兼容接口）
   vectors.ae    # 可重建 L1 向量存储 l1/vectors.dat 增量与合并
   hybrid.ae     # BM25 + 向量 RRF 混合检索与通道排名归因

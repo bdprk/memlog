@@ -36,6 +36,7 @@ use "./export.ae";
 use "./index.ae";
 use "./embed.ae";
 use "./hybrid.ae";
+use "./l1shards.ae";
 use "./explain.ae";
 use "./eval.ae";
 use "./doctor.ae";

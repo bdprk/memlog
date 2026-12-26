@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **L0 可编辑画像**：`l0/global.md` 与项目级 Markdown 画像，人工可读可改；内置 200 行预算、重复规则与失效文件引用检查。
-- **L1 可重建索引**：中英与代码混合分词（含大写缩写驼峰切分、下划线 `snake_case` 完整标识符保留与 2.5x 精确标识符权重）、idf 加权查询覆盖率因子、缓和权重先验、BM25、时间衰减、Git `stale` 与决策 `supersedes` 降权；不保存有损摘要，可从 L2 全量重建。
+- **L1 可重建索引**：中英与代码混合分词（含大写缩写驼峰切分、下划线 `snake_case` 完整标识符保留与 2.5x 精确标识符权重）、idf 加权查询覆盖率因子、缓和权重先验、BM25、时间衰减、Git `stale` 与决策 `supersedes` 降权；整数键倒排 + 候选预筛；分段存储（`l1/segments/`），浅层睡眠仅追加增量段，深层睡眠 Compaction 合并旧段；不保存有损摘要，可从 L2 全量重建。
 - **L2 权威原始日志**：`l2/events.jsonl` 严格只追加，保留原始上下文；`read` 可按字节预算回溯前后 N 轮原文。
 - **多 Agent 增量采集**：支持 Pi、Claude Code、Codex JSONL，默认自动识别格式；支持单文件或递归目录，并通过 `l2/offsets.json` 续传。
 - **三态生命周期**：活跃期只追加；浅层睡眠增量更新 L1 与 `stale`；深层睡眠执行 L0 体检与 L1 压缩重建；`sleep --auto` 按事件、时间和会话阈值门控。
@@ -133,6 +133,20 @@
 6. `memory_context`（按字节预算一次性装配 L0 画像与高分 L1/L2 记忆片段）
 7. `memory_retract`（追加撤回标记，使错误或敏感记忆彻底退出召回）
 8. `memory_status`
+
+## 性能压测
+
+```powershell
+pwsh -NoProfile -File scripts\bench_perf.ps1 -OutFile scripts\bench_baseline.json
+```
+
+默认测 10k / 50k / 100k 事件规模的冷启动 `sleep --shallow`、增量 `record`、增量 `sleep --shallow`、`search`、`explain` 与深层 Compaction 的 P95 延迟。本机实测基线（详见 `DESIGN.md` 6.2 节与 `scripts/bench_baseline.json`）：
+
+| 事件数 | 冷启动 shallow P95 | 增量 record P95 | 增量 shallow P95 | search P95 | explain P95 | deep Compaction |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 1946.1 ms | 13.7 ms | 1159.7 ms | 178.0 ms | 184.7 ms | 1949.9 ms |
+| 50,000 | 5235.0 ms | 14.4 ms | 1286.3 ms | 870.1 ms | 898.9 ms | 5416.3 ms |
+| 100,000 | 9323.4 ms | 13.8 ms | 1463.9 ms | 1736.7 ms | 1743.3 ms | 9750.6 ms |
 
 ## 验证
 

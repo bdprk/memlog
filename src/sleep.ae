@@ -7,6 +7,8 @@ use "./ingest.ae";
 use "./index.ae";
 use "./embed.ae";
 use "./vectors.ae";
+use "./l1shards.ae";
+use "./l1meta.ae";
 use "../../ae/ae/std/core/json_value.ae";
 use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/std/fs_atomic.ae";
@@ -65,6 +67,7 @@ struct SleepBaseFile {
 }
 
 struct SleepProbeCache {
+    index_of: Map[string, i64],
     keys: Vec[string],
     files: Vec[SleepBaseFile],
 }
@@ -543,9 +546,25 @@ fn sleep_evaluate_file(base: &SleepBaseFile, event_ts: i64) -> FileStaleInfo {
     };
 }
 
+fn sleep_file_is_stale(base: &SleepBaseFile, event_ts: i64) -> bool {
+    if !base.exists { return true; }
+    if sleep_is_dirty_status(base.status) { return true; }
+    if base.status == "clean" {
+        if event_ts > 0 && base.commit_time > event_ts { return true; }
+        return false;
+    }
+    if base.status == "not_git" || base.status == "git_error" {
+        if event_ts > 0 && base.mtime > event_ts { return true; }
+        return false;
+    }
+    if base.status == "missing" { return true; }
+    return false;
+}
+
 pub fn shallow_sleep(events: &Vec[Event], project_root: &string) -> Vec[StaleMark] {
     var marks: Vec[StaleMark] = Vec[];
     var cache = SleepProbeCache {
+        index_of: map_new(),
         keys: Vec[],
         files: Vec[],
     };
@@ -629,6 +648,89 @@ pub fn shallow_sleep_report(events: &Vec[Event], project_root: &string) -> Shall
         clean_count: len(events) - stale_count,
         marks: marks,
     };
+}
+
+// Fast stale flag computation without per-event StaleMark/FileStaleInfo allocations.
+// Returns parallel Vec[i64] of 0/1 stale flags matching shallow_sleep exactly.
+struct SleepTextCache {
+    m: Map[string, string],
+}
+
+fn sleep_cached_repo(cache: &mut SleepTextCache, raw_root: &string, fallback_root: &string) -> string {
+    let key = trim(raw_root);
+    if len(key) == 0 {
+        return sleep_effective_repo(fallback_root);
+    }
+    match map_get(cache.m, key) {
+        ReadResult::Ok(hit) => { return slice(hit, 0, len(hit)); }
+        ReadResult::Err(_) => {}
+    }
+    let computed = sleep_effective_repo(key);
+    cache.m[slice(key, 0, len(key))] = slice(computed, 0, len(computed));
+    return computed;
+}
+
+fn sleep_cached_file(cache: &mut SleepTextCache, raw_file: &string) -> string {
+    let key = trim(raw_file);
+    if len(key) == 0 {
+        return "";
+    }
+    match map_get(cache.m, key) {
+        ReadResult::Ok(hit) => { return slice(hit, 0, len(hit)); }
+        ReadResult::Err(_) => {}
+    }
+    let computed = sleep_clean_file_text(key);
+    cache.m[slice(key, 0, len(key))] = slice(computed, 0, len(computed));
+    return computed;
+}
+
+pub fn sleep_stale_flags_fast(events: &Vec[Event], project_root: &string) -> Vec[i64] {
+    var flags: Vec[i64] = Vec[];
+    var cache = SleepProbeCache {
+        index_of: map_new(),
+        keys: Vec[],
+        files: Vec[],
+    };
+    var repo_cache = SleepTextCache { m: strmap_new() };
+    var file_cache = SleepTextCache { m: strmap_new() };
+    var ei = 0;
+    while ei < len(events) {
+        var event_stale = 0;
+        if len(events[ei].touched_files) > 0 {
+            let raw_touched = slice(events[ei].touched_files, 0, len(events[ei].touched_files));
+            let repo = sleep_cached_repo(&mut repo_cache, events[ei].project_root, project_root);
+            match find(raw_touched, ",") {
+                IntResult::Err(_) => {
+                    let cleaned = sleep_cached_file(&mut file_cache, raw_touched);
+                    if len(cleaned) > 0 {
+                        let cache_key = slice(repo, 0, len(repo)) + "|" + slice(cleaned, 0, len(cleaned));
+                        let base = sleep_cache_probe(&mut cache, cache_key, repo, cleaned);
+                        if sleep_file_is_stale(&base, events[ei].timestamp) {
+                            event_stale = 1;
+                        }
+                    }
+                }
+                IntResult::Ok(_) => {
+                    let raw_files = split(raw_touched, ",");
+                    var fi = 0;
+                    while fi < len(raw_files) && event_stale == 0 {
+                        let cleaned = sleep_cached_file(&mut file_cache, raw_files[fi]);
+                        if len(cleaned) > 0 {
+                            let cache_key = slice(repo, 0, len(repo)) + "|" + slice(cleaned, 0, len(cleaned));
+                            let base = sleep_cache_probe(&mut cache, cache_key, repo, cleaned);
+                            if sleep_file_is_stale(&base, events[ei].timestamp) {
+                                event_stale = 1;
+                            }
+                        }
+                        fi += 1;
+                    }
+                }
+            }
+        }
+        push(flags, event_stale);
+        ei += 1;
+    }
+    return flags;
 }
 
 pub fn shallow_sleep_run(events: &Vec[Event], project_root: &string) -> ShallowSleepReport {
@@ -2505,24 +2607,189 @@ fn sleep_index_read_existing(path: &string) -> Map[string, i64] {
     return seen;
 }
 
+fn sleep_file_size_or_zero(path: &string) -> i64 {
+    match try_file_info(path) {
+        FileResult::Ok(meta) => { return meta.size; }
+        FileResult::Err(_) => { return 0; }
+    }
+    return 0;
+}
+
+fn sleep_new_sessions_from_ids(ids: &Vec[string], state: &SleepState) -> i64 {
+    if state.last_deep_ts > 0 && len(state.last_deep_session_ids) == 0 {
+        let diff = len(ids) - state.last_session_count;
+        if diff > 0 { return diff; }
+        return 0;
+    }
+    var seen_deep: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(state.last_deep_session_ids) {
+        seen_deep[slice(state.last_deep_session_ids[i], 0, len(state.last_deep_session_ids[i]))] = 1;
+        i += 1;
+    }
+    var count = 0;
+    i = 0;
+    while i < len(ids) {
+        match map_get(seen_deep, ids[i]) {
+            IntResult::Ok(_) => {}
+            IntResult::Err(_) => { count += 1; }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sleep_index_entry_json_meta(rec: &MetaEvent, stale: bool) -> string {
+    var stale_txt = "false";
+    if stale { stale_txt = "true"; }
+    return "{" + json_quote("id") + ":" + json_quote(rec.id)
+        + "," + json_quote("session_id") + ":" + json_quote(rec.session_id)
+        + "," + json_quote("project_root") + ":" + json_quote(rec.project_root)
+        + "," + json_quote("timestamp") + ":" + to_string(rec.timestamp)
+        + "," + json_quote("stale") + ":" + stale_txt
+        + "," + json_quote("touched_files") + ":" + json_quote(rec.touched_files)
+        + "," + json_quote("snippet") + ":" + json_quote(rec.snippet) + "}";
+}
+
+fn sleep_stale_flags_for_meta(meta: &Vec[MetaEvent], project_root: &string) -> Vec[i64] {
+    var flags: Vec[i64] = Vec[];
+    var cache = SleepProbeCache {
+        index_of: map_new(),
+        keys: Vec[],
+        files: Vec[],
+    };
+    var repo_cache = SleepTextCache { m: strmap_new() };
+    var file_cache = SleepTextCache { m: strmap_new() };
+    var ei = 0;
+    while ei < len(meta) {
+        var event_stale = 0;
+        if len(meta[ei].touched_files) > 0 {
+            let raw_touched = slice(meta[ei].touched_files, 0, len(meta[ei].touched_files));
+            let repo = sleep_cached_repo(&mut repo_cache, meta[ei].project_root, project_root);
+            match find(raw_touched, ",") {
+                IntResult::Err(_) => {
+                    let cleaned = sleep_cached_file(&mut file_cache, raw_touched);
+                    if len(cleaned) > 0 {
+                        let cache_key = slice(repo, 0, len(repo)) + "|" + slice(cleaned, 0, len(cleaned));
+                        let base = sleep_cache_probe(&mut cache, cache_key, repo, cleaned);
+                        if sleep_file_is_stale(&base, meta[ei].timestamp) {
+                            event_stale = 1;
+                        }
+                    }
+                }
+                IntResult::Ok(_) => {
+                    let raw_files = split(raw_touched, ",");
+                    var fi = 0;
+                    while fi < len(raw_files) && event_stale == 0 {
+                        let cleaned = sleep_cached_file(&mut file_cache, raw_files[fi]);
+                        if len(cleaned) > 0 {
+                            let cache_key = slice(repo, 0, len(repo)) + "|" + slice(cleaned, 0, len(cleaned));
+                            let base = sleep_cache_probe(&mut cache, cache_key, repo, cleaned);
+                            if sleep_file_is_stale(&base, meta[ei].timestamp) {
+                                event_stale = 1;
+                            }
+                        }
+                        fi += 1;
+                    }
+                }
+            }
+        }
+        push(flags, event_stale);
+        ei += 1;
+    }
+    return flags;
+}
+
+// Incremental shallow sleep: O(delta) segment/meta append + metadata-only stale refresh.
+fn sleep_run_shallow_incremental(
+    data_dir: &string,
+    all_meta: &Vec[MetaEvent],
+    delta_events: &Vec[Event],
+    existing_meta_count: i64,
+    project_root: &string
+) -> Vec[i64] {
+    let flags = sleep_stale_flags_for_meta(all_meta, project_root);
+    var stale_total = 0;
+    var i = 0;
+    while i < len(flags) {
+        stale_total += flags[i];
+        i += 1;
+    }
+    let prev_stale = l1_stale_map_load(data_dir);
+    var additions: Vec[string] = Vec[];
+    var newly_indexed = 0;
+    i = 0;
+    while i < len(all_meta) {
+        let id = slice(all_meta[i].id, 0, len(all_meta[i].id));
+        let new_stale = flags[i] != 0;
+        var old_stale = false;
+        match map_get(prev_stale, id) {
+            IntResult::Ok(pv) => { if pv != 0 { old_stale = true; } }
+            IntResult::Err(_) => {}
+        }
+        let is_new = i >= existing_meta_count;
+        if is_new || new_stale != old_stale {
+            push(additions, sleep_index_entry_json_meta(&all_meta[i], new_stale));
+            if is_new {
+                newly_indexed += 1;
+            }
+        }
+        i += 1;
+    }
+    if len(additions) > 0 {
+        let index_path = sleep_l1_index_path(data_dir);
+        var old_text = "";
+        match read_text(index_path) {
+            ReadResult::Ok(value) => { old_text = sleep_copy(value); }
+            ReadResult::Err(_) => {}
+        }
+        var append_body = join(additions, "\n") + "\n";
+        if len(old_text) > 0 {
+            let raw_bytes = bytes(old_text);
+            let last_byte = raw_bytes[len(raw_bytes) - 1];
+            if last_byte != 10 && last_byte != 13 {
+                let grown = "\n" + append_body;
+                append_body = grown;
+            }
+        }
+        match append_text(index_path, append_body) {
+            WriteResult::Ok(_) => {}
+            WriteResult::Err(_) => {
+                var merged = sleep_copy(old_text);
+                merged += sleep_copy(append_body);
+                let _w = write_atomic(index_path, merged);
+            }
+        }
+    }
+    let _st = l1_stale_ids_save_from_meta(data_dir, all_meta, &flags);
+    if len(delta_events) > 0 {
+        let _seg_ok = l1_segments_append_delta(data_dir, delta_events, len(all_meta));
+        let _meta_ok = l1_meta_append_delta(data_dir, delta_events);
+    }
+    var stats: Vec[i64] = Vec[];
+    push(stats, stale_total);
+    push(stats, newly_indexed);
+    return stats;
+}
+
 fn sleep_run_shallow_locked(
     data_dir: &string,
     events: &Vec[Event],
     project_root: &string,
     compact: bool
 ) -> Vec[i64] {
-    let report = shallow_sleep_report(events, project_root);
-    let table = stale_mark_table(&report.marks);
+    let stale_flags_vec = sleep_stale_flags_fast(events, project_root);
+    var stale_total = 0;
+    var sfi = 0;
+    while sfi < len(stale_flags_vec) {
+        stale_total += stale_flags_vec[sfi];
+        sfi += 1;
+    }
     let index_path = sleep_l1_index_path(data_dir);
     var existing: Map[string, i64] = map_new();
-    existing = sleep_index_read_existing(index_path);
-    var old_text = "";
-    match read_text(index_path) {
-        ReadResult::Ok(value) => { old_text = sleep_copy(value); }
-        ReadResult::Err(_) => {}
-    }
 
     if compact {
+        existing = sleep_index_read_existing(index_path);
         var body = "";
         var i = 0;
         var changed = 0;
@@ -2531,7 +2798,7 @@ fn sleep_run_shallow_locked(
                 body += "\n";
             }
             let id = sleep_copy(events[i].id);
-            let stale_now = stale_mark_lookup(&table, id);
+            let stale_now = stale_flags_vec[i] != 0;
             var stale_int = 0;
             if stale_now {
                 stale_int = 1;
@@ -2558,45 +2825,79 @@ fn sleep_run_shallow_locked(
             StatusResult::Ok => {}
             StatusResult::Err(_) => {}
         }
+        let seg_res = l1_segments_persist(data_dir, events, &stale_flags_vec, true);
+        let _keep_seg = seg_res;
+        let _meta_saved = l1_meta_save_all(data_dir, events);
+        let sess_ids_full = l1_sessions_from_events(events);
+        let _sess_saved = l1_sessions_save_ids(data_dir, &sess_ids_full);
         var stats: Vec[i64] = Vec[];
-        push(stats, report.stale_count);
+        push(stats, stale_total);
         push(stats, changed);
         return stats;
     }
 
-    var additions = "";
+    // Non-compact shallow sleep: prefer segment watermark to avoid O(N) index.dat JSON re-parse.
+    let m_seg = l1_manifest_load(data_dir);
+    var use_watermark = false;
+    var wm_count = 0;
+    var prev_stale: Map[string, i64] = map_new();
+    if m_seg.ok && m_seg.indexed_l2_count <= len(events) && exists(index_path) {
+        use_watermark = true;
+        wm_count = m_seg.indexed_l2_count;
+        prev_stale = l1_stale_map_load(data_dir);
+    } else {
+        existing = sleep_index_read_existing(index_path);
+    }
+    var old_text = "";
+    match read_text(index_path) {
+        ReadResult::Ok(value) => { old_text = sleep_copy(value); }
+        ReadResult::Err(_) => {}
+    }
+
+    var addition_lines: Vec[string] = Vec[];
     var newly_indexed = 0;
     var i = 0;
     while i < len(events) {
         let id = sleep_copy(events[i].id);
-        let stale_now = stale_mark_lookup(&table, id);
+        let stale_now = stale_flags_vec[i] != 0;
         var stale_int = 0;
         if stale_now {
             stale_int = 1;
         }
         var known = false;
         var old_stale = 0;
-        match map_get(existing, id) {
-            IntResult::Ok(value) => {
+        if use_watermark {
+            if i < wm_count {
                 known = true;
-                old_stale = value;
+                match map_get(prev_stale, id) {
+                    IntResult::Ok(pv) => { old_stale = pv; }
+                    IntResult::Err(_) => { old_stale = 0; }
+                }
             }
-            IntResult::Err(_) => {}
+        } else {
+            match map_get(existing, id) {
+                IntResult::Ok(value) => {
+                    known = true;
+                    old_stale = value;
+                }
+                IntResult::Err(_) => {}
+            }
         }
         if !known || old_stale != stale_int {
-            additions += sleep_index_entry_json(&events[i], stale_now) + "\n";
+            push(addition_lines, sleep_index_entry_json(&events[i], stale_now));
             newly_indexed += 1;
             existing[id] = stale_int;
         }
         i += 1;
     }
-    if len(additions) > 0 {
-        var append_body = sleep_copy(additions);
+    if len(addition_lines) > 0 {
+        var append_body = join(addition_lines, "\n") + "\n";
         if len(old_text) > 0 {
             let raw_bytes = bytes(old_text);
             let last_byte = raw_bytes[len(raw_bytes) - 1];
             if last_byte != 10 && last_byte != 13 {
-                append_body = "\n" + sleep_copy(additions);
+                let grown_ab = "\n" + append_body;
+                append_body = grown_ab;
             }
         }
         match append_text(index_path, append_body) {
@@ -2608,8 +2909,13 @@ fn sleep_run_shallow_locked(
             }
         }
     }
+    let seg_res2 = l1_segments_persist(data_dir, events, &stale_flags_vec, false);
+    let _keep_seg2 = seg_res2;
+    let _meta_saved2 = l1_meta_save_all(data_dir, events);
+    let sess_ids_full2 = l1_sessions_from_events(events);
+    let _sess_saved2 = l1_sessions_save_ids(data_dir, &sess_ids_full2);
     var stats: Vec[i64] = Vec[];
-    push(stats, report.stale_count);
+    push(stats, stale_total);
     push(stats, newly_indexed);
     return stats;
 }
@@ -2628,12 +2934,12 @@ fn sleep_apply_deep_state(state: &mut SleepState, events: &Vec[Event], event_cou
     state.last_deep_session_ids = sleep_session_ids_of(events);
 }
 
-fn sleep_fill_report_counts(
+fn sleep_fill_report_counts_meta(
     report: &mut SleepRunReport,
-    events: &Vec[Event],
     state: &SleepState,
     event_count: i64,
-    session_count: i64
+    session_count: i64,
+    new_sessions_since_deep: i64
 ) -> () {
     report.event_count = event_count;
     report.session_count = session_count;
@@ -2643,7 +2949,7 @@ fn sleep_fill_report_counts(
         diff_sessions = 0;
     }
     report.new_sessions = diff_sessions;
-    report.new_sessions_since_deep = sleep_new_sessions_since_deep(events, state);
+    report.new_sessions_since_deep = new_sessions_since_deep;
     report.last_shallow_ts = state.last_shallow_ts;
     report.last_deep_ts = state.last_deep_ts;
 }
@@ -2654,16 +2960,89 @@ fn sleep_run_locked(
     force: bool,
     project_root: &string
 ) -> SleepRunReport {
-    let events = load_events_from_data_dir(sleep_copy(data_dir));
-    let event_count = len(events);
-    let session_count = sleep_count_sessions(&events);
     var state = sleep_state_load(sleep_copy(data_dir));
     let now = now_seconds();
     var report = sleep_empty_run_report(mode);
-    report.event_count = event_count;
-    report.session_count = session_count;
     report.last_shallow_ts = state.last_shallow_ts;
     report.last_deep_ts = state.last_deep_ts;
+
+    // Lightweight incremental metadata path (manifest + events_meta.tsv + L2 tail bytes).
+    let m_seg = l1_manifest_load(data_dir);
+    let meta_loaded = l1_meta_load(data_dir);
+    let l2_path = l2_events_path(data_dir);
+    let l2_size = sleep_file_size_or_zero(l2_path);
+    var fast_ok = false;
+    var fast_meta: Vec[MetaEvent] = Vec[];
+    var delta_events: Vec[Event] = Vec[];
+    var existing_meta_count = 0;
+    var fast_sessions: Vec[string] = Vec[];
+
+    if m_seg.ok && meta_loaded.ok && len(meta_loaded.records) == m_seg.indexed_l2_count && l2_size >= m_seg.indexed_l2_bytes {
+        var tail_text = "";
+        var read_ok = false;
+        match read_text(l2_path) {
+            ReadResult::Ok(full_text) => {
+                if len(full_text) >= m_seg.indexed_l2_bytes {
+                    tail_text = slice(full_text, m_seg.indexed_l2_bytes, len(full_text));
+                    read_ok = true;
+                }
+            }
+            ReadResult::Err(_) => {}
+        }
+        if read_ok {
+            delta_events = events_from_jsonl(tail_text);
+            existing_meta_count = len(meta_loaded.records);
+            var mi = 0;
+            while mi < existing_meta_count {
+                push(fast_meta, l1_meta_copy(&meta_loaded.records[mi]));
+                mi += 1;
+            }
+            var di = 0;
+            while di < len(delta_events) {
+                push(fast_meta, l1_meta_from_event(&delta_events[di]));
+                di += 1;
+            }
+            fast_sessions = l1_sessions_load_ids(data_dir);
+            var sess_set: Map[string, i64] = map_new();
+            var si = 0;
+            while si < len(fast_sessions) {
+                sess_set[slice(fast_sessions[si], 0, len(fast_sessions[si]))] = 1;
+                si += 1;
+            }
+            di = 0;
+            while di < len(delta_events) {
+                let sid = slice(delta_events[di].session_id, 0, len(delta_events[di].session_id));
+                if len(sid) > 0 {
+                    match map_get(sess_set, sid) {
+                        IntResult::Ok(_) => {}
+                        IntResult::Err(_) => {
+                            sess_set[sid] = 1;
+                            push(fast_sessions, sid);
+                        }
+                    }
+                }
+                di += 1;
+            }
+            fast_ok = true;
+        }
+    }
+
+    var full_events: Vec[Event] = Vec[];
+    var has_full = false;
+    var event_count = 0;
+    var session_count = 0;
+    var pre_new_sessions_since_deep = 0;
+    if fast_ok {
+        event_count = len(fast_meta);
+        session_count = len(fast_sessions);
+        pre_new_sessions_since_deep = sleep_new_sessions_from_ids(&fast_sessions, &state);
+    } else {
+        full_events = load_events_from_data_dir(data_dir);
+        has_full = true;
+        event_count = len(full_events);
+        session_count = sleep_count_sessions(&full_events);
+        pre_new_sessions_since_deep = sleep_new_sessions_since_deep(&full_events, &state);
+    }
 
     let l2_changed = event_count != state.last_event_count || (state.last_shallow_ts == 0 && event_count > 0);
     let pre_new_events = event_count - state.last_event_count;
@@ -2671,14 +3050,12 @@ fn sleep_run_locked(
     if pre_new_sessions < 0 {
         pre_new_sessions = 0;
     }
-    let pre_new_sessions_since_deep = sleep_new_sessions_since_deep(&events, &state);
     var do_shallow = mode == "shallow";
     var do_deep = mode == "deep";
     if mode == "auto" {
         let need_shallow = force || l2_changed;
         let deep_interval_ok = state.last_deep_ts == 0 || now - state.last_deep_ts >= 86400;
-        let new_sessions_since_deep = sleep_new_sessions_since_deep(&events, &state);
-        let need_deep = force || (deep_interval_ok && new_sessions_since_deep >= 3);
+        let need_deep = force || (deep_interval_ok && pre_new_sessions_since_deep >= 3);
         if need_deep {
             do_deep = true;
             do_shallow = false;
@@ -2696,7 +3073,7 @@ fn sleep_run_locked(
         report.skipped = true;
         report.locked = false;
         report.reason = "auto sleep gates not met";
-        sleep_fill_report_counts(&mut report, &events, &state, event_count, session_count);
+        sleep_fill_report_counts_meta(&mut report, &state, event_count, session_count, pre_new_sessions_since_deep);
         report.new_sessions = pre_new_sessions_since_deep;
         state.last_auto_action = "skipped";
         state.last_auto_ts = now;
@@ -2705,7 +3082,11 @@ fn sleep_run_locked(
     }
 
     if do_deep {
-        let shallow_stats = sleep_run_shallow_locked(data_dir, &events, project_root, true);
+        if !has_full {
+            full_events = load_events_from_data_dir(data_dir);
+            has_full = true;
+        }
+        let shallow_stats = sleep_run_shallow_locked(data_dir, &full_events, project_root, true);
         report.stale = shallow_stats[0];
         report.newly_indexed = shallow_stats[1];
         report.indexed = event_count;
@@ -2718,7 +3099,7 @@ fn sleep_run_locked(
             push(report.l0_warnings, sleep_copy(health.warnings[wi]));
             wi += 1;
         }
-        sleep_apply_deep_state(&mut state, &events, event_count, session_count, now);
+        sleep_apply_deep_state(&mut state, &full_events, event_count, session_count, now);
         report.mode = "deep";
         report.action = "deep";
         if mode == "auto" {
@@ -2727,7 +3108,21 @@ fn sleep_run_locked(
             state.last_auto_action = "manual_deep";
         }
     } else {
-        let shallow_stats = sleep_run_shallow_locked(data_dir, &events, project_root, false);
+        var shallow_stats: Vec[i64] = Vec[];
+        if fast_ok {
+            shallow_stats = sleep_run_shallow_incremental(data_dir, &fast_meta, &delta_events, existing_meta_count, project_root);
+            // Persist updated session ids when new sessions appeared.
+            let prev_ids = l1_sessions_load_ids(data_dir);
+            if len(fast_sessions) > len(prev_ids) {
+                let _saved_sess = l1_sessions_save_ids(data_dir, &fast_sessions);
+            }
+        } else {
+            if !has_full {
+                full_events = load_events_from_data_dir(data_dir);
+                has_full = true;
+            }
+            shallow_stats = sleep_run_shallow_locked(data_dir, &full_events, project_root, false);
+        }
         report.stale = shallow_stats[0];
         report.newly_indexed = shallow_stats[1];
         report.indexed = event_count;

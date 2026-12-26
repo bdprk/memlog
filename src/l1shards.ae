@@ -1,0 +1,466 @@
+// Sharded (time/L2-order segment) incremental L1 index persistence.
+// L1 is derived and rebuildable from L2; L2 itself is never modified here.
+//
+// Layout under <data_dir>/l1/:
+//   segments/manifest.json   atomic commit manifest (active segment list + L2 prefix watermark)
+//   segments/seg_XXXXXXXX.jsonl  pre-tokenized doc/marker lines in exact L2 order
+//   stale_ids.txt            current stale event ids (plain text, one id per line)
+// Shallow sleep writes ONE new segment containing only delta L2 events.
+// Deep sleep writes consolidated compacted segments, commits manifest, then
+// removes unreferenced old segment files (compaction).
+
+use "./types.ae";
+use "./index.ae";
+use "./store.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+pub struct SegManifest {
+    ok: bool,
+    indexed_l2_count: i64,
+    indexed_l2_bytes: i64,
+    next_seq: i64,
+    seg_names: Vec[string],
+}
+
+pub fn l1_segments_dir(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "segments");
+}
+
+pub fn l1_manifest_path(data_dir: &string) -> string {
+    return child(l1_segments_dir(data_dir), "manifest.json");
+}
+
+pub fn l1_stale_ids_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "stale_ids.txt");
+}
+
+fn seg_copy(t: &string) -> string {
+    return slice(t, 0, len(t));
+}
+
+fn seg_str(doc: &JsonDoc, key: &string) -> string {
+    let n = json_member(doc, doc.root, key);
+    if n < 0 { return ""; }
+    if json_kind(doc, n) != 3 { return ""; }
+    return json_text(doc, n);
+}
+
+fn seg_i64(doc: &JsonDoc, key: &string, fallback: i64) -> i64 {
+    let n = json_member(doc, doc.root, key);
+    if n < 0 { return fallback; }
+    if json_kind(doc, n) != 2 { return fallback; }
+    return json_number(doc, n) as i64;
+}
+
+fn seg_f64(doc: &JsonDoc, key: &string, fallback: f64) -> f64 {
+    let n = json_member(doc, doc.root, key);
+    if n < 0 { return fallback; }
+    if json_kind(doc, n) != 2 { return fallback; }
+    return json_number(doc, n);
+}
+
+fn seg_pad8(n: i64) -> string {
+    var s = to_string(n);
+    while len(s) < 8 {
+        let grown = "0" + s;
+        s = grown;
+    }
+    return s;
+}
+
+fn l2_file_bytes(data_dir: &string) -> i64 {
+    let p = l2_events_path(data_dir);
+    match try_file_info(p) {
+        FileResult::Ok(meta) => { return meta.size; }
+        FileResult::Err(_) => { return 0; }
+    }
+    return 0;
+}
+
+pub fn l1_manifest_load(data_dir: &string) -> SegManifest {
+    var m = SegManifest {
+        ok: false,
+        indexed_l2_count: 0,
+        indexed_l2_bytes: 0,
+        next_seq: 1,
+        seg_names: Vec[],
+    };
+    let path = l1_manifest_path(data_dir);
+    if !exists(path) || is_dir(path) {
+        return m;
+    }
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let doc = json_parse(text);
+            if !doc.ok || json_kind(&doc, doc.root) != 5 {
+                return m;
+            }
+            if seg_i64(&doc, "version", 0) != 1 {
+                return m;
+            }
+            m.indexed_l2_count = seg_i64(&doc, "indexed_l2_count", -1);
+            m.indexed_l2_bytes = seg_i64(&doc, "indexed_l2_bytes", 0);
+            m.next_seq = seg_i64(&doc, "next_seq", 1);
+            let csv = seg_str(&doc, "segs");
+            if m.indexed_l2_count < 0 || m.next_seq < 1 {
+                return m;
+            }
+            var names: Vec[string] = Vec[];
+            if len(csv) > 0 {
+                let parts = split(csv, ",");
+                var i = 0;
+                while i < len(parts) {
+                    let p = trim(parts[i]);
+                    if len(p) == 0 { return m; }
+                    push(names, seg_copy(p));
+                    i += 1;
+                }
+            }
+            m.seg_names = names;
+            m.ok = true;
+        }
+        ReadResult::Err(_) => {}
+    }
+    return m;
+}
+
+fn l1_manifest_save(
+data_dir: &string,
+seg_names: &Vec[string],
+indexed_count: i64,
+indexed_bytes: i64,
+next_seq: i64
+) -> bool {
+    let dir = l1_segments_dir(data_dir);
+    if !is_dir(dir) { let _mk = mkdir(dir); }
+    let csv = join(seg_names, ",");
+    let body = "{\"version\":1,\"indexed_l2_count\":" + to_string(indexed_count)
+        + ",\"indexed_l2_bytes\":" + to_string(indexed_bytes)
+        + ",\"next_seq\":" + to_string(next_seq)
+        + ",\"segs\":" + json_quote(csv) + "}";
+    match write_atomic(l1_manifest_path(data_dir), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+fn stale_table_has(table: &Map[string, i64], id: &string) -> bool {
+    match map_get(table, id) {
+        IntResult::Ok(v) => { return v != 0; }
+        IntResult::Err(_) => {}
+    }
+    return false;
+}
+
+pub fn l1_stale_map_load(data_dir: &string) -> Map[string, i64] {
+    var out: Map[string, i64] = map_new();
+    let p = l1_stale_ids_path(data_dir);
+    if !exists(p) { return out; }
+    match read_text(p) {
+        ReadResult::Ok(text) => {
+            let rows = lines(text);
+            var i = 0;
+            while i < len(rows) {
+                let r = trim(rows[i]);
+                if len(r) > 0 {
+                    out[slice(r, 0, len(r))] = 1;
+                }
+                i += 1;
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return out;
+}
+
+fn l1_stale_ids_save(data_dir: &string, events: &Vec[Event], flags: &Vec[i64]) -> bool {
+    var ids: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(events) {
+        if flags[i] != 0 {
+            push(ids, seg_copy(events[i].id));
+        }
+        i += 1;
+    }
+    var body = "";
+    if len(ids) > 0 {
+        body = join(ids, "\n") + "\n";
+    }
+    match write_atomic(l1_stale_ids_path(data_dir), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+fn seg_snippet(content: &string) -> string {
+    if len(content) <= 240 {
+        return seg_copy(content);
+    }
+    return truncate_utf8(content, 240) + "...";
+}
+
+fn seg_doc_line(ev: &Event) -> string {
+    let toks = index_doc_tokens(ev);
+    let tk_csv = join(toks, " ");
+    let snip = seg_snippet(ev.content);
+    var out = "{\"k\":\"d\",\"id\":" + json_quote(ev.id) + ",\"session_id\":" + json_quote(ev.session_id)
+        + ",\"project_root\":" + json_quote(ev.project_root) + ",\"timestamp\":" + to_string(ev.timestamp)
+        + ",\"role\":" + json_quote(ev.role);
+    out += ",\"touched_files\":" + json_quote(ev.touched_files) + ",\"snippet\":" + json_quote(snip)
+        + ",\"raw_weight\":" + to_string(ev.weight) + ",\"content_len\":" + to_string(len(ev.content));
+    let sup = index_supersedes_target(ev);
+    out += ",\"sup\":" + json_quote(sup) + ",\"tk\":" + json_quote(tk_csv) + "}";
+    return out;
+}
+
+fn seg_event_line(ev: &Event) -> string {
+    if starts_with(ev.tool_name, "retract:") {
+        let target = index_retract_target(ev);
+        return "{\"k\":\"r\",\"id\":" + json_quote(target) + "}";
+    }
+    return seg_doc_line(ev);
+}
+
+fn write_segment_file(seg_dir: &string, name: &string, events: &Vec[Event], start: i64, end: i64) -> bool {
+    var rows: Vec[string] = Vec[];
+    var i = start;
+    while i < end {
+        push(rows, seg_event_line(&events[i]));
+        i += 1;
+    }
+    var body = "";
+    if len(rows) > 0 {
+        body = join(rows, "\n") + "\n";
+    }
+    match write_atomic(child(seg_dir, name), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+fn copy_string_vec(items: &Vec[string]) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(items) {
+        push(out, seg_copy(items[i]));
+        i += 1;
+    }
+    return out;
+}
+
+// Persist L1 segments + stale_ids.txt. Returns number of L2 events newly covered
+// by incremental segment writes (or total on compaction), -1 on failure.
+pub fn l1_segments_persist(
+data_dir: &string,
+events: &Vec[Event],
+stale_flags_vec: &Vec[i64],
+compact: bool
+) -> i64 {
+    let seg_dir = l1_segments_dir(data_dir);
+    if !is_dir(seg_dir) { let _mk = mkdir(seg_dir); }
+    if !l1_stale_ids_save(data_dir, events, stale_flags_vec) {
+        return -1;
+    }
+    let m = l1_manifest_load(data_dir);
+    let total = len(events);
+    let l2_bytes = l2_file_bytes(data_dir);
+    let full = compact || !m.ok || m.indexed_l2_count > total;
+
+    var next_seq = 1;
+    if m.ok { next_seq = m.next_seq; }
+    var active_names: Vec[string] = Vec[];
+    var newly_covered = 0;
+
+    if full {
+        let chunk_size = 4096;
+        var start = 0;
+        while start < total {
+            var end = start + chunk_size;
+            if end > total { end = total; }
+            let name = "seg_" + seg_pad8(next_seq) + ".jsonl";
+            next_seq += 1;
+            if !write_segment_file(seg_dir, name, events, start, end) {
+                return -1;
+            }
+            push(active_names, name);
+            start = end;
+        }
+        newly_covered = total;
+    } else {
+        active_names = copy_string_vec(&m.seg_names);
+        let start = m.indexed_l2_count;
+        if total > start {
+            let name = "seg_" + seg_pad8(next_seq) + ".jsonl";
+            next_seq += 1;
+            if !write_segment_file(seg_dir, name, events, start, total) {
+                return -1;
+            }
+            push(active_names, name);
+            newly_covered = total - start;
+        }
+    }
+
+    if !l1_manifest_save(data_dir, &active_names, total, l2_bytes, next_seq) {
+        return -1;
+    }
+
+    if full {
+        // Compaction cleanup: remove unreferenced segment files in l1/segments only.
+        match list(seg_dir) {
+            DirResult::Ok(names) => {
+                var i = 0;
+                while i < len(names) {
+                    let fn_name = seg_copy(names[i]);
+                    if starts_with(fn_name, "seg_") && ends_with(fn_name, ".jsonl") {
+                        var referenced = false;
+                        var j = 0;
+                        while j < len(active_names) {
+                            if active_names[j] == fn_name { referenced = true; }
+                            j += 1;
+                        }
+                        if !referenced {
+                            let _rm = remove(child(seg_dir, fn_name));
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            DirResult::Err(_) => {}
+        }
+    }
+    return newly_covered;
+}
+
+pub struct SegLineResult {
+    ok: bool,
+    is_doc: bool,
+}
+
+fn load_segment_line(idx: &mut MemoryIndex, row: &string, stale_map: &Map[string, i64]) -> SegLineResult {
+    var res = SegLineResult { ok: false, is_doc: false };
+    let doc = json_parse(row);
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        return res;
+    }
+    let kind = seg_str(&doc, "k");
+    if kind == "r" {
+        let target = seg_str(&doc, "id");
+        if len(target) > 0 {
+            index_mark_retracted(idx, target);
+        }
+        res.ok = true;
+        return res;
+    }
+    if kind != "d" {
+        return res;
+    }
+    let id = seg_str(&doc, "id");
+    if len(id) == 0 { return res; }
+    let session_id = seg_str(&doc, "session_id");
+    let project_root = seg_str(&doc, "project_root");
+    let role = seg_str(&doc, "role");
+    let touched = seg_str(&doc, "touched_files");
+    let snippet = seg_str(&doc, "snippet");
+    let sup = seg_str(&doc, "sup");
+    let tk = seg_str(&doc, "tk");
+    let ts = seg_i64(&doc, "timestamp", 0);
+    let rw = seg_f64(&doc, "raw_weight", 1.0);
+    let clen = seg_i64(&doc, "content_len", 0);
+    var toks: Vec[string] = Vec[];
+    if len(tk) > 0 {
+        toks = split(tk, " ");
+    }
+    let stale_flag = stale_table_has(stale_map, id);
+    let _added = index_add_pretokenized_doc(
+        idx,
+        id,
+        session_id,
+        project_root,
+        ts,
+        role,
+        touched,
+        snippet,
+        rw,
+        clen,
+        stale_flag,
+        &toks
+    );
+    if len(sup) > 0 {
+        index_mark_superseded(idx, sup);
+    }
+    res.ok = true;
+    res.is_doc = true;
+    return res;
+}
+
+// Build MemoryIndex from persisted segments + unslept L2 tail. Pure read-only:
+// writes nothing to disk. Returns false (caller falls back) if segments absent or invalid.
+pub fn l1_segments_build_index(idx: &mut MemoryIndex, data_dir: &string, events: &Vec[Event]) -> bool {
+    let m = l1_manifest_load(data_dir);
+    if !m.ok { return false; }
+    if m.indexed_l2_count > len(events) { return false; }
+    if m.indexed_l2_count > 0 && len(m.seg_names) == 0 { return false; }
+    if l2_file_bytes(data_dir) < m.indexed_l2_bytes { return false; }
+
+    let stale_path = l1_stale_ids_path(data_dir);
+    if !exists(stale_path) { return false; }
+    let stale_map = l1_stale_map_load(data_dir);
+    let seg_dir = l1_segments_dir(data_dir);
+
+    var loaded_lines = 0;
+    var si = 0;
+    while si < len(m.seg_names) {
+        let spath = child(seg_dir, m.seg_names[si]);
+        match read_text(spath) {
+            ReadResult::Ok(text) => {
+                let rows = lines(text);
+                var ri = 0;
+                while ri < len(rows) {
+                    let row = trim(rows[ri]);
+                    if len(row) > 0 {
+                        let lr = load_segment_line(idx, row, &stale_map);
+                        if !lr.ok { return false; }
+                        loaded_lines += 1;
+                    }
+                    ri += 1;
+                }
+            }
+            ReadResult::Err(_) => { return false; }
+        }
+        si += 1;
+    }
+    if loaded_lines != m.indexed_l2_count { return false; }
+
+    // Index unslept L2 tail events directly in memory (same order and kernel).
+    var ti = m.indexed_l2_count;
+    while ti < len(events) {
+        let st_flag = stale_table_has(&stale_map, events[ti].id);
+        let _a = index_add_event(idx, &events[ti], st_flag);
+        ti += 1;
+    }
+    return true;
+}
+
+pub fn l1_segments_append_delta(data_dir: &string, delta_events: &Vec[Event], new_total_count: i64) -> bool {
+    let m = l1_manifest_load(data_dir);
+    if !m.ok { return false; }
+    if len(delta_events) == 0 { return true; }
+    let seg_dir = l1_segments_dir(data_dir);
+    if !is_dir(seg_dir) { let _mk = mkdir(seg_dir); }
+    var next_seq = m.next_seq;
+    let name = "seg_" + seg_pad8(next_seq) + ".jsonl";
+    next_seq += 1;
+    if !write_segment_file(seg_dir, name, delta_events, 0, len(delta_events)) {
+        return false;
+    }
+    var active_names = copy_string_vec(&m.seg_names);
+    push(active_names, name);
+    let l2_bytes = l2_file_bytes(data_dir);
+    return l1_manifest_save(data_dir, &active_names, new_total_count, l2_bytes, next_seq);
+}

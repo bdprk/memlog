@@ -6,6 +6,7 @@ use "./ingest.ae";
 use "./index.ae";
 use "./embed.ae";
 use "./hybrid.ae";
+use "./l1shards.ae";
 use "./mcp.ae";
 use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/std/path.ae";
@@ -279,6 +280,9 @@ fn explain_stale_of(flags: &Map[string, i64], event_id: &string) -> bool {
 pub fn explain_build_index(data_dir: &string) -> MemoryIndex {
     var idx = index_new();
     let events = load_events_from_data_dir(data_dir);
+    if l1_segments_build_index(&mut idx, data_dir, &events) {
+        return idx;
+    }
     let stale_flags = explain_load_stale_flags(data_dir);
     explain_index_events(&mut idx, &events, stale_flags);
     return idx;

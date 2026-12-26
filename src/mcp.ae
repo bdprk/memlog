@@ -31,6 +31,7 @@ use "./sleep.ae";
 use "./index.ae";
 use "./embed.ae";
 use "./hybrid.ae";
+use "./l1shards.ae";
 use "./tokenizer.ae";
 
 // ---------------------------------------------------------------------------
@@ -1014,13 +1015,17 @@ stale_flags: &Map[string, i64]
 }
 
 pub fn memlog_build_index(data_dir: &string) -> MemoryIndex {
+    let events = load_events_from_data_dir(data_dir);
+    var seg_idx = index_new();
+    if l1_segments_build_index(&mut seg_idx, data_dir, &events) {
+        return seg_idx;
+    }
     let l2_bytes = mem_file_size_or_zero(l2_events_path(data_dir));
     let l1_bytes = mem_file_size_or_zero(memlog_index_path(data_dir));
     var cached = index_new();
     if mem_try_load_index_cache(data_dir, l2_bytes, l1_bytes, &mut cached) {
         return cached;
     }
-    let events = load_events_from_data_dir(data_dir);
     let stale_flags = mem_load_stale_flags(data_dir);
     var idx = index_new();
     var i = 0;

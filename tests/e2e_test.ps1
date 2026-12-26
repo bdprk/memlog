@@ -1063,6 +1063,85 @@ return $served
     }
 
 
+    # 18. L1 segment sharding: incremental delta append, compaction, read-only search/explain, fallback
+    $script:StepCount++
+    $SegData = Join-Path $script:TempRoot 'seg_shard_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $SegData
+    $segA = (Invoke-Memlog -Arguments @('record', '--content', 'segShardAlpha 中文分词 索引方案 初始事件', '--project-root', $RepoA, '--session', 'seg_s1', '--touched-files', 'src/engine.rs', '--role', 'decision') -DataDir $SegData).StdOut.Trim()
+    $segB = (Invoke-Memlog -Arguments @('record', '--content', 'segShardBeta append only 日志 增量事件', '--project-root', $RepoA, '--session', 'seg_s1', '--role', 'decision') -DataDir $SegData).StdOut.Trim()
+    $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $SegData
+
+    $segDir = Join-Path $SegData 'l1\segments'
+    $manifestPath = Join-Path $segDir 'manifest.json'
+    Assert-True (Test-Path -LiteralPath $manifestPath) 'shallow sleep writes l1/segments/manifest.json'
+    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1\events_meta.tsv')) 'shallow sleep writes l1/events_meta.tsv'
+    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1\sessions.txt')) 'shallow sleep writes l1/sessions.txt'
+    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1\stale_ids.txt')) 'shallow sleep writes l1/stale_ids.txt'
+    $segManifest1 = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)) 'segment manifest v1'
+    $segNames1 = @($segManifest1.segs -split ',')
+    Assert-True ($segNames1.Count -eq 1 -and $segManifest1.indexed_l2_count -eq 2) 'initial segment manifest covers 2 events in 1 segment'
+    $segFile1 = Join-Path $segDir $segNames1[0]
+    $segFile1Hash = Get-Sha256OfFile $segFile1
+
+    $segC = (Invoke-Memlog -Arguments @('record', '--content', 'segShardGamma 事件驱动 同步 增量追加', '--project-root', $RepoA, '--session', 'seg_s2', '--role', 'decision') -DataDir $SegData).StdOut.Trim()
+    $indexBeforeInc = Get-Sha256OfFile (Join-Path $SegData 'l1\index.dat')
+    $indexBeforeIncText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1\index.dat'), [System.Text.Encoding]::UTF8)
+    $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $SegData
+    $segManifest2 = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)) 'segment manifest v2'
+    $segNames2 = @($segManifest2.segs -split ',')
+    Assert-True ($segNames2.Count -eq 2 -and $segManifest2.indexed_l2_count -eq 3) 'incremental shallow sleep appends one new segment without rewriting existing segments'
+    Assert-True ((Get-Sha256OfFile $segFile1) -eq $segFile1Hash) 'previous segment file bytes remain unchanged on incremental append'
+    $indexAfterIncText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1\index.dat'), [System.Text.Encoding]::UTF8)
+    Assert-True ($indexAfterIncText.StartsWith($indexBeforeIncText, [System.StringComparison]::Ordinal)) 'incremental shallow sleep appends to l1/index.dat without rewriting old rows'
+    $sessionsText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1\sessions.txt'), [System.Text.Encoding]::UTF8)
+    Assert-True ($sessionsText.Contains('seg_s1') -and $sessionsText.Contains('seg_s2')) 'sessions cache incrementally records new sessions'
+
+    $segNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $r = Invoke-Memlog -Arguments @('search', 'segShardAlpha segShardGamma', '--project-root', $RepoA, '--limit', '10', '--now', ([string]$segNow), '--json') -DataDir $SegData
+    $segSearchHits = @(ConvertFrom-MemlogJson $r.StdOut 'segment search')
+    $r = Invoke-Memlog -Arguments @('explain', 'segShardAlpha segShardGamma', '--project-root', $RepoA, '--limit', '10', '--now', ([string]$segNow), '--json') -DataDir $SegData
+    $segExplain = ConvertFrom-MemlogJson $r.StdOut 'segment explain'
+    Assert-True ($segSearchHits.Count -ge 2 -and @($segExplain.docs).Count -ge 2) 'segment-backed search and explain find incremental events'
+    foreach ($sd in $segExplain.docs) {
+        $sh = $segSearchHits | Where-Object { $_.event_id -eq $sd.event_id } | Select-Object -First 1
+        Assert-True ($null -ne $sh -and [Math]::Abs([double]$sh.score - [double]$sd.final_score) -lt 1e-12) "segment-backed search and explain share identical final_score for $($sd.event_id)"
+    }
+
+    # Read-only guarantee for search & explain on segment-backed DB (hash every l1 file)
+    $l1AllFiles = @(Get-ChildItem -LiteralPath (Join-Path $SegData 'l1') -Recurse -File | ForEach-Object { $_.FullName })
+    $l1Hashes = @{}
+    foreach ($f in $l1AllFiles) { $l1Hashes[$f] = Get-Sha256OfFile $f }
+    $null = Invoke-Memlog -Arguments @('search', 'segShardAlpha', '--project-root', $RepoA, '--now', ([string]$segNow), '--json') -DataDir $SegData
+    $null = Invoke-Memlog -Arguments @('explain', 'segShardAlpha', '--project-root', $RepoA, '--now', ([string]$segNow), '--json') -DataDir $SegData
+    foreach ($f in $l1AllFiles) {
+        Assert-True ((Get-Sha256OfFile $f) -eq $l1Hashes[$f]) "segment-backed search/explain leaves L1 file untouched: $(Split-Path -Leaf $f)"
+    }
+
+    # Deep sleep compaction rewrites segments into one consolidated file and removes old segment files
+    $null = Invoke-Memlog -Arguments @('sleep', '--deep') -DataDir $SegData
+    $segManifest3 = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)) 'segment manifest compacted'
+    $segNames3 = @($segManifest3.segs -split ',')
+    Assert-True ($segNames3.Count -eq 1 -and $segManifest3.indexed_l2_count -eq 3) 'deep sleep compacts small segment set into one consolidated segment'
+    $segFilesAfter = @(Get-ChildItem -LiteralPath $segDir -Filter 'seg_*.jsonl' | ForEach-Object { $_.Name })
+    Assert-True ($segFilesAfter.Count -eq 1 -and $segFilesAfter[0] -eq $segNames3[0]) 'deep sleep removes obsolete segment files after manifest commit'
+    $r = Invoke-Memlog -Arguments @('search', 'segShardAlpha segShardBeta segShardGamma', '--project-root', $RepoA, '--limit', '10', '--now', ([string]$segNow), '--json') -DataDir $SegData
+    $compactedHits = @(ConvertFrom-MemlogJson $r.StdOut 'compacted search')
+    foreach ($expectId in @($segA, $segB, $segC)) {
+        Assert-True (@($compactedHits | Where-Object { $_.event_id -eq $expectId }).Count -ge 1) "compacted segment search still finds $expectId"
+    }
+
+    # Removing L1 segments falls back to legacy L2 rebuild with identical search/explain scores
+    Remove-Item -LiteralPath $segDir -Recurse -Force
+    $r = Invoke-Memlog -Arguments @('search', 'segShardAlpha segShardGamma', '--project-root', $RepoA, '--limit', '10', '--now', ([string]$segNow), '--json') -DataDir $SegData
+    $fallbackHits = @(ConvertFrom-MemlogJson $r.StdOut 'fallback search')
+    $r = Invoke-Memlog -Arguments @('explain', 'segShardAlpha segShardGamma', '--project-root', $RepoA, '--limit', '10', '--now', ([string]$segNow), '--json') -DataDir $SegData
+    $fallbackExplain = ConvertFrom-MemlogJson $r.StdOut 'fallback explain'
+    Assert-True ($fallbackHits.Count -eq $segSearchHits.Count) 'deleting L1 segments falls back to L2 rebuild with same hit count'
+    foreach ($sd in $fallbackExplain.docs) {
+        $sh = $fallbackHits | Where-Object { $_.event_id -eq $sd.event_id } | Select-Object -First 1
+        Assert-True ($null -ne $sh -and [Math]::Abs([double]$sh.score - [double]$sd.final_score) -lt 1e-12) 'fallback search and explain share identical scores'
+    }
+
     Write-Host ""
     Write-Host "============================================================"
     Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"

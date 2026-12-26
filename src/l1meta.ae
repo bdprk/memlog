@@ -1,0 +1,237 @@
+// Lightweight incremental L1 metadata (TSV) and session id cache for O(delta)
+// shallow sleep. Derived from L2 and fully rebuildable; L2 is never modified.
+
+use "./types.ae";
+use "./index.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
+
+pub struct MetaEvent {
+    id: string,
+    session_id: string,
+    project_root: string,
+    timestamp: i64,
+    touched_files: string,
+    snippet: string,
+    retract_target: string,
+}
+
+pub struct MetaLoad {
+    ok: bool,
+    records: Vec[MetaEvent],
+}
+
+pub fn l1_meta_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "events_meta.tsv");
+}
+
+pub fn l1_sessions_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "sessions.txt");
+}
+
+fn meta_copy(t: &string) -> string {
+    return slice(t, 0, len(t));
+}
+
+fn meta_sanitize(text: &string) -> string {
+    let a = replace(text, "\t", " ");
+    let b = replace(a, "\n", " ");
+    let c = replace(b, "\r", " ");
+    return c;
+}
+
+fn meta_snippet_of(content: &string) -> string {
+    var s = "";
+    if len(content) <= 240 {
+        s = slice(content, 0, len(content));
+    } else {
+        s = truncate_utf8(content, 240) + "...";
+    }
+    return meta_sanitize(s);
+}
+
+pub fn l1_meta_from_event(ev: &Event) -> MetaEvent {
+    return MetaEvent {
+        id: meta_sanitize(ev.id),
+        session_id: meta_sanitize(ev.session_id),
+        project_root: meta_sanitize(ev.project_root),
+        timestamp: ev.timestamp,
+        touched_files: meta_sanitize(ev.touched_files),
+        snippet: meta_snippet_of(ev.content),
+        retract_target: meta_sanitize(index_retract_target(ev)),
+    };
+}
+
+pub fn l1_meta_copy(rec: &MetaEvent) -> MetaEvent {
+    return MetaEvent {
+        id: meta_copy(rec.id),
+        session_id: meta_copy(rec.session_id),
+        project_root: meta_copy(rec.project_root),
+        timestamp: rec.timestamp,
+        touched_files: meta_copy(rec.touched_files),
+        snippet: meta_copy(rec.snippet),
+        retract_target: meta_copy(rec.retract_target),
+    };
+}
+
+fn meta_line(rec: &MetaEvent) -> string {
+    return rec.id + "\t" + rec.session_id + "\t" + rec.project_root + "\t"
+        + to_string(rec.timestamp) + "\t" + rec.touched_files + "\t"
+        + rec.snippet + "\t" + rec.retract_target;
+}
+
+pub fn l1_meta_save_all(data_dir: &string, events: &Vec[Event]) -> bool {
+    var rows: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(events) {
+        let rec = l1_meta_from_event(&events[i]);
+        push(rows, meta_line(&rec));
+        i += 1;
+    }
+    var body = "";
+    if len(rows) > 0 {
+        body = join(rows, "\n") + "\n";
+    }
+    match write_atomic(l1_meta_path(data_dir), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn l1_meta_append_delta(data_dir: &string, delta: &Vec[Event]) -> bool {
+    if len(delta) == 0 {
+        return true;
+    }
+    let path = l1_meta_path(data_dir);
+    var rows: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(delta) {
+        let rec = l1_meta_from_event(&delta[i]);
+        push(rows, meta_line(&rec));
+        i += 1;
+    }
+    let body = join(rows, "\n") + "\n";
+    match append_text(path, body) {
+        WriteResult::Ok(_) => { return true; }
+        WriteResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn l1_meta_load(data_dir: &string) -> MetaLoad {
+    var out = MetaLoad { ok: false, records: Vec[] };
+    let path = l1_meta_path(data_dir);
+    if !exists(path) || is_dir(path) {
+        return out;
+    }
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let rows = lines(text);
+            var recs: Vec[MetaEvent] = Vec[];
+            var i = 0;
+            while i < len(rows) {
+                let row = rows[i];
+                if len(row) > 0 {
+                    let parts = split(row, "\t");
+                    if len(parts) < 7 {
+                        return out;
+                    }
+                    var ts = 0;
+                    match parse_int(parts[3]) {
+                        IntResult::Ok(v) => { ts = v; }
+                        IntResult::Err(_) => { return out; }
+                    }
+                    push(recs, MetaEvent {
+                        id: meta_copy(parts[0]),
+                        session_id: meta_copy(parts[1]),
+                        project_root: meta_copy(parts[2]),
+                        timestamp: ts,
+                        touched_files: meta_copy(parts[4]),
+                        snippet: meta_copy(parts[5]),
+                        retract_target: meta_copy(parts[6]),
+                    });
+                }
+                i += 1;
+            }
+            out.records = recs;
+            out.ok = true;
+        }
+        ReadResult::Err(_) => {}
+    }
+    return out;
+}
+
+pub fn l1_sessions_load_ids(data_dir: &string) -> Vec[string] {
+    var ids: Vec[string] = Vec[];
+    let path = l1_sessions_path(data_dir);
+    if !exists(path) { return ids; }
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let rows = lines(text);
+            var i = 0;
+            while i < len(rows) {
+                let row = trim(rows[i]);
+                if len(row) > 0 {
+                    push(ids, meta_copy(row));
+                }
+                i += 1;
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return ids;
+}
+
+pub fn l1_sessions_save_ids(data_dir: &string, ids: &Vec[string]) -> bool {
+    var body = "";
+    if len(ids) > 0 {
+        body = join(ids, "\n") + "\n";
+    }
+    match write_atomic(l1_sessions_path(data_dir), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+pub fn l1_sessions_from_events(events: &Vec[Event]) -> Vec[string] {
+    var ids: Vec[string] = Vec[];
+    var seen: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(events) {
+        let sid = slice(events[i].session_id, 0, len(events[i].session_id));
+        if len(sid) > 0 {
+            match map_get(seen, sid) {
+                IntResult::Ok(_) => {}
+                IntResult::Err(_) => {
+                    seen[sid] = 1;
+                    push(ids, sid);
+                }
+            }
+        }
+        i += 1;
+    }
+    return ids;
+}
+
+pub fn l1_stale_ids_save_from_meta(data_dir: &string, meta: &Vec[MetaEvent], flags: &Vec[i64]) -> bool {
+    var ids: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(meta) && i < len(flags) {
+        if flags[i] != 0 {
+            push(ids, meta_copy(meta[i].id));
+        }
+        i += 1;
+    }
+    var body = "";
+    if len(ids) > 0 {
+        body = join(ids, "\n") + "\n";
+    }
+    match write_atomic(child(child(data_dir, "l1"), "stale_ids.txt"), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
