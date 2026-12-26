@@ -32,6 +32,11 @@ jobs:
           path: ae/ae
           token: ${{ secrets.AE_REPO_TOKEN || github.token }}
 
+      - name: Adapt pinned AE socket runtime for Darwin
+        if: runner.os == 'macOS'
+        working-directory: ae/ae
+        run: git apply ../../memlog/scripts/macos/runtime.patch
+
       - name: Build AE compiler
         shell: pwsh
         run: |

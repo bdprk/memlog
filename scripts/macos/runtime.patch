@@ -1,0 +1,104 @@
+--- a/crates/ae-codegen-c/src/runtime/core.c
++++ b/crates/ae-codegen-c/src/runtime/core.c
+@@ -2798,7 +2798,7 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <sys/ioctl.h>
+-#include <sys/epoll.h>
++#include <time.h>
+ // glibc hides the reentrant resolver behind feature macros under -std=c11;
+ // the prototype below is the documented one, so the call stays prototyped.
+ extern int gethostbyname_r(const char *name, struct hostent *ret, char *buf, size_t buflen, struct hostent **result, int *h_errnop);
+@@ -2983,13 +2983,15 @@
+     const ae_net_hostent *entry = ae_net_tcp_os_gethostbyname_fn(name);
+     if (entry && entry->h_length == 4 && entry->h_addr_list && entry->h_addr_list[0]) raw = (const unsigned char *)entry->h_addr_list[0];
+ #else
+-    struct hostent storage;
+-    struct hostent *entry = NULL;
+-    char scratch[1024];
+-    int herr = 0;
+-    if (gethostbyname_r(name, &storage, scratch, sizeof scratch, &entry, &herr) == 0
+-        && entry && entry->h_length == 4 && entry->h_addr_list && entry->h_addr_list[0]) {
+-        raw = (const unsigned char *)entry->h_addr_list[0];
++    struct addrinfo hints = {0};
++    struct addrinfo *addresses = NULL;
++    struct in_addr ipv4;
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_STREAM;
++    if (getaddrinfo(name, NULL, &hints, &addresses) == 0 && addresses) {
++        ipv4 = ((struct sockaddr_in *)addresses->ai_addr)->sin_addr;
++        freeaddrinfo(addresses);
++        raw = (const unsigned char *)&ipv4;
+     }
+ #endif
+     if (!raw) {
+@@ -3102,57 +3104,19 @@
+     (void)line; (void)column;
+     return ae_net_tcp_os_select_fn(0, &set, NULL, NULL, &tv);
+ #else
+-    // M4.4.02: the Linux readiness path is a real epoll event loop, not a
+-    // one-shot poll. Each wait creates its own epoll instance, arms interest
+-    // with EPOLL_CTL_ADD under the level-triggered EPOLLIN flag, and waits
+-    // with epoll_wait; the instance is closed on every return path, so a
+-    // thread that waits holds no process-lifetime descriptor. A drain loop
+-    // (wait -> try_recv until "would block" -> wait again) keeps receiving:
+-    // the next wait arms fresh interest, and a would-block round does not
+-    // consume the next socket's readiness.
+-    const int epfd = epoll_create1(0);
+-    if (epfd < 0) ae_net_tcp_fail("tcp_wait_read", errno, line, column);
+-    struct epoll_event event;
+-    memset(&event, 0, sizeof event);
+-    event.events = EPOLLIN; /* level-triggered: readable while data remains */
+-    event.data.fd = fd;
+-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event) != 0) {
+-        const int code = errno;
+-        (void)close(epfd);
+-        ae_net_tcp_fail("tcp_wait_read", code, line, column);
+-    }
+-    // Only this fd's readiness counts: other sockets registered by the same
+-    // thread may be ready at the same time, and reporting their readiness
+-    // as this socket's would let a drain loop read would-block and spin.
+-    // Keep waiting until this fd is ready or the budget expires; foreign
+-    // ready events stay queued for their owners.
+-    int outcome = 0;
+-    struct timespec start = { 0, 0 };
+-    (void)timespec_get(&start, TIME_UTC);
++    struct pollfd wait_fd = { .fd = fd, .events = POLLIN };
++    struct timespec start, now;
++    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return -1;
++    int64_t remaining = ms;
+     for (;;) {
+-        struct timespec now = start;
+-        (void)timespec_get(&now, TIME_UTC);
+-        int64_t elapsed = (int64_t)(now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+-        int64_t remaining = ms - elapsed;
+-        if (remaining < 0) remaining = 0;
+-        struct epoll_event ready[8];
+-        const int n = epoll_wait(epfd, ready, 8, (int)remaining);
+-        if (n < 0) {
+-            if (errno == EINTR) continue;
+-            const int code = errno;
+-            (void)close(epfd);
+-            ae_net_tcp_fail("tcp_wait_read", code, line, column);
+-        }
+-        if (n == 0) break;
+-        int matched = 0;
+-        for (int at = 0; at < n; at++) {
+-            if (ready[at].data.fd == fd) { matched = 1; break; }
+-        }
+-        if (matched) { outcome = 1; break; }
+-        if (remaining == 0) break;
+-    }
+-    (void)close(epfd);
+-    return outcome;
++        int rc = poll(&wait_fd, 1, (int)remaining);
++        if (rc >= 0) return rc;
++        if (errno != EINTR) ae_net_tcp_fail("tcp_wait_read", errno, line, column);
++        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
++        remaining = ms - (now.tv_sec - start.tv_sec) * 1000
++            - (now.tv_nsec - start.tv_nsec) / 1000000;
++        if (remaining <= 0) return 0;
++    }
+ #endif
+ }
+ static inline bool ae_net_tcp_accept_timeout(int64_t handle, int64_t ms, int64_t *out, size_t line, size_t column) {
