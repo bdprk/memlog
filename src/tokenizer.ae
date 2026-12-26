@@ -227,7 +227,9 @@ pub fn leading_identifier(text: &string, term: &string) -> bool {
         var b = bytes_byte_at(&buf, i);
         if !is_ascii_ident_byte(b) { return false; }
         if is_ascii_upper(b) { b = b + 32; }
-        if b != bytes_byte_at(&word, i) { return false; }
+        var wb = bytes_byte_at(&word, i);
+        if is_ascii_upper(wb) { wb = wb + 32; }
+        if b != wb { return false; }
         i = i + 1;
     }
     if n == len(text) { return true; }
