@@ -1039,7 +1039,19 @@ while (-not $st.stop) {
             $reqJson = $reqBody | ConvertFrom-Json
             $n = @($reqJson.input).Count
             $items = @()
-            for ($i = 0; $i -lt $n; $i++) { $items += @{ index = $i; embedding = @(0.6, 0.8, 0.0, 0.0) } }
+            # Character bigram frequency embedding, computed independently per input.
+            if ($reqJson.model -ne 'char-bigram-256') { throw 'unsupported model' }
+            for ($i = 0; $i -lt $n; $i++) {
+                $chars = (' ' + $reqJson.input[$i].ToLowerInvariant() + ' ').ToCharArray()
+                $v = [double[]]::new(256)
+                for ($j = 1; $j -lt $chars.Length; $j++) {
+                    $slot = (31 * [int]$chars[$j - 1] + [int]$chars[$j]) % $v.Length
+                    $v[$slot]++
+                }
+                $norm = [math]::Sqrt(($v | ForEach-Object { $_ * $_ } | Measure-Object -Sum).Sum)
+                for ($j = 0; $j -lt $v.Length; $j++) { $v[$j] /= $norm }
+                $items += @{ index = $i; embedding = $v }
+            }
             $respBody = (@{ data = $items } | ConvertTo-Json -Compress -Depth 5)
             $respBytes = [System.Text.Encoding]::UTF8.GetBytes($respBody)
             $hdr = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($respBytes.Length)`r`nConnection: close`r`n`r`n"
@@ -1060,13 +1072,17 @@ return $served
     $httpAsync = $httpPs.BeginInvoke()
     try {
         $epUrl = "http://127.0.0.1:$freePort/v1/embeddings"
-        $slO = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('sleep', '--shallow', '--embed-backend', 'openai', '--embed-endpoint', $epUrl, '--embed-model', 'e2e-emb-4d', '--json') -DataDir $HybData).StdOut 'sleep openai backend'
+        $slO = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('sleep', '--shallow', '--embed-backend', 'openai', '--embed-endpoint', $epUrl, '--embed-model', 'char-bigram-256', '--json') -DataDir $HybData).StdOut 'sleep openai backend'
         Assert-True ($slO.vec_error -eq '') "external openai-compatible HTTP embedding sleep succeeds without error (got $($slO.vec_error); srvCount=$($srvState.count) srvErr=$($srvState.lastError))"
-        $exO = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动 同步', '--project-root', $RepoA, '--embed-backend', 'openai', '--embed-endpoint', $epUrl, '--embed-model', 'e2e-emb-4d', '--json') -DataDir $HybData).StdOut 'explain openai backend'
-        Assert-True ($exO.vector_active -eq $true -and $exO.embed_backend -eq 'openai:e2e-emb-4d') 'external openai HTTP backend activates vector channel in explain'
+        $exO = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动 同步', '--project-root', $RepoA, '--embed-backend', 'openai', '--embed-endpoint', $epUrl, '--embed-model', 'char-bigram-256', '--json') -DataDir $HybData).StdOut 'explain openai backend'
+        Assert-True ($exO.vector_active -eq $true -and $exO.embed_backend -eq 'openai:char-bigram-256') 'external openai HTTP backend activates vector channel in explain'
         Assert-True (@($exO.docs | Where-Object { $_.vector_rank -ge 1 -and $_.rrf_score -gt 0 }).Count -ge 1) 'external openai vector hits carry vector_rank and rrf_score'
 
-        $exFallback = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动', '--project-root', $RepoA, '--embed-backend', 'openai', '--embed-endpoint', 'http://127.0.0.1:1/v1/embeddings', '--embed-model', 'e2e-emb-4d', '--json') -DataDir $HybData).StdOut 'openai fallback explain'
+        Assert-True (@($exO.docs | Where-Object { $_.event_id -eq $h1 -and $_.vector_rank -eq 1 }).Count -eq 1) 'event-driven query ranks matching vector first'
+        $exStorage = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '本地优先只追加日志', '--project-root', $RepoA, '--embed-backend', 'openai', '--embed-endpoint', $epUrl, '--embed-model', 'char-bigram-256', '--json') -DataDir $HybData).StdOut 'storage vector ranking'
+        Assert-True (@($exStorage.docs | Where-Object { $_.event_id -eq $h2 -and $_.vector_rank -eq 1 }).Count -eq 1) 'different query changes external vector winner'
+
+        $exFallback = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动', '--project-root', $RepoA, '--embed-backend', 'openai', '--embed-endpoint', 'http://127.0.0.1:1/v1/embeddings', '--embed-model', 'char-bigram-256', '--json') -DataDir $HybData).StdOut 'openai fallback explain'
         Assert-True ($exFallback.hybrid_enabled -eq $true -and $exFallback.vector_active -eq $false -and $exFallback.hybrid_note.Length -gt 0) 'unreachable external embed backend falls back to BM25 with hybrid_note'
         Assert-True (@($exFallback.docs).Count -ge 1) 'fallback explain still returns BM25 docs'
     } finally {
