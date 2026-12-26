@@ -47,6 +47,7 @@ jobs:
           $aeBin = if ($IsWindows) { "${{ github.workspace }}/ae/ae/target/release/ae.exe" } else { "${{ github.workspace }}/ae/ae/target/release/ae" }
           if (-not (Test-Path -LiteralPath $aeBin)) { throw "AE compiler not found at $aeBin" }
           if (Test-Path -LiteralPath memlog.exe) { Remove-Item -LiteralPath memlog.exe -Force }
+          if ($IsMacOS) { $env:CPATH = (Resolve-Path scripts/macos).Path }
           & $aeBin build src/main.ae -o memlog.exe
           if ($LASTEXITCODE -ne 0) { throw "memlog build failed ($LASTEXITCODE)" }
           if (-not $IsWindows) { chmod +x memlog.exe }
@@ -67,8 +68,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $aeBin = if ($IsWindows) { "${{ github.workspace }}/ae/ae/target/release/ae.exe" } else { "${{ github.workspace }}/ae/ae/target/release/ae" }
-          & ./tests/e2e_test.ps1 -SkipBuild -AeCompiler $aeBin
-          if (-not $? -or $LASTEXITCODE -ne 0) { throw "E2E suite failed" }
+          pwsh -NoProfile -File ./tests/e2e_test.ps1 -SkipBuild -AeCompiler $aeBin
+          if ($LASTEXITCODE -ne 0) { throw "E2E suite failed" }
 
       - name: Package release artifact
         shell: pwsh
