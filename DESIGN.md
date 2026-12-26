@@ -293,9 +293,9 @@ src/
 pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 ```
 
-端到端测试不使用 Mock，真实调用 `memlog.exe`（21 组场景、504 条断言），覆盖 `init`、`record`（含 `--supersedes` 与 A→B→C 链）、`retract --event`、`explain --event`（`superseded=true`、`filter_reason="retracted"`）、诊断只读哈希校验、真实 `git worktree` 跨路径归一化、可选混合检索（local-hash + 真实回环 HTTP OpenAI 兼容后端与失败回退）、L1 分段增量追加/Compaction/只读检索与回退、`sleep --deep --apply` L0 待审 diff、`memlog watch` 守护与实时追加采集、OKF 增量导出/只读团队导入/隐私范围隔离、三类日志采集与增量续传、`search`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；测试路径统一使用正斜杠与 `$IsWindows` 分支，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
+端到端测试不使用 Mock，真实调用 `memlog.exe`（21 组场景、506 条断言），覆盖 `init`、`record`（含 `--supersedes` 与 A→B→C 链）、`retract --event`、`explain --event`（`superseded=true`、`filter_reason="retracted"`）、诊断只读哈希校验、真实 `git worktree` 跨路径归一化、可选混合检索（local-hash + 真实回环 HTTP OpenAI 兼容后端与失败回退）、L1 分段增量追加/Compaction/只读检索与回退、`sleep --deep --apply` L0 待审 diff、`memlog watch` 守护与实时追加采集、OKF 增量导出/只读团队导入/隐私范围隔离、三类日志采集与增量续传、`search`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；测试路径统一使用正斜杠与 `$IsWindows` 分支，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
 
-离线金标 `eval/golden.jsonl` 共 50 条用例（事件库 `eval/sessions/sample_cn_code.jsonl` 68 条事件），在原有中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离之外新增：长上下文工具输出噪声（5 条）、A→B→C 多轮决策链（7 条）、跨 worktree/路径归一化（8 条）、中英混排代码符号（10 条）。当前基线指标：`recall@5=0.9933`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9910`、`stale_acc=1.0`、`forbidden_cases=0`。
+离线金标 `eval/golden.jsonl` 共 50 条用例（事件库 `eval/sessions/sample_cn_code.jsonl` 68 条事件），在原有中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离之外新增：长上下文工具输出噪声（5 条）、A→B→C 多轮决策链（7 条）、跨 worktree/路径归一化（8 条）、中英混排代码符号（10 条）。当前基线指标：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9915`、`stale_acc=1.0`、`forbidden_cases=0`。
 
 ## 9.1 跨平台 CI 与发布（P2.3）
 
@@ -304,8 +304,8 @@ pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 - 触发：`push`（`main` 与 `v*` tag）、`pull_request`、`workflow_dispatch`。
 - 矩阵：`windows-latest`、`ubuntu-latest`、`macos-latest`（`fail-fast: false`）。
 - 构建：检出 memlog 到 `memlog/`，检出 `bdprk/ae` 到兄弟目录 `ae/`（使 `use "../../ae/ae/std/..."` 相对路径成立；私有仓库可配 `secrets.AE_REPO_TOKEN`，默认回退 `github.token`），`cargo build --release --manifest-path ae/ae/Cargo.toml` 构建 AE 编译器，再编译 `src/main.ae -o memlog.exe`（非 Windows 平台 `chmod +x`）。
-- 回归门禁：仓库提交 `eval/baseline.json`（当前基线：`recall@5=0.993333`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.990951`、`stale_acc=1.0`、`forbidden_cases=0`），CI 运行 `memlog.exe eval --json --baseline eval/baseline.json --threshold 0.01`，任何指标回退退出码 `2` 即阻断流水线。
-- 全量验证：`tests/e2e_test.ps1 -SkipBuild -AeCompiler <ae>`（21 组、504 条断言）。
+- 回归门禁：仓库提交 `eval/baseline.json`（当前基线：`recall@5=1.000000`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.991454`、`stale_acc=1.0`、`forbidden_cases=0`），CI 运行 `memlog.exe eval --json --baseline eval/baseline.json --threshold 0.01`，任何指标回退退出码 `2` 即阻断流水线。
+- 全量验证：`tests/e2e_test.ps1 -SkipBuild -AeCompiler <ae>`（21 组、506 条断言）。
 - 产物打包：Windows 生成 `memlog-windows-x64.zip`（含 `memlog.exe`、README/DESIGN、`eval/`）；Linux 生成 `memlog-linux-x64.tar.gz`；macOS 生成 `memlog-macos-<arch>.tar.gz`（含可执行 `memlog` 与文档/金标）；通过 `actions/upload-artifact@v4` 上传。
 - 发布：推送 `v*` tag 时 `release` job 下载全平台产物并调用 `gh release create "$GITHUB_REF_NAME" dist/* --generate-notes` 自动创建 GitHub Release。
 
@@ -321,3 +321,5 @@ pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 ### Eval 绝对门禁
 
 CI 在基线比较后运行全量 E2E，直接检查真实 CLI 的 JSON 指标。即使更新基线或调整比较容差，仍须满足 recall@5 ≥ 0.96、recall@10 = 1、MRR ≥ 0.97、nDCG@10 ≥ 0.95、stale_accuracy = 1、forbidden_cases = 0。
+
+多词查询的基础覆盖因子为 1 + 命中词 IDF 之和 / 所有查询词 IDF 之和。若只命中部分词，且首个查询词与正文开头的完整 ASCII 标识符相同（忽略大小写），则取基础因子与 2 的平均值。单词查询和完整覆盖保持原分数。可用 explain 查看最终 coverage_factor。

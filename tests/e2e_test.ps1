@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 param(
     [string]$AeCompiler = 'D:\DevTools\ae-target\release\ae.exe',
     [switch]$SkipBuild
@@ -643,6 +643,14 @@ try {
     $exHit = ConvertFrom-MemlogJson $r.StdOut 'explain --query --event --now'
     Assert-True ($exHit.target.filter_reason -eq '' -and $exHit.target.found -eq $true) 'explain target with matching terms has empty filter_reason'
     Assert-True ($exHit.target.score.age_days -eq 0.0 -and $exHit.target.score.decay_factor -eq 1.0) 'explicit --now controls decay calculation'
+
+    # Same terms and DF, different order. Only a complete leading identifier earns credit.
+    $coverage = foreach ($q in 'quasarDecisionAlpha missingword', 'missingword quasarDecisionAlpha', 'quasar missingword', 'missingword quasar') {
+        $probe = Invoke-Memlog -Arguments @('explain', $q, '--event', $evt1, '--json') -DataDir $DataDir
+        (ConvertFrom-MemlogJson $probe.StdOut 'identifier coverage').target.score.coverage_factor
+    }
+    Assert-True ($coverage[0] -gt $coverage[1] -and $coverage[0] -lt 2) 'leading complete identifier increases partial coverage'
+    Assert-True ($coverage[2] -eq $coverage[3]) 'camel case prefix alone earns no leading credit'
 
     # 13. eval: JSON, --out, --only-failed, attribution, baseline regression gate
     $script:StepCount++

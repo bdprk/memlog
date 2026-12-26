@@ -215,3 +215,21 @@ pub fn tokenize_text(text: string) -> Vec[string] {
 
     return tokens;
 }
+
+// The first query identifier must match a whole identifier at byte zero.
+pub fn leading_identifier(text: &string, term: &string) -> bool {
+    let n = len(term);
+    if n == 0 || n > len(text) { return false; }
+    let buf = bytes_from_text(slice(text, 0, len(text)));
+    let word = bytes_from_text(slice(term, 0, n));
+    var i = 0;
+    while i < n {
+        var b = bytes_byte_at(&buf, i);
+        if !is_ascii_ident_byte(b) { return false; }
+        if is_ascii_upper(b) { b = b + 32; }
+        if b != bytes_byte_at(&word, i) { return false; }
+        i = i + 1;
+    }
+    if n == len(text) { return true; }
+    return !is_ascii_ident_byte(bytes_byte_at(&buf, n));
+}
