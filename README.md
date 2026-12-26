@@ -198,6 +198,22 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 - `--baseline FILE --threshold N`：检测 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases` 回归；存在回归返回退出码 `2`，无回归返回 `0`。
 - `--no-fail`：未指定基线时跳过硬阈值失败；默认硬阈值仍要求 `recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
 
-端到端测试使用真实 `memlog.exe`（16 组场景、361 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+端到端测试使用真实 `memlog.exe`（21 组场景、498 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+
+## CI 与发布
+
+仓库内置 `.github/workflows/ci.yml`，在 `windows-latest`、`ubuntu-latest`、`macos-latest` 矩阵上执行：
+
+1. 检出 memlog 与兄弟仓库 `bdprk/ae`（私有仓库可通过 `AE_REPO_TOKEN` secret 提供访问），`cargo build --release` 构建 AE 编译器；
+2. 编译 `src/main.ae -o memlog.exe`；
+3. 运行 `memlog.exe eval --json --baseline eval/baseline.json --threshold 0.01` 回归门禁（回退退出码 `2` 阻断）；
+4. 运行 `tests/e2e_test.ps1 -SkipBuild -AeCompiler <ae>` 全量端到端测试；
+5. 打包并上传 `memlog-windows-x64.zip` / `memlog-linux-x64.tar.gz` / `memlog-macos-<arch>.tar.gz` 产物；推送 `v*` tag 时自动创建 GitHub Release 并附带全平台产物。
+
+本地等价门禁：
+
+```powershell
+.\memlog.exe eval --json --baseline eval\baseline.json --threshold 0.01
+```
 
 内置金标 `eval/golden.jsonl` 包含 50 条用例（覆盖中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离、长上下文工具噪声、A→B→C 决策链、跨 worktree 路径归一化与中英混排代码符号），当前基线：`recall@5=0.9933`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9910`、`stale_acc=1.0`、`forbidden_cases=0`。

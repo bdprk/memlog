@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build, eval gate & E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout memlog
+        uses: actions/checkout@v4
+        with:
+          path: memlog
+
+      - name: Checkout AE toolchain & stdlib
+        uses: actions/checkout@v4
+        with:
+          repository: bdprk/ae
+          path: ae
+          token: ${{ secrets.AE_REPO_TOKEN || github.token }}
+
+      - name: Build AE compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --manifest-path "${{ github.workspace }}/ae/ae/Cargo.toml"
+          if ($LASTEXITCODE -ne 0) { throw "AE compiler build failed ($LASTEXITCODE)" }
+
+      - name: Build memlog binary
+        shell: pwsh
+        working-directory: memlog
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $aeBin = if ($IsWindows) { "${{ github.workspace }}/ae/ae/target/release/ae.exe" } else { "${{ github.workspace }}/ae/ae/target/release/ae" }
+          if (-not (Test-Path -LiteralPath $aeBin)) { throw "AE compiler not found at $aeBin" }
+          if (Test-Path -LiteralPath memlog.exe) { Remove-Item -LiteralPath memlog.exe -Force }
+          & $aeBin build src/main.ae -o memlog.exe
+          if ($LASTEXITCODE -ne 0) { throw "memlog build failed ($LASTEXITCODE)" }
+          if (-not $IsWindows) { chmod +x memlog.exe }
+
+      - name: Eval baseline regression gate
+        shell: pwsh
+        working-directory: memlog
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = & ./memlog.exe eval --json --baseline eval/baseline.json --threshold 0.01
+          $code = $LASTEXITCODE
+          $out | Write-Output
+          if ($code -ne 0) { throw "eval baseline regression gate failed with exit code $code" }
+
+      - name: Full E2E suite
+        shell: pwsh
+        working-directory: memlog
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $aeBin = if ($IsWindows) { "${{ github.workspace }}/ae/ae/target/release/ae.exe" } else { "${{ github.workspace }}/ae/ae/target/release/ae" }
+          & ./tests/e2e_test.ps1 -SkipBuild -AeCompiler $aeBin
+          if (-not $? -or $LASTEXITCODE -ne 0) { throw "E2E suite failed" }
+
+      - name: Package release artifact
+        shell: pwsh
+        working-directory: memlog
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = "dist"
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $baseName = if ($IsWindows) { "memlog-windows-x64" } elseif ($IsMacOS) { "memlog-macos-${{ runner.arch }}" } else { "memlog-linux-x64" }
+          $stage = Join-Path $dist $baseName
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item README.md, DESIGN.md, eval/baseline.json -Destination $stage
+          New-Item -ItemType Directory -Path (Join-Path $stage "eval/sessions") -Force | Out-Null
+          Copy-Item eval/golden.jsonl -Destination (Join-Path $stage "eval")
+          Copy-Item eval/sessions/sample_cn_code.jsonl -Destination (Join-Path $stage "eval/sessions")
+          if ($IsWindows) {
+            Copy-Item memlog.exe -Destination $stage
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $dist "$baseName.zip") -Force
+          } else {
+            Copy-Item memlog.exe -Destination (Join-Path $stage "memlog")
+            chmod +x (Join-Path $stage "memlog")
+            tar -czf (Join-Path $dist "$baseName.tar.gz") -C $dist $baseName
+          }
+          Get-ChildItem $dist | Format-Table Name, Length
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: memlog-${{ matrix.os }}
+          path: |
+            memlog/dist/*.zip
+            memlog/dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release with assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes --title "memlog ${GITHUB_REF_NAME}"

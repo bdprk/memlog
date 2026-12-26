@@ -25,7 +25,7 @@ if (-not $SkipBuild) {
         if (Test-Path -LiteralPath $MemlogExe) {
             [System.IO.File]::Delete($MemlogExe)
         }
-        & $AeCompiler build src\main.ae -o memlog.exe
+        & $AeCompiler build src/main.ae -o memlog.exe
         if ($LASTEXITCODE -ne 0) { throw "ae build failed with exit code $LASTEXITCODE" }
     } finally {
         Pop-Location
@@ -126,7 +126,7 @@ try {
         for ($run = 1; $run -le $ColdRuns; $run++) {
             $dir = Join-Path $tempRoot ("data_${size}_${run}")
             $null = Invoke-Timed @('init', '--data-dir', $dir)
-            Write-BenchEvents (Join-Path $dir 'l2\events.jsonl') 0 $size
+            Write-BenchEvents (Join-Path $dir 'l2/events.jsonl') 0 $size
             $r = Invoke-Timed @('sleep', '--shallow', '--data-dir', $dir)
             $coldTimes += $r.Ms
             if ($run -eq $ColdRuns) { $dataDir = $dir }
@@ -134,7 +134,7 @@ try {
         $coldP95 = Get-Percentile $coldTimes 95.0
 
         # Warm incremental path on the last built database
-        $l2Path = Join-Path $dataDir 'l2\events.jsonl'
+        $l2Path = Join-Path $dataDir 'l2/events.jsonl'
         $recordTimes = @()
         $incSleepTimes = @()
         for ($k = 0; $k -lt $RecordOps; $k++) {
@@ -159,7 +159,7 @@ try {
             $explainTimes += $rE.Ms
         }
         $rDeep = Invoke-Timed @('sleep', '--deep', '--data-dir', $dataDir)
-        $segFiles = @(Get-ChildItem (Join-Path $dataDir 'l1\segments') -Filter '*.jsonl' -ErrorAction SilentlyContinue).Count
+        $segFiles = @(Get-ChildItem (Join-Path $dataDir 'l1/segments') -Filter '*.jsonl' -ErrorAction SilentlyContinue).Count
 
         $row = [pscustomobject]@{
             events                  = $size

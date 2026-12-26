@@ -18,7 +18,7 @@ if (-not $SkipBuild) {
         if (Test-Path -LiteralPath $MemlogExe) {
             [System.IO.File]::Delete($MemlogExe)
         }
-        & $AeCompiler build src\main.ae -o memlog.exe
+        & $AeCompiler build src/main.ae -o memlog.exe
         if ($LASTEXITCODE -ne 0) {
             throw "ae build failed with exit code $LASTEXITCODE"
         }
@@ -98,7 +98,7 @@ function Invoke-Memlog {
 }
 
 function Get-L2Snapshot([string]$DataDir) {
-    $p = Join-Path $DataDir 'l2\events.jsonl'
+    $p = Join-Path $DataDir 'l2/events.jsonl'
     if (-not (Test-Path -LiteralPath $p)) { return '' }
     return [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
 }
@@ -154,14 +154,14 @@ try {
     $RepoA = Join-Path $script:TempRoot 'repo_alpha'
     $RepoB = Join-Path $script:TempRoot 'repo_beta'
     $null = New-Item -ItemType Directory -Path $RepoA, $RepoB -Force
-    Write-Utf8NoBom (Join-Path $RepoA 'src\engine.rs') "pub fn engine_entry() -> u32 { 42 }`n"
-    Write-Utf8NoBom (Join-Path $RepoB 'src\other.rs') "pub fn other_entry() {}`n"
+    Write-Utf8NoBom (Join-Path $RepoA 'src/engine.rs') "pub fn engine_entry() -> u32 { 42 }`n"
+    Write-Utf8NoBom (Join-Path $RepoB 'src/other.rs') "pub fn other_entry() {}`n"
 
     # 1. init
     $script:StepCount++
     $r = Invoke-Memlog -Arguments @('init') -DataDir $DataDir
     Assert-Contains $r.StdOut 'memlog initialized' 'init prints confirmation'
-    foreach ($rel in @('l0\global.md', 'l0\projects', 'l1', 'l2\events.jsonl', 'l2\offsets.json')) {
+    foreach ($rel in @('l0/global.md', 'l0/projects', 'l1', 'l2/events.jsonl', 'l2/offsets.json')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $DataDir $rel)) "init creates $rel"
     }
 
@@ -213,9 +213,9 @@ try {
     # 5. ingest: pi / claude / codex explicit formats + auto + directory + incremental resume
     $script:StepCount++
     $fixtures = Join-Path $script:TempRoot 'fixtures'
-    $piFile = Join-Path $fixtures 'pi\pi_session.jsonl'
-    $claudeFile = Join-Path $fixtures 'claude\claude_session.jsonl'
-    $codexFile = Join-Path $fixtures 'codex\codex_session.jsonl'
+    $piFile = Join-Path $fixtures 'pi/pi_session.jsonl'
+    $claudeFile = Join-Path $fixtures 'claude/claude_session.jsonl'
+    $codexFile = Join-Path $fixtures 'codex/codex_session.jsonl'
 
     $piLines = @(
         (@{ type = 'session'; id = 'pi_sess_e2e'; cwd = $RepoA; timestamp = 1766000000 } | ConvertTo-Json -Compress),
@@ -264,7 +264,7 @@ try {
         $r = Invoke-Memlog -Arguments @('ingest', '--source', $case.file, '--format', $case.fmt) -DataDir $d
         Assert-Contains $r.StdOut 'ingested 0 event(s)' "second ingest of $($case.fmt) is incremental no-op"
         Assert-True ((Get-L2Snapshot $d).Length -eq $snap1.Length) "L2 unchanged on repeat $($case.fmt) ingest"
-        $offsets = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText((Join-Path $d 'l2\offsets.json'))) 'offsets.json'
+        $offsets = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText((Join-Path $d 'l2/offsets.json'))) 'offsets.json'
         Assert-True (@($offsets.PSObject.Properties).Count -ge 1) 'offsets.json records consumed source bytes'
     }
 
@@ -301,10 +301,10 @@ try {
     }
 
     $dirRoot = Join-Path $script:TempRoot 'dir_ingest_root'
-    $null = New-Item -ItemType Directory -Path (Join-Path $dirRoot 'sub\deep') -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $dirRoot 'sub/deep') -Force
     Copy-Item -LiteralPath $piFile -Destination (Join-Path $dirRoot 'a_pi.jsonl')
-    Copy-Item -LiteralPath $claudeFile -Destination (Join-Path $dirRoot 'sub\b_claude.jsonl')
-    Copy-Item -LiteralPath $codexFile -Destination (Join-Path $dirRoot 'sub\deep\c_codex.jsonl')
+    Copy-Item -LiteralPath $claudeFile -Destination (Join-Path $dirRoot 'sub/b_claude.jsonl')
+    Copy-Item -LiteralPath $codexFile -Destination (Join-Path $dirRoot 'sub/deep/c_codex.jsonl')
     $dirData = Join-Path $script:TempRoot 'dir_ingest_data'
     $null = Invoke-Memlog -Arguments @('init') -DataDir $dirData
     $r = Invoke-Memlog -Arguments @('ingest', '--source', $dirRoot) -DataDir $dirData
@@ -335,11 +335,11 @@ try {
     $gitEvtId = $r.StdOut.Trim()
     Write-Utf8NoBom (Join-Path $gitRepo 'tracked.rs') "pub fn tracked_value() -> i32 { 2 } // modified after record`n"
 
-    $l2HashBeforeSleep = Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')
+    $l2HashBeforeSleep = Get-Sha256OfFile (Join-Path $DataDir 'l2/events.jsonl')
     $r = Invoke-Memlog -Arguments @('sleep', '--mode', 'shallow') -DataDir $DataDir
     Assert-Contains $r.StdOut 'shallow sleep' 'sleep shallow runs'
-    Assert-True (Test-Path -LiteralPath (Join-Path $DataDir 'l1\index.dat')) 'shallow sleep writes L1 index.dat'
-    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')) -eq $l2HashBeforeSleep) 'shallow sleep never modifies L2'
+    Assert-True (Test-Path -LiteralPath (Join-Path $DataDir 'l1/index.dat')) 'shallow sleep writes L1 index.dat'
+    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2/events.jsonl')) -eq $l2HashBeforeSleep) 'shallow sleep never modifies L2'
 
     $r = Invoke-Memlog -Arguments @('search', 'gitStaleCanary', '--json') -DataDir $DataDir
     $gitHits = @(ConvertFrom-MemlogJson $r.StdOut 'stale search')
@@ -348,7 +348,7 @@ try {
     Assert-True ($gitHit.stale -eq $true) 'modified git touched file marks event stale=true'
     Assert-Contains $gitHit.stale_hint 'stale' 'stale_hint gives warning text for stale hit'
 
-    $globalL0Path = Join-Path $DataDir 'l0\global.md'
+    $globalL0Path = Join-Path $DataDir 'l0/global.md'
     $savedGlobalL0 = [System.IO.File]::ReadAllText($globalL0Path)
     $fatLines = @('# Overgrown Global Profile', '- Use consistent naming across modules.', '- Use consistent naming across modules.')
     for ($k = 4; $k -le 210; $k++) { $fatLines += "- custom rule number $k describing project convention $k" }
@@ -356,7 +356,7 @@ try {
     $r = Invoke-Memlog -Arguments @('sleep', '--deep') -DataDir $DataDir
     Assert-Contains $r.StdOut 'deep sleep' 'sleep --deep runs'
     Assert-True ($r.StdOut -match 'over_budget_files=[1-9]' -or $r.StdOut -match 'l0-warning') 'deep sleep reports L0 budget warning'
-    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')) -eq $l2HashBeforeSleep) 'deep sleep never modifies L2'
+    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2/events.jsonl')) -eq $l2HashBeforeSleep) 'deep sleep never modifies L2'
 
     $r = Invoke-Memlog -Arguments @('doctor', '--json') -DataDir $DataDir
     $docJson = ConvertFrom-MemlogJson $r.StdOut 'doctor --json with fat L0'
@@ -374,8 +374,8 @@ try {
     $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
     $autoJson = ConvertFrom-MemlogJson $r.StdOut 'first auto sleep'
     Assert-True ($autoJson.executed -eq $true) 'auto sleep executes shallow when new events exist'
-    Assert-True (Test-Path -LiteralPath (Join-Path $autoSleepDir 'l1\sleep_state.json')) 'sleep_state.json created'
-    $state = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText((Join-Path $autoSleepDir 'l1\sleep_state.json'))) 'sleep_state.json'
+    Assert-True (Test-Path -LiteralPath (Join-Path $autoSleepDir 'l1/sleep_state.json')) 'sleep_state.json created'
+    $state = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText((Join-Path $autoSleepDir 'l1/sleep_state.json'))) 'sleep_state.json'
     Assert-True ($state.last_shallow_ts -gt 0) 'sleep_state.json records last_shallow_ts'
     Assert-True ($state.last_event_count -ge 1) 'sleep_state.json records last_event_count'
 
@@ -384,13 +384,13 @@ try {
     Assert-True ($autoJson2.executed -eq $false -and $autoJson2.skipped -eq $true) 'auto sleep skips when gates not met'
 
     $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    Write-Utf8NoBom (Join-Path $autoSleepDir 'l1\sleep.lock') (@{ timestamp = $nowSec; token = 'external-test-lock' } | ConvertTo-Json -Compress)
+    Write-Utf8NoBom (Join-Path $autoSleepDir 'l1/sleep.lock') (@{ timestamp = $nowSec; token = 'external-test-lock' } | ConvertTo-Json -Compress)
     $null = Invoke-Memlog -Arguments @('record', '--content', 'event while lock test running', '--project-root', $RepoA, '--session', 'auto_s2') -DataDir $autoSleepDir
     $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
     $lockJson = ConvertFrom-MemlogJson $r.StdOut 'locked auto sleep'
     Assert-True ($lockJson.executed -eq $false -and $lockJson.skipped -eq $true) 'fresh sleep.lock causes auto sleep to skip safely'
 
-    Write-Utf8NoBom (Join-Path $autoSleepDir 'l1\sleep.lock') (@{ timestamp = ($nowSec - 3600); token = 'deadlock-old' } | ConvertTo-Json -Compress)
+    Write-Utf8NoBom (Join-Path $autoSleepDir 'l1/sleep.lock') (@{ timestamp = ($nowSec - 3600); token = 'deadlock-old' } | ConvertTo-Json -Compress)
     $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
     $recoveredJson = ConvertFrom-MemlogJson $r.StdOut 'stale lock recovery auto sleep'
     Assert-True ($recoveredJson.executed -eq $true) 'stale sleep.lock older than 600s is auto-recovered'
@@ -398,16 +398,16 @@ try {
     foreach ($s in @('auto_s3', 'auto_s4', 'auto_s5')) {
         $null = Invoke-Memlog -Arguments @('record', '--content', "extra session $s content for deep gate", '--project-root', $RepoA, '--session', $s) -DataDir $autoSleepDir
     }
-    $statePath = Join-Path $autoSleepDir 'l1\sleep_state.json'
+    $statePath = Join-Path $autoSleepDir 'l1/sleep_state.json'
     $stateObj = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($statePath)) 'state before deep gate'
     $stateObj.last_deep_ts = $nowSec - 100000
     Write-Utf8NoBom $statePath ($stateObj | ConvertTo-Json -Depth 10)
-    $autoL2Hash = Get-Sha256OfFile (Join-Path $autoSleepDir 'l2\events.jsonl')
+    $autoL2Hash = Get-Sha256OfFile (Join-Path $autoSleepDir 'l2/events.jsonl')
     $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
     $deepGateJson = ConvertFrom-MemlogJson $r.StdOut 'deep gate auto sleep'
     Assert-True ($deepGateJson.executed -eq $true) 'auto sleep deep gate triggers after >24h and >=3 new sessions'
     Assert-True ($deepGateJson.mode -eq 'deep' -or $deepGateJson.PSObject.Properties.Name -contains 'action' -and $deepGateJson.action -eq 'deep') 'auto sleep reports deep mode'
-    Assert-True ((Get-Sha256OfFile (Join-Path $autoSleepDir 'l2\events.jsonl')) -eq $autoL2Hash) 'auto deep sleep never rewrites L2'
+    Assert-True ((Get-Sha256OfFile (Join-Path $autoSleepDir 'l2/events.jsonl')) -eq $autoL2Hash) 'auto deep sleep never rewrites L2'
 
     $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--force', '--json') -DataDir $autoSleepDir
     $forceJson = ConvertFrom-MemlogJson $r.StdOut 'forced auto sleep'
@@ -447,7 +447,7 @@ try {
     # 9. export --format okf
     $script:StepCount++
     $exportDir = Join-Path $script:TempRoot 'okf_export'
-    $l2HashBeforeExport = Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')
+    $l2HashBeforeExport = Get-Sha256OfFile (Join-Path $DataDir 'l2/events.jsonl')
     $r = Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $exportDir) -DataDir $DataDir
     Assert-True (Test-Path -LiteralPath (Join-Path $exportDir 'INDEX.md')) 'OKF export writes INDEX.md'
     $indexContent = [System.IO.File]::ReadAllText((Join-Path $exportDir 'INDEX.md'))
@@ -457,7 +457,7 @@ try {
     Assert-True ($mdFiles.Count -ge 1) 'OKF export writes profile/decision/session Markdown files'
     $sampleMd = [System.IO.File]::ReadAllText($mdFiles[0].FullName)
     Assert-True ($sampleMd.StartsWith('---') -and $sampleMd.Contains('title:')) 'exported Markdown has YAML frontmatter'
-    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2\events.jsonl')) -eq $l2HashBeforeExport) 'export never modifies L2'
+    Assert-True ((Get-Sha256OfFile (Join-Path $DataDir 'l2/events.jsonl')) -eq $l2HashBeforeExport) 'export never modifies L2'
 
     $exportFiltered = Join-Path $script:TempRoot 'okf_export_project'
     $null = Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $exportFiltered, '--project-root', $RepoA) -DataDir $DataDir
@@ -680,10 +680,10 @@ try {
         Assert-True ($regJson.has_regression -eq $true -and $regNames -contains 'recall_at_5') 'regression report identifies regressed recall_at_5'
 
         $forbiddenGolden = Join-Path $script:TempRoot 'golden_forbidden_regression.jsonl'
-        $fg = (Get-Content -LiteralPath (Join-Path $RepoRoot 'eval\golden.jsonl') -Encoding UTF8)[0] | ConvertFrom-Json
+        $fg = (Get-Content -LiteralPath (Join-Path $RepoRoot 'eval/golden.jsonl') -Encoding UTF8)[0] | ConvertFrom-Json
         $fg.forbidden_ids = @('evt_cn_002')
         Write-Utf8NoBom $forbiddenGolden (($fg | ConvertTo-Json -Compress -Depth 10) + "`n")
-        $rForb = Invoke-Memlog -Arguments @('eval', '--golden', $forbiddenGolden, '--events', (Join-Path $RepoRoot 'eval\sessions\sample_cn_code.jsonl'), '--json', '--baseline', $baselineFile, '--threshold', '0.01') -DataDir (Join-Path $script:TempRoot 'eval_data') -AllowFailure
+        $rForb = Invoke-Memlog -Arguments @('eval', '--golden', $forbiddenGolden, '--events', (Join-Path $RepoRoot 'eval/sessions/sample_cn_code.jsonl'), '--json', '--baseline', $baselineFile, '--threshold', '0.01') -DataDir (Join-Path $script:TempRoot 'eval_data') -AllowFailure
         Assert-True ($rForb.ExitCode -eq 2) 'forbidden_cases increase from baseline 0 triggers exit code 2'
         $forbJson = ConvertFrom-MemlogJson $rForb.StdOut 'forbidden_cases regression JSON'
         $forbNames = @($forbJson.regressions | ForEach-Object { $_.metric })
@@ -697,7 +697,7 @@ try {
         Assert-True ($thJson.has_regression -eq $false) 'threshold larger than regression delta tolerates baseline diff'
 
         # Attribution golden: miss_recall, low_rank, forbidden_hit
-        $rawGolden = Get-Content -LiteralPath (Join-Path $RepoRoot 'eval\golden.jsonl') -Encoding UTF8 | Where-Object { $_.Trim().Length -gt 0 }
+        $rawGolden = Get-Content -LiteralPath (Join-Path $RepoRoot 'eval/golden.jsonl') -Encoding UTF8 | Where-Object { $_.Trim().Length -gt 0 }
         $customLines = [System.Collections.Generic.List[string]]::new()
         $c0 = $rawGolden[0] | ConvertFrom-Json
         $c0.expected_ids = @('evt_nonexistent_missing_999')
@@ -720,7 +720,7 @@ try {
         $customLines.Add(($c3 | ConvertTo-Json -Compress -Depth 10))
         $customGolden = Join-Path $script:TempRoot 'golden_attribution.jsonl'
         Write-Utf8NoBom $customGolden (($customLines -join "`n") + "`n")
-        $rAttr = Invoke-Memlog -Arguments @('eval', '--golden', $customGolden, '--events', (Join-Path $RepoRoot 'eval\sessions\sample_cn_code.jsonl'), '--json', '--only-failed', '--no-fail') -DataDir (Join-Path $script:TempRoot 'eval_data')
+        $rAttr = Invoke-Memlog -Arguments @('eval', '--golden', $customGolden, '--events', (Join-Path $RepoRoot 'eval/sessions/sample_cn_code.jsonl'), '--json', '--only-failed', '--no-fail') -DataDir (Join-Path $script:TempRoot 'eval_data')
         $attrJson = ConvertFrom-MemlogJson $rAttr.StdOut 'eval attribution json'
         Assert-True ($attrJson.total_cases -eq 4 -and $attrJson.failed_cases -ge 3 -and @($attrJson.cases).Count -eq $attrJson.failed_cases) '--only-failed filters cases array without changing total_cases'
         $labels = @($attrJson.cases | ForEach-Object { $_.attributions } | ForEach-Object { $_ })
@@ -753,7 +753,7 @@ try {
     $driftContent = '{"type":"message","content":"pending incremental bytes"}' + "`n"
     Write-Utf8NoBom $driftSource $driftContent
     $driftFileSize = (Get-Item -LiteralPath $driftSource).Length
-    $offsetsPath = Join-Path $DeepData 'l2\offsets.json'
+    $offsetsPath = Join-Path $DeepData 'l2/offsets.json'
     $offsetsMap = [ordered]@{}
     $offsetsMap[$driftSource] = $driftFileSize + 5000
     $offsetsMap['D:/nonexistent_missing_source_for_deep.jsonl'] = 123
@@ -769,7 +769,7 @@ try {
     Write-Utf8NoBom $offsetsPath (($offsetsMap2 | ConvertTo-Json -Compress))
 
     # Inject corrupt L2 JSONL lines with non-ASCII prefix so byte offsets differ from char offsets
-    $l2Path = Join-Path $DeepData 'l2\events.jsonl'
+    $l2Path = Join-Path $DeepData 'l2/events.jsonl'
     $prefixText = [System.IO.File]::ReadAllText($l2Path, [System.Text.Encoding]::UTF8)
     $bad1 = '{"id":"evt_bad_json","broken":'
     $bad2 = '{"id":"evt_missing_field","role":"user","content":"缺字段","timestamp":1700000001}'
@@ -788,7 +788,7 @@ try {
     $expectedBadByteOffset = $utf8.GetByteCount($prefixText)
 
     # Inject L1 orphan event
-    $indexPath = Join-Path $DeepData 'l1\index.dat'
+    $indexPath = Join-Path $DeepData 'l1/index.dat'
     $orphanLine = '{"id":"evt_orphan_l1_only","session_id":"deep_s1","project_root":"' + ($RepoA -replace '\\', '/') + '","timestamp":1700000000,"stale":false,"touched_files":"","snippet":"orphan"}'
     Add-Utf8NoBom $indexPath ($orphanLine + "`n")
 
@@ -817,7 +817,7 @@ try {
     $script:StepCount++
     $SupData = Join-Path $script:TempRoot 'sup_ret_cli_data'
     $null = Invoke-Memlog -Arguments @('init') -DataDir $SupData
-    $l2SupPath = Join-Path $SupData 'l2\events.jsonl'
+    $l2SupPath = Join-Path $SupData 'l2/events.jsonl'
 
     $l2B0 = Get-L2Snapshot $SupData
     $r = Invoke-Memlog -Arguments @('record', '--content', 'chainSupTarget quasarPoolSize initial pool size 10 decision', '--project-root', $RepoA, '--session', 'sup_s1', '--touched-files', 'src/pool.rs', '--role', 'decision') -DataDir $SupData
@@ -887,7 +887,7 @@ try {
     Assert-True ($exRet.filter_reason -eq 'retracted') 'explain top-level filter_reason is retracted'
     Assert-True (@($exRet.docs | Where-Object { $_.event_id -eq $evtSupC }).Count -eq 0) 'explain docs excludes retracted event C'
 
-    $watchFiles = @('l2\events.jsonl', 'l1\index.dat', 'l2\offsets.json', 'l0\global.md')
+    $watchFiles = @('l2/events.jsonl', 'l1/index.dat', 'l2/offsets.json', 'l0/global.md')
     $hashBeforeDiag = @{}
     foreach ($wf in $watchFiles) { $hashBeforeDiag[$wf] = Get-Sha256OfFile (Join-Path $SupData $wf) }
     $null = Invoke-Memlog -Arguments @('explain', 'chainSupTarget', '--event', $evtSupC, '--json') -DataDir $SupData
@@ -942,12 +942,12 @@ try {
     $defaultExplain = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动 同步', '--project-root', $RepoA, '--now', '1800000000', '--json') -DataDir $HybData).StdOut 'default explain before hybrid'
     Assert-True ($defaultExplain.hybrid_enabled -eq $false -and $defaultExplain.vector_active -eq $false) 'default explain keeps hybrid disabled by default'
 
-    $l2BeforeVec = Get-Sha256OfFile (Join-Path $HybData 'l2\events.jsonl')
+    $l2BeforeVec = Get-Sha256OfFile (Join-Path $HybData 'l2/events.jsonl')
     $slV = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('sleep', '--shallow', '--embed-backend', 'local-hash', '--json') -DataDir $HybData).StdOut 'sleep with local-hash vectors'
     Assert-True ($slV.executed -eq $true -and $slV.vec_written -eq 4 -and $slV.vec_error -eq '') 'shallow sleep generates 4 local-hash vectors into vectors.dat'
-    $vecPath = Join-Path $HybData 'l1\vectors.dat'
+    $vecPath = Join-Path $HybData 'l1/vectors.dat'
     Assert-True (Test-Path -LiteralPath $vecPath) 'l1/vectors.dat exists after embedding sleep'
-    Assert-True ((Get-Sha256OfFile (Join-Path $HybData 'l2\events.jsonl')) -eq $l2BeforeVec) 'embedding sleep never modifies L2'
+    Assert-True ((Get-Sha256OfFile (Join-Path $HybData 'l2/events.jsonl')) -eq $l2BeforeVec) 'embedding sleep never modifies L2'
 
     $retH4Marker = (Invoke-Memlog -Arguments @('retract', '--event', $h4, '--reason', 'hyb retract check', '--project-root', $RepoA) -DataDir $HybData).StdOut.Trim()
 
@@ -1071,12 +1071,12 @@ return $served
     $segB = (Invoke-Memlog -Arguments @('record', '--content', 'segShardBeta append only 日志 增量事件', '--project-root', $RepoA, '--session', 'seg_s1', '--role', 'decision') -DataDir $SegData).StdOut.Trim()
     $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $SegData
 
-    $segDir = Join-Path $SegData 'l1\segments'
+    $segDir = Join-Path $SegData 'l1/segments'
     $manifestPath = Join-Path $segDir 'manifest.json'
     Assert-True (Test-Path -LiteralPath $manifestPath) 'shallow sleep writes l1/segments/manifest.json'
-    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1\events_meta.tsv')) 'shallow sleep writes l1/events_meta.tsv'
-    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1\sessions.txt')) 'shallow sleep writes l1/sessions.txt'
-    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1\stale_ids.txt')) 'shallow sleep writes l1/stale_ids.txt'
+    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1/events_meta.tsv')) 'shallow sleep writes l1/events_meta.tsv'
+    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1/sessions.txt')) 'shallow sleep writes l1/sessions.txt'
+    Assert-True (Test-Path -LiteralPath (Join-Path $SegData 'l1/stale_ids.txt')) 'shallow sleep writes l1/stale_ids.txt'
     $segManifest1 = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)) 'segment manifest v1'
     $segNames1 = @($segManifest1.segs -split ',')
     Assert-True ($segNames1.Count -eq 1 -and $segManifest1.indexed_l2_count -eq 2) 'initial segment manifest covers 2 events in 1 segment'
@@ -1084,16 +1084,16 @@ return $served
     $segFile1Hash = Get-Sha256OfFile $segFile1
 
     $segC = (Invoke-Memlog -Arguments @('record', '--content', 'segShardGamma 事件驱动 同步 增量追加', '--project-root', $RepoA, '--session', 'seg_s2', '--role', 'decision') -DataDir $SegData).StdOut.Trim()
-    $indexBeforeInc = Get-Sha256OfFile (Join-Path $SegData 'l1\index.dat')
-    $indexBeforeIncText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1\index.dat'), [System.Text.Encoding]::UTF8)
+    $indexBeforeInc = Get-Sha256OfFile (Join-Path $SegData 'l1/index.dat')
+    $indexBeforeIncText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1/index.dat'), [System.Text.Encoding]::UTF8)
     $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $SegData
     $segManifest2 = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)) 'segment manifest v2'
     $segNames2 = @($segManifest2.segs -split ',')
     Assert-True ($segNames2.Count -eq 2 -and $segManifest2.indexed_l2_count -eq 3) 'incremental shallow sleep appends one new segment without rewriting existing segments'
     Assert-True ((Get-Sha256OfFile $segFile1) -eq $segFile1Hash) 'previous segment file bytes remain unchanged on incremental append'
-    $indexAfterIncText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1\index.dat'), [System.Text.Encoding]::UTF8)
+    $indexAfterIncText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1/index.dat'), [System.Text.Encoding]::UTF8)
     Assert-True ($indexAfterIncText.StartsWith($indexBeforeIncText, [System.StringComparison]::Ordinal)) 'incremental shallow sleep appends to l1/index.dat without rewriting old rows'
-    $sessionsText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1\sessions.txt'), [System.Text.Encoding]::UTF8)
+    $sessionsText = [System.IO.File]::ReadAllText((Join-Path $SegData 'l1/sessions.txt'), [System.Text.Encoding]::UTF8)
     Assert-True ($sessionsText.Contains('seg_s1') -and $sessionsText.Contains('seg_s2')) 'sessions cache incrementally records new sessions'
 
     $segNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -1146,7 +1146,7 @@ return $served
     $script:StepCount++
     $L0ApplyData = Join-Path $script:TempRoot 'l0_apply_data'
     $null = Invoke-Memlog -Arguments @('init') -DataDir $L0ApplyData
-    $globalL0Apply = Join-Path $L0ApplyData 'l0\global.md'
+    $globalL0Apply = Join-Path $L0ApplyData 'l0/global.md'
     $dirtyL0 = @(
         '# Global Memory',
         '',
@@ -1159,7 +1159,7 @@ return $served
     ) -join "`n"
     Write-Utf8NoBom $globalL0Apply ($dirtyL0 + "`n")
     $l0HashBeforeApply = Get-Sha256OfFile $globalL0Apply
-    $l2HashBeforeApply = Get-Sha256OfFile (Join-Path $L0ApplyData 'l2\events.jsonl')
+    $l2HashBeforeApply = Get-Sha256OfFile (Join-Path $L0ApplyData 'l2/events.jsonl')
 
     $r = Invoke-Memlog -Arguments @('sleep', '--deep', '--apply', '--json') -DataDir $L0ApplyData
     $applyJson = ConvertFrom-MemlogJson $r.StdOut 'sleep --deep --apply --json'
@@ -1177,7 +1177,7 @@ return $served
     Assert-Contains $applyDiff ' See docs/missing_design.md for the old design.' 'l0 apply keeps prose broken-reference line as context'
     Assert-Contains ([string]$applyJson.l0_apply_notes) 'missing_design.md' 'l0 apply notes list manual review reference'
     Assert-True ((Get-Sha256OfFile $globalL0Apply) -eq $l0HashBeforeApply) 'sleep --deep --apply never modifies L0 files'
-    Assert-True ((Get-Sha256OfFile (Join-Path $L0ApplyData 'l2\events.jsonl')) -eq $l2HashBeforeApply) 'sleep --deep --apply never modifies L2'
+    Assert-True ((Get-Sha256OfFile (Join-Path $L0ApplyData 'l2/events.jsonl')) -eq $l2HashBeforeApply) 'sleep --deep --apply never modifies L2'
 
     $r = Invoke-Memlog -Arguments @('sleep', '--deep', '--apply') -DataDir $L0ApplyData
     Assert-Contains $r.StdOut '[l0-apply]' 'sleep --deep --apply text mode prints summary'
@@ -1212,7 +1212,7 @@ return $served
     $null = New-Item -ItemType Directory -Path (Join-Path $WatchSrc 'sub') -Force
     $null = Invoke-Memlog -Arguments @('init') -DataDir $WatchData
 
-    $wClaude = Join-Path $WatchSrc 'sub\claude_watch.jsonl'
+    $wClaude = Join-Path $WatchSrc 'sub/claude_watch.jsonl'
     $wPi = Join-Path $WatchSrc 'pi_watch.jsonl'
     $wCodex = Join-Path $WatchSrc 'codex_watch.jsonl'
     $wClaudeLine1 = @{ type = 'user'; sessionId = 'watch_claude_1'; cwd = $RepoA; uuid = 'wcl_u1'; timestamp = '2026-12-20T10:00:00.000Z'; message = @{ role = 'user'; content = 'watchClaudeSignalAlpha session event' } } | ConvertTo-Json -Compress -Depth 10
@@ -1221,7 +1221,7 @@ return $served
     Write-Utf8NoBom $wClaude ($wClaudeLine1 + "`n")
     Write-Utf8NoBom $wPi ($wPiLine1 + "`n")
     Write-Utf8NoBom $wCodex ($wCodexLine1 + "`n")
-    $watchL0HashBefore = Get-Sha256OfFile (Join-Path $WatchData 'l0\global.md')
+    $watchL0HashBefore = Get-Sha256OfFile (Join-Path $WatchData 'l0/global.md')
 
     $r = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '2', '--interval-seconds', '0', '--json') -DataDir $WatchData
     $watchJson = ConvertFrom-MemlogJson $r.StdOut 'watch first two cycles'
@@ -1231,7 +1231,7 @@ return $served
     Assert-True ($watchJson.cycles[0].events_ingested -ge 3 -and $watchJson.cycles[0].sleep_triggered -eq $true -and $watchJson.cycles[0].sleep_executed -eq $true -and ($watchJson.cycles[0].sleep_mode -eq 'deep' -or $watchJson.cycles[0].sleep_mode -eq 'shallow')) 'watch triggers gated sleep --auto after ingesting new events'
     Assert-True ($watchJson.cycles[1].events_ingested -eq 0 -and $watchJson.cycles[1].files_scanned -ge 3) 'watch second cycle skips unchanged sources without re-ingesting'
     Assert-True ($watchJson.sleep_runs -eq 1 -and $watchJson.sleep_executed_runs -eq 1 -and ($watchJson.last_sleep_mode -eq 'shallow' -or $watchJson.last_sleep_mode -eq 'deep')) 'watch summary reports one executed auto sleep run'
-    Assert-True ((Get-Sha256OfFile (Join-Path $WatchData 'l0\global.md')) -eq $watchL0HashBefore) 'watch auto sleep leaves L0 untouched'
+    Assert-True ((Get-Sha256OfFile (Join-Path $WatchData 'l0/global.md')) -eq $watchL0HashBefore) 'watch auto sleep leaves L0 untouched'
     foreach ($wsig in @('watchClaudeSignalAlpha', 'watchPiSignalAlpha', 'watchCodexSignalAlpha')) {
         $wr = Invoke-Memlog -Arguments @('search', $wsig, '--json') -DataDir $WatchData
         Assert-True (@(ConvertFrom-MemlogJson $wr.StdOut "watch search $wsig").Count -ge 1) "watch ingested and indexed $wsig"
@@ -1321,24 +1321,24 @@ return $served
     Assert-True ($mateExport.files_written -ge 3 -and $mateExport.files_unchanged -eq 0 -and $mateExport.files_total -eq $mateExport.files_written) 'first OKF export writes all files'
 
     $syncOut1 = Join-Path $SyncRoot 'mine_okf'
-    $syncL2Hash = Get-Sha256OfFile (Join-Path $SyncMine 'l2\events.jsonl')
+    $syncL2Hash = Get-Sha256OfFile (Join-Path $SyncMine 'l2/events.jsonl')
     $ex1 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $syncOut1, '--json') -DataDir $SyncMine).StdOut 'mine export first'
     $ex2 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $syncOut1, '--json') -DataDir $SyncMine).StdOut 'mine export second'
     Assert-True ($ex1.files_written -ge 2 -and $ex1.files_unchanged -eq 0) 'initial OKF export writes new files'
     Assert-True ($ex2.files_written -eq 0 -and $ex2.files_unchanged -eq $ex1.files_total -and $ex2.files_total -eq $ex1.files_total) 'repeated OKF export is incremental: zero files rewritten, all unchanged'
-    Assert-True ((Get-Sha256OfFile (Join-Path $SyncMine 'l2\events.jsonl')) -eq $syncL2Hash) 'OKF export never modifies L2'
+    Assert-True ((Get-Sha256OfFile (Join-Path $SyncMine 'l2/events.jsonl')) -eq $syncL2Hash) 'OKF export never modifies L2'
     $syncIndexPath = Join-Path $syncOut1 'INDEX.md'
     Assert-True (-not ([System.IO.File]::ReadAllText($syncIndexPath, [System.Text.Encoding]::UTF8)).Contains('generated_at:')) 'INDEX.md omits volatile generated_at timestamp for git-friendly diffs'
 
     # Read-only team import: source OKF hashes unchanged, local L2 append-only, personal L0 untouched
     $syncSrcHashes = @{}
     foreach ($sf in @(Get-ChildItem -LiteralPath $SyncTeamOkf -Recurse -File)) { $syncSrcHashes[$sf.FullName] = Get-Sha256OfFile $sf.FullName }
-    $syncL0Before = Get-Sha256OfFile (Join-Path $SyncMine 'l0\global.md')
+    $syncL0Before = Get-Sha256OfFile (Join-Path $SyncMine 'l0/global.md')
     $syncL2Before = Get-L2Snapshot $SyncMine
     $imp1 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('import', '--format', 'okf', '--from', $SyncTeamOkf, '--team', 'atlas-team', '--json') -DataDir $SyncMine).StdOut 'first team import'
     Assert-True ($imp1.imported -eq 2 -and $imp1.decisions_imported -eq 1 -and $imp1.profiles_imported -eq 1 -and $imp1.skipped -eq 0 -and $imp1.team -eq 'atlas-team') 'team import imports decision and profile docs'
     Assert-L2AppendOnly $syncL2Before (Get-L2Snapshot $SyncMine) 'team import append'
-    Assert-True ((Get-Sha256OfFile (Join-Path $SyncMine 'l0\global.md')) -eq $syncL0Before) 'team import never overwrites personal L0 profile'
+    Assert-True ((Get-Sha256OfFile (Join-Path $SyncMine 'l0/global.md')) -eq $syncL0Before) 'team import never overwrites personal L0 profile'
     $syncSrcOk = $true
     foreach ($sf in @(Get-ChildItem -LiteralPath $SyncTeamOkf -Recurse -File)) { if ((Get-Sha256OfFile $sf.FullName) -ne $syncSrcHashes[$sf.FullName]) { $syncSrcOk = $false } }
     Assert-True $syncSrcOk 'team import is read-only on source OKF directory'
@@ -1372,7 +1372,7 @@ return $served
     $persAllText = (@(Get-ChildItem -LiteralPath $syncPersOut -Recurse -File | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8) }) -join "`n")
     Assert-True ($teamAllText.Contains('syncTeamKnowledgeBeta') -and $teamAllText.Contains('syncTeamProfileRuleGamma')) 'team-scope export includes imported team knowledge'
     Assert-True (-not $teamAllText.Contains('syncPersonalSecretAlpha')) 'team-scope export excludes personal L2 events'
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $syncTeamOut 'profiles\global.md'))) 'team-scope export excludes personal L0 profiles'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $syncTeamOut 'profiles/global.md'))) 'team-scope export excludes personal L0 profiles'
     Assert-True ($persAllText.Contains('syncPersonalSecretAlpha') -and -not $persAllText.Contains('syncTeamKnowledgeBeta')) 'personal-scope export includes personal events and excludes team events'
     Assert-True ($scopeTeam.scope -eq 'team' -and $scopePers.scope -eq 'personal') 'export JSON reports requested scope'
 
