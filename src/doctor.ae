@@ -1,6 +1,7 @@
 // Deep read-only integrity diagnostics for L2 JSONL, offsets.json, and L1/L2 sync.
 
 use "./store.ae";
+use "./l1shards.ae";
 use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/core/json_value.ae";
 
@@ -559,6 +560,93 @@ fn doc_audit_offsets(report: &mut DoctorDeepReport, offsets_path: &string) -> ()
     }
 }
 
+/// Audit the L1 segment manifest: referenced-but-missing segment files break
+/// the fast search path (error; a shallow sleep rebuilds them), orphan segment
+/// files left behind by interrupted writes are harmless (warning), and a
+/// manifest that failed to parse while segment files exist means search is
+/// silently falling back to full rebuilds (warning).
+fn doc_audit_segments(report: &mut DoctorDeepReport, data_dir: &string) -> () {
+    let seg_dir = l1_segments_dir(data_dir);
+    let m = l1_manifest_load(data_dir);
+    if m.ok {
+        var i = 0;
+        var missing_found = false;
+        while i < len(m.seg_names) {
+            let spath = child(seg_dir, m.seg_names[i]);
+            if !exists(spath) || is_dir(spath) {
+                var issue = doc_new_issue(
+                    "error",
+                    "segment_missing",
+                    "l1_segments",
+                    "manifest references a segment file that does not exist: " + doc_copy(m.seg_names[i]),
+                    "run memlog sleep --shallow to rebuild the segments from L2"
+                );
+                issue.source = doc_copy(spath);
+                doc_push_issue(report, issue);
+                missing_found = true;
+            }
+            i += 1;
+        }
+        if missing_found {
+            doc_add_repair(report, "memlog sleep --shallow");
+        }
+        match list(seg_dir) {
+            DirResult::Ok(names) => {
+                var j = 0;
+                while j < len(names) {
+                    let file_name = names[j];
+                    if starts_with(file_name, "seg_") && ends_with(file_name, ".jsonl") {
+                        var referenced = false;
+                        var k = 0;
+                        while k < len(m.seg_names) {
+                            if m.seg_names[k] == file_name { referenced = true; }
+                            k += 1;
+                        }
+                        if !referenced {
+                            var warn = doc_new_issue(
+                                "warning",
+                                "orphan_segment",
+                                "l1_segments",
+                                "segment file is not referenced by the manifest: " + doc_copy(file_name),
+                                "harmless leftover; memlog sleep --deep compaction removes it"
+                            );
+                            warn.source = doc_copy(child(seg_dir, file_name));
+                            doc_push_issue(report, warn);
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            DirResult::Err(_) => {}
+        }
+    } else {
+        var has_seg_files = false;
+        match list(seg_dir) {
+            DirResult::Ok(names) => {
+                var j = 0;
+                while j < len(names) {
+                    if starts_with(names[j], "seg_") && ends_with(names[j], ".jsonl") {
+                        has_seg_files = true;
+                    }
+                    j += 1;
+                }
+            }
+            DirResult::Err(_) => {}
+        }
+        if has_seg_files {
+            var issue = doc_new_issue(
+                "warning",
+                "segment_manifest_invalid",
+                "l1_segments",
+                "segment manifest is missing or invalid while segment files exist; search is falling back to full L2 rebuilds",
+                "run memlog sleep --shallow to rewrite a consistent manifest"
+            );
+            doc_push_issue(report, issue);
+            doc_add_repair(report, "memlog sleep --shallow");
+        }
+    }
+}
+
 fn doc_read_l1_ids(index_path: &string) -> Vec[string] {
     var ids: Vec[string] = Vec[];
     var text = "";
@@ -693,6 +781,7 @@ pub fn doctor_deep_check(data_dir: &string) -> DoctorDeepReport {
     let l2_ids = doc_audit_l2(&mut report, events_path);
     doc_audit_offsets(&mut report, offsets_path);
     doc_audit_l1_sync(&mut report, data_dir, &l2_ids);
+    doc_audit_segments(&mut report, data_dir);
     report.ok = report.error_count == 0;
     return report;
 }

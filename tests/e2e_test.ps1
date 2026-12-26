@@ -1557,6 +1557,26 @@ return $served
     $rCapOut = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'tailmarkerzulu', '--json') -DataDir $capDir).StdOut 'search beyond cap')
     Assert-True ($rCapOut.Count -eq 0) 'tokens beyond the index cap are not indexed'
 
+    # 24. L1 segment integrity: a lost segment file is detected by doctor and self-heals on shallow sleep.
+    $script:StepCount++
+    $segDir = Join-Path $script:TempRoot 'segment-integrity'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $segDir
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'segIntegrityAlpha durable memory decision', '--project-root', $RepoA, '--session', 'seg_s1') -DataDir $segDir
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'segIntegrityBeta fallback decision', '--project-root', $RepoA, '--session', 'seg_s1') -DataDir $segDir
+    $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $segDir
+    $segFiles = @(Get-ChildItem -LiteralPath (Join-Path $segDir 'l1/segments') -Filter 'seg_*.jsonl')
+    Assert-True ($segFiles.Count -ge 1) 'shallow sleep writes at least one segment'
+    Remove-Item -LiteralPath $segFiles[0].FullName -Force
+    $docBroken = Invoke-Memlog -Arguments @('doctor', '--deep', '--json') -DataDir $segDir -AllowFailure
+    $docBrokenJson = ConvertFrom-MemlogJson $docBroken.StdOut 'doctor after segment loss'
+    $segMissing = @($docBrokenJson.deep.issues | Where-Object { $_.code -eq 'segment_missing' })
+    Assert-True ($segMissing.Count -ge 1) 'doctor --deep reports segment_missing after a segment file is deleted'
+    $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $segDir
+    $docHealed = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('doctor', '--deep', '--json') -DataDir $segDir).StdOut 'doctor after self-heal'
+    Assert-True (@($docHealed.deep.issues | Where-Object { $_.code -eq 'segment_missing' }).Count -eq 0) 'shallow sleep rebuilds the missing segment (self-heal)'
+    $rSeg = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'segIntegrityAlpha', '--json') -DataDir $segDir).StdOut 'search after self-heal')
+    Assert-True ($rSeg.Count -ge 1) 'search works after segment self-heal'
+
     Write-Host ""
     Write-Host "============================================================"
     Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"

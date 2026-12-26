@@ -2091,7 +2091,7 @@ fn sleep_run_shallow_locked(
     var use_watermark = false;
     var wm_count = 0;
     var prev_stale: Map[string, i64] = map_new();
-    if m_seg.ok && m_seg.indexed_l2_count <= len(events) && exists(index_path) {
+    if m_seg.ok && l1_manifest_segments_intact(data_dir, &m_seg) && m_seg.indexed_l2_count <= len(events) && exists(index_path) {
         use_watermark = true;
         wm_count = m_seg.indexed_l2_count;
         prev_stale = l1_stale_map_load(data_dir);
@@ -2227,7 +2227,7 @@ fn sleep_run_locked(
     var existing_meta_count = 0;
     var fast_sessions: Vec[string] = Vec[];
 
-    if m_seg.ok && meta_loaded.ok && len(meta_loaded.records) == m_seg.indexed_l2_count && l2_size >= m_seg.indexed_l2_bytes {
+    if m_seg.ok && l1_manifest_segments_intact(data_dir, &m_seg) && meta_loaded.ok && len(meta_loaded.records) == m_seg.indexed_l2_count && l2_size >= m_seg.indexed_l2_bytes {
         var tail_text = "";
         var read_ok = false;
         match l1_read_tail(l2_path, m_seg.indexed_l2_bytes, l2_size) {

@@ -156,6 +156,22 @@ fn stale_table_has(table: &Map[string, i64], id: &string) -> bool {
     return false;
 }
 
+/// True when the manifest loaded successfully and every referenced segment
+/// file still exists on disk. A broken reference means the incremental path
+/// must not trust the manifest; callers fall back to a full rewrite so a lost
+/// or deleted segment self-heals instead of silently degrading every search.
+pub fn l1_manifest_segments_intact(data_dir: &string, m: &SegManifest) -> bool {
+    if !m.ok { return false; }
+    let seg_dir = l1_segments_dir(data_dir);
+    var i = 0;
+    while i < len(m.seg_names) {
+        let spath = child(seg_dir, m.seg_names[i]);
+        if !exists(spath) || is_dir(spath) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
 pub fn l1_stale_map_load(data_dir: &string) -> Map[string, i64] {
     var out: Map[string, i64] = map_new();
     let p = l1_stale_ids_path(data_dir);
@@ -270,7 +286,11 @@ l2_bytes: i64
     }
     let m = l1_manifest_load(data_dir);
     let total = len(events);
-    let full = compact || !m.ok || m.indexed_l2_count > total;
+    // A missing segment file forces a full rewrite even when the caller asked
+    // for an incremental persist; otherwise the broken manifest would survive
+    // forever and every search would fall back to a full L2 rebuild.
+    let full = compact || !m.ok || m.indexed_l2_count > total
+        || !l1_manifest_segments_intact(data_dir, &m);
 
     var next_seq = 1;
     if m.ok { next_seq = m.next_seq; }
@@ -469,6 +489,9 @@ pub fn l1_segments_build_index(idx: &mut MemoryIndex, data_dir: &string) -> bool
 pub fn l1_segments_append_delta(data_dir: &string, delta_events: &Vec[Event], new_total_count: i64, l2_bytes: i64) -> bool {
     let m = l1_manifest_load(data_dir);
     if !m.ok { return false; }
+    // Never append to a manifest whose referenced segments are gone; the
+    // caller's count/metadata mismatch then forces a full rewrite next run.
+    if !l1_manifest_segments_intact(data_dir, &m) { return false; }
     if len(delta_events) == 0 { return true; }
     let seg_dir = l1_segments_dir(data_dir);
     if !is_dir(seg_dir) { let _mk = mkdir(seg_dir); }
