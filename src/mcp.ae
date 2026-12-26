@@ -25,6 +25,7 @@ use "../../ae/ae/std/std/str_bytes.ae";
 use "../../ae/ae/std/core/json_value.ae";
 use "./types.ae";
 use "./store.ae";
+use "./ingest.ae";
 use "./profile.ae";
 use "./sleep.ae";
 use "./index.ae";
@@ -457,7 +458,7 @@ gen: &mut MemIdGen
     let event = MemEvent {
         id: event_id,
         session_id: mem_owned(session_id),
-        project_root: mem_normalize_project_root(project_root),
+        project_root: normalize_project_root(project_root),
         timestamp: now_seconds(),
         role: mem_owned(role),
         content: mem_owned(content),
@@ -914,7 +915,7 @@ out_idx: &mut MemoryIndex
             let ver = mem_doc_i64(&hdr, hdr.root, "version", 0);
             let cached_l2 = mem_doc_i64(&hdr, hdr.root, "l2_bytes", -1);
             let cached_l1 = mem_doc_i64(&hdr, hdr.root, "l1_bytes", -1);
-            if ver != 1 || cached_l2 != expected_l2_bytes || cached_l1 != expected_l1_bytes {
+            if ver != 2 || cached_l2 != expected_l2_bytes || cached_l1 != expected_l1_bytes {
                 return false;
             }
             var i = 1;
@@ -969,7 +970,7 @@ stale_flags: &Map[string, i64]
         let _made = mkdir(l1_dir);
     }
     var out_lines: Vec[string] = Vec[];
-    push(out_lines, "{\"version\":1,\"l2_bytes\":" + to_string(l2_bytes) + ",\"l1_bytes\":" + to_string(l1_bytes) + "}");
+    push(out_lines, "{\"version\":2,\"l2_bytes\":" + to_string(l2_bytes) + ",\"l1_bytes\":" + to_string(l1_bytes) + "}");
     var i = 0;
     while i < len(events) {
         if starts_with(events[i].tool_name, "retract:") {
@@ -1056,7 +1057,7 @@ file_filter: &string,
 limit: i64,
 now_ts: i64
 ) -> Vec[MemHit] {
-    let normalized_project_root = mem_normalize_project_root(project_root);
+    let normalized_project_root = normalize_project_root(project_root);
     let idx = memlog_build_index(data_dir);
     let hits = index_search(
         &idx,

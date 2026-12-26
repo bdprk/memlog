@@ -19,6 +19,10 @@ fn is_ascii_alnum(b: i64) -> bool {
     return is_ascii_upper(b) || is_ascii_lower(b) || is_ascii_digit(b);
 }
 
+fn is_ascii_ident_byte(b: i64) -> bool {
+    return is_ascii_alnum(b) || b == 95;
+}
+
 fn to_lower_ascii_text(text: string) -> string {
     let buf = bytes_from_text(text);
     let n = bytes_length(&buf);
@@ -111,7 +115,7 @@ pub fn tokenize_text(text: string) -> Vec[string] {
         let b0 = bytes_byte_at(&buf, i);
         let clen = utf8_char_len(b0);
 
-        if clen == 1 && is_ascii_alnum(b0) {
+        if clen == 1 && is_ascii_ident_byte(b0) {
             let cn = len(cjk_run);
             if cn == 1 {
                 push(tokens, cjk_run[0]);

@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **L0 可编辑画像**：`l0/global.md` 与项目级 Markdown 画像，人工可读可改；内置 200 行预算、重复规则与失效文件引用检查。
-- **L1 可重建索引**：中英与代码混合分词（含大写缩写驼峰切分）、查询词去重、BM25、时间衰减、Git `stale` 与决策 `supersedes` 降权；不保存有损摘要，可从 L2 全量重建。
+- **L1 可重建索引**：中英与代码混合分词（含大写缩写驼峰切分、下划线 `snake_case` 完整标识符保留与 2.5x 精确标识符权重）、idf 加权查询覆盖率因子、缓和权重先验、BM25、时间衰减、Git `stale` 与决策 `supersedes` 降权；不保存有损摘要，可从 L2 全量重建。
 - **L2 权威原始日志**：`l2/events.jsonl` 严格只追加，保留原始上下文；`read` 可按字节预算回溯前后 N 轮原文。
 - **多 Agent 增量采集**：支持 Pi、Claude Code、Codex JSONL，默认自动识别格式；支持单文件或递归目录，并通过 `l2/offsets.json` 续传。
 - **三态生命周期**：活跃期只追加；浅层睡眠增量更新 L1 与 `stale`；深层睡眠执行 L0 体检与 L1 压缩重建；`sleep --auto` 按事件、时间和会话阈值门控。
@@ -77,7 +77,7 @@
 .\memlog.exe explain --data-dir .\data "本地优先" --file-filter src/main.ae --limit 5 --now 1734940000
 ```
 
-输出包含查询分词 `query_tokens`、语料统计（`total_docs`/`candidate_docs`/`matched_docs`/`avgdl`）、Top-K 每条文档的逐项拆解（`bm25_raw`、`raw_weight`、`role_factor`、`tool_len_factor`、`effective_weight`、`stale`、`stale_factor`、`age_days`、`decay_factor`、`final_score`）、每个命中词项的 `tf`/`df`/`idf`/`bm25_contrib` 与未命中词项；每条文档同时提供展平字段与 `score` 子对象，便于直接读取。指定 `--event ID` 时即使被过滤或零词项命中也会给出明确 `filter_reason`（`project_root_mismatch` / `file_filter_mismatch` / `zero_term_match` / `event_not_found`）、完整目标分数拆解与 `unmatched_terms`，做到“为什么搜不到”一眼定位。
+输出包含查询分词 `query_tokens`、语料统计（`total_docs`/`candidate_docs`/`matched_docs`/`avgdl`）、Top-K 每条文档的逐项拆解（`bm25_raw`、`raw_weight`、`role_factor`、`tool_len_factor`、`effective_weight`、`coverage_factor`、`stale`、`stale_factor`、`superseded`、`superseded_factor`、`age_days`、`decay_factor`、`final_score`）、每个命中词项的 `tf`/`df`/`idf`/`bm25_contrib` 与未命中词项；每条文档同时提供展平字段与 `score` 子对象，便于直接读取。指定 `--event ID` 时即使被过滤、已撤回或零词项命中也会给出明确 `filter_reason`（`retracted` / `project_root_mismatch` / `file_filter_mismatch` / `zero_term_match` / `event_not_found`）、完整目标分数拆解与 `unmatched_terms`，做到“为什么搜不到”一眼定位。
 
 `doctor --deep` 在常规状态报告之上追加只读深度体检：按原始文本逐行记录 L2 `events.jsonl` 的 1-based 行号与字节偏移量，检测非法 JSON、缺失必填字段、非法 `role`/`weight`、重复 `event_id`；检测 `offsets.json` 的 `source_missing`、`offset_ahead_of_eof`、`pending_bytes`；校验 L1/L2 同步（`l1_missing`、`l1_behind_l2`、`l1_orphan_event`）并给出 `memlog sleep` / `memlog sleep --deep` 修复命令。任何 `error` 级问题返回退出码 `1`，健康库返回 `0`；绝不修改 L2。
 
@@ -130,4 +130,6 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 - `--baseline FILE --threshold N`：检测 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases` 回归；存在回归返回退出码 `2`，无回归返回 `0`。
 - `--no-fail`：未指定基线时跳过硬阈值失败；默认硬阈值仍要求 `recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
 
-端到端测试使用真实 `memlog.exe`，覆盖全部 CLI、`explain` 命中与过滤归因、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+端到端测试使用真实 `memlog.exe`（16 组场景、361 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+
+内置金标 `eval/golden.jsonl` 包含 50 条用例（覆盖中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离、长上下文工具噪声、A→B→C 决策链、跨 worktree 路径归一化与中英混排代码符号），当前基线：`recall@5=0.9933`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9910`、`stale_acc=1.0`、`forbidden_cases=0`。

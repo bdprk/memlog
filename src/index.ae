@@ -33,6 +33,7 @@ pub struct ExplainScore {
     role_factor: f64,
     tool_len_factor: f64,
     effective_weight: f64,
+    coverage_factor: f64,
     stale: bool,
     stale_factor: f64,
     superseded: bool,
@@ -122,8 +123,14 @@ fn tool_output_weight(role: &string, content_len: i64) -> f64 {
     return penalty;
 }
 
+// Temper manual weight priors so explicit decisions get a moderate boost
+// without drowning out exact multi-term query relevance.
+fn prior_weight_factor(raw_weight: f64) -> f64 {
+    return 1.0 + (raw_weight - 1.0) * 0.5;
+}
+
 fn effective_doc_weight(ev: &Event) -> f64 {
-    return ev.weight
+    return prior_weight_factor(ev.weight)
     * role_weight(ev.role)
     * tool_output_weight(ev.role, len(ev.content));
 }
@@ -182,7 +189,7 @@ tokens: &Vec[string]
         i += 1;
     }
 
-    let eff_weight = raw_weight * role_weight(role) * tool_output_weight(role, content_len);
+    let eff_weight = prior_weight_factor(raw_weight) * role_weight(role) * tool_output_weight(role, content_len);
     let doc = IndexedDoc {
         event_id: slice(event_id, 0, len(event_id)),
         session_id: slice(session_id, 0, len(session_id)),
@@ -247,6 +254,10 @@ fn term_kind_boost(term: &string) -> f64 {
             }
             return 0.45;
         }
+        // Exact snake_case identifiers are far more specific than single words.
+        if contains(term, "_") {
+            return 2.5;
+        }
     }
     return 1.0;
 }
@@ -266,21 +277,25 @@ now_ts: i64
     var bm25_raw = 0.0;
     var matched_terms: Vec[ExplainTerm] = Vec[];
     var unmatched_terms: Vec[string] = Vec[];
+    var total_idf = 0.0;
+    var matched_idf = 0.0;
 
     var qi = 0;
     while qi < q_len {
         let term = q_tokens[qi];
         let pkey = to_string(doc_index) + "|" + term;
+        var df_i = 1;
+        match map_get(idx.doc_freq, term) {
+            IntResult::Ok(found_df) => { df_i = found_df; }
+            IntResult::Err(_) => { df_i = 1; }
+        }
+        let df = to_f64(df_i);
+        let idf = approx_ln(((to_f64(n_docs) - df + 0.5) / (df + 0.5)) + 1.0);
+        total_idf = total_idf + idf;
         match map_get(idx.postings, pkey) {
             IntResult::Ok(tf_i) => {
                 let tf = to_f64(tf_i);
-                var df_i = 1;
-                match map_get(idx.doc_freq, term) {
-                    IntResult::Ok(found_df) => { df_i = found_df; }
-                    IntResult::Err(_) => { df_i = 1; }
-                }
-                let df = to_f64(df_i);
-                let idf = approx_ln(((to_f64(n_docs) - df + 0.5) / (df + 0.5)) + 1.0);
+                matched_idf = matched_idf + idf;
                 let denom = tf + k1 * (1.0 - b + b * (to_f64(idx.docs[doc_index].doc_len) / safe_avgdl));
                 let contrib = idf * ((tf * (k1 + 1.0)) / denom) * term_kind_boost(term);
                 bm25_raw = bm25_raw + contrib;
@@ -302,7 +317,7 @@ now_ts: i64
 
     let role_factor = role_weight(idx.docs[doc_index].role);
     let tool_len_factor = tool_output_weight(idx.docs[doc_index].role, idx.docs[doc_index].content_len);
-    let effective_weight = idx.docs[doc_index].raw_weight * role_factor * tool_len_factor;
+    let effective_weight = prior_weight_factor(idx.docs[doc_index].raw_weight) * role_factor * tool_len_factor;
     var stale_factor = 1.0;
     if idx.docs[doc_index].stale {
         stale_factor = 0.45;
@@ -324,7 +339,11 @@ now_ts: i64
         age_days = to_f64(now_ts - idx.docs[doc_index].timestamp) / 86400.0;
         decay_factor = 1.0 / (1.0 + (age_days * 0.005));
     }
-    let final_score = bm25_raw * effective_weight * stale_factor * superseded_factor * decay_factor;
+    var coverage_factor = 1.0;
+    if total_idf > 0.0 {
+        coverage_factor = 1.0 + (matched_idf / total_idf);
+    }
+    let final_score = bm25_raw * effective_weight * coverage_factor * stale_factor * superseded_factor * decay_factor;
 
     return ExplainScore {
         bm25_raw: bm25_raw,
@@ -332,6 +351,7 @@ now_ts: i64
         role_factor: role_factor,
         tool_len_factor: tool_len_factor,
         effective_weight: effective_weight,
+        coverage_factor: coverage_factor,
         stale: idx.docs[doc_index].stale,
         stale_factor: stale_factor,
         superseded: superseded,
@@ -377,6 +397,7 @@ pub fn explain_empty_score() -> ExplainScore {
         role_factor: 1.0,
         tool_len_factor: 1.0,
         effective_weight: 1.0,
+        coverage_factor: 1.0,
         stale: false,
         stale_factor: 1.0,
         superseded: false,
@@ -527,6 +548,7 @@ fn copy_explain_score_with_terms(score: &ExplainScore, matched: Vec[ExplainTerm]
         role_factor: score.role_factor,
         tool_len_factor: score.tool_len_factor,
         effective_weight: score.effective_weight,
+        coverage_factor: score.coverage_factor,
         stale: score.stale,
         stale_factor: score.stale_factor,
         superseded: score.superseded,

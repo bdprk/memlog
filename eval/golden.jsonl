@@ -15,7 +15,36 @@
 {"id":"g_iso_002","category":"多项目隔离","query":"搜索索引方案 BM25 index_search","project_root":"/repo/memlog","expected_ids":["evt_code_002","evt_code_003","evt_cn_003"],"forbidden_ids":["evt_atlas_002","evt_atlas_003","evt_atlas_005"]}
 {"id":"g_iso_003","category":"多项目隔离","query":"Atlas TypeScript Postgres 分词器","project_root":"/repo/atlas","expected_ids":["evt_atlas_001","evt_atlas_002","evt_atlas_003"],"forbidden_ids":["evt_cn_002","evt_cn_005","evt_code_004"]}
 {"id":"g_iso_004","category":"多项目隔离","query":"memlog AE 分词器 tokenizer.ae","project_root":"/repo/memlog","expected_ids":["evt_code_004","evt_cn_005","evt_code_005"],"forbidden_ids":["evt_atlas_003","evt_atlas_005"]}
-
 {"id":"g_sup_001","category":"决策取代","query":"队列同步 轮询 事件驱动","project_root":"/repo/memlog","expected_ids":["evt_sup_002"],"forbidden_ids":[]}
 {"id":"g_ret_001","category":"记忆撤回","query":"生产环境 TLS 证书校验","project_root":"/repo/memlog","expected_ids":["evt_ret_003"],"forbidden_ids":["evt_ret_001"]}
 {"id":"g_code_005","category":"代码标识符","query":"http response parse","project_root":"/repo/memlog","expected_ids":["evt_code_005"],"forbidden_ids":[]}
+{"id":"g_noise_001","category":"工具输出噪声","query":"UTC 时间戳 时区 展示 Intl.DateTimeFormat","project_root":"/repo/memlog","expected_ids":["evt_noise_tz_dec"],"forbidden_ids":["evt_atlas_001"]}
+{"id":"g_noise_002","category":"工具输出噪声","query":"跨时区 时间 不一致 格式化字符串","project_root":"/repo/memlog","expected_ids":["evt_noise_tz_user","evt_noise_tz_dec"],"forbidden_ids":["evt_noise_docker_dec"]}
+{"id":"g_noise_003","category":"工具输出噪声","query":"缓冲区 批量 flush 512 RSS","project_root":"/repo/memlog","expected_ids":["evt_noise_oom_dec","evt_noise_oom_reply"],"forbidden_ids":["evt_atlas_002"]}
+{"id":"g_noise_004","category":"工具输出噪声","query":"pg_isready 健康检查 start_period service_healthy","project_root":"/repo/atlas","expected_ids":["evt_noise_docker_dec","evt_noise_docker_reply"],"forbidden_ids":["evt_stale_003"]}
+{"id":"g_noise_005","category":"工具输出噪声","query":"gzip 压缩阈值 2048 Content-Type","project_root":"/repo/memlog","expected_ids":["evt_noise_gzip_dec"],"forbidden_ids":["evt_noise_docker_dec"]}
+{"id":"g_chain_001","category":"决策链演进","query":"Postgres 连接池 MaxConns PgBouncer transaction 最终","project_root":"/repo/atlas","expected_ids":["evt_chain_pool_c"],"forbidden_ids":["evt_cn_003"]}
+{"id":"g_chain_002","category":"决策链演进","query":"PgBouncer prepared statement statement_cache_capacity","project_root":"/repo/atlas","expected_ids":["evt_chain_pool_note"],"forbidden_ids":[]}
+{"id":"g_chain_003","category":"决策链演进","query":"缓存 Redis Sentinel micro-LRU CacheAsideLoader 定稿","project_root":"/repo/memlog","expected_ids":["evt_chain_cache_c"],"forbidden_ids":["evt_atlas_001"]}
+{"id":"g_chain_004","category":"决策链演进","query":"refresh token HttpOnly Secure SameSite Strict 轮换 重放检测","project_root":"/repo/atlas","expected_ids":["evt_chain_auth_c"],"forbidden_ids":[]}
+{"id":"g_chain_005","category":"决策链演进","query":"登录令牌 localStorage 迁移 Cookie","project_root":"/repo/atlas","expected_ids":["evt_chain_auth_c","evt_chain_auth_b"],"forbidden_ids":["evt_chain_pool_c"]}
+{"id":"g_chain_006","category":"决策链演进","query":"会话元数据缓存 key 前缀 sess:meta:","project_root":"/repo/memlog","expected_ids":["evt_chain_cache_b"],"forbidden_ids":[]}
+{"id":"g_chain_007","category":"决策链演进","query":"PgBouncer statement_cache_capacity 事务池化","project_root":"/repo/atlas","expected_ids":["evt_chain_pool_note"],"forbidden_ids":[]}
+{"id":"g_wt_001","category":"路径与工作树","query":"交叉编译 x86_64-pc-windows-msvc debug symbols","project_root":"D:\\repo\\memlog\\","expected_ids":["evt_wt_build_dec"],"forbidden_ids":["evt_wt_atlas_deploy"]}
+{"id":"g_wt_002","category":"路径与工作树","query":"LNK1181 msvcprt.lib target override","project_root":"D:/repo/memlog/./","expected_ids":["evt_wt_build_tool"],"forbidden_ids":[]}
+{"id":"g_wt_003","category":"路径与工作树","query":"cargo clippy -D warnings rustfmt CI","project_root":"D:\\repo\\memlog","expected_ids":["evt_wt_lint_reply"],"forbidden_ids":[]}
+{"id":"g_wt_004","category":"路径与工作树","query":"t.TempDir 随机空闲端口 集成测试","project_root":"D:/repo/memlog/sub/../","expected_ids":["evt_wt_flaky_test"],"forbidden_ids":[]}
+{"id":"g_wt_005","category":"路径与工作树","query":"file_watch_debounce_ms worktree 原型","project_root":"D:/worktrees/memlog-cache-branch/","expected_ids":["evt_wt_cache_branch"],"forbidden_ids":["evt_wt_build_dec"]}
+{"id":"g_wt_006","category":"路径与工作树","query":"Kubernetes canary 20% Prometheus 自动回滚","project_root":"D:\\repo\\atlas\\","expected_ids":["evt_wt_atlas_deploy"],"forbidden_ids":["evt_wt_build_dec"]}
+{"id":"g_wt_007","category":"路径与工作树","query":"readinessProbe /ping /healthz 回滚原因","project_root":"D:/repo/atlas/","expected_ids":["evt_wt_atlas_rollback","evt_wt_atlas_deploy"],"forbidden_ids":[]}
+{"id":"g_wt_008","category":"路径与工作树","query":"events.jsonl.lock 排他文件锁 主仓库 project_root","project_root":"D:\\repo\\memlog","expected_ids":["evt_wt_memlog_lock"],"forbidden_ids":["evt_wt_cache_branch"]}
+{"id":"g_mix_001","category":"中英混排符号","query":"AbortController signal useEffect cleanup abort 取消请求","project_root":"/repo/atlas","expected_ids":["evt_mix_abort_002"],"forbidden_ids":["evt_mix_jwt_001"]}
+{"id":"g_mix_002","category":"中英混排符号","query":"组件卸载 fetch 取消 setState","project_root":"/repo/atlas","expected_ids":["evt_mix_abort_001","evt_mix_abort_002"],"forbidden_ids":[]}
+{"id":"g_mix_003","category":"中英混排符号","query":"useMemo useCallback 渲染 卡顿","project_root":"/repo/atlas","expected_ids":["evt_mix_memo_001"],"forbidden_ids":["evt_cn_003"]}
+{"id":"g_mix_004","category":"中英混排符号","query":"serde_json from_str serde_path_to_error 字段路径","project_root":"/repo/memlog","expected_ids":["evt_mix_serde_001"],"forbidden_ids":[]}
+{"id":"g_mix_005","category":"中英混排符号","query":"ON CONFLICT EXCLUDED 幂等 order_id","project_root":"/repo/atlas","expected_ids":["evt_mix_upsert_001"],"forbidden_ids":[]}
+{"id":"g_mix_006","category":"中英混排符号","query":"JWT HS256 Ed25519 JWKS jwks.json 签名算法","project_root":"/repo/atlas","expected_ids":["evt_mix_jwt_001"],"forbidden_ids":[]}
+{"id":"g_mix_007","category":"中英混排符号","query":"debounce throttle useDebouncedValue 防抖 节流","project_root":"/repo/atlas","expected_ids":["evt_mix_debounce_001"],"forbidden_ids":[]}
+{"id":"g_mix_008","category":"中英混排符号","query":"PRAGMA synchronous NORMAL journal_mode WAL checkpoint","project_root":"/repo/memlog","expected_ids":["evt_mix_wal_001"],"forbidden_ids":[]}
+{"id":"g_mix_009","category":"中英混排符号","query":"Intl.NumberFormat CNY 千分位 人民币","project_root":"/repo/atlas","expected_ids":["evt_mix_intl_001"],"forbidden_ids":[]}
+{"id":"g_mix_010","category":"中英混排符号","query":"bounded_channel 背压 Worker 线程池 IPC","project_root":"/repo/memlog","expected_ids":["evt_mix_worker_001"],"forbidden_ids":[]}

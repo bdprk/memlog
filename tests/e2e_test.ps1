@@ -652,11 +652,11 @@ try {
         $evalOutFile = Join-Path $script:TempRoot 'eval_report.json'
         $r = Invoke-Memlog -Arguments @('eval', '--json', '--save-baseline', $baselineFile, '--out', $evalOutFile) -DataDir (Join-Path $script:TempRoot 'eval_data')
         $evJson = ConvertFrom-MemlogJson $r.StdOut 'eval --json --save-baseline --out'
-        Assert-True ($evJson.total_cases -eq 20 -and @($evJson.cases).Count -eq 20) 'eval --json reports all golden cases as clean JSON'
+        Assert-True ($evJson.total_cases -ge 40 -and @($evJson.cases).Count -eq $evJson.total_cases) 'eval --json reports all golden cases (>=40) as clean JSON'
         Assert-True ($evJson.PSObject.Properties.Name -contains 'forbidden_cases') 'eval JSON includes forbidden_cases'
         Assert-True (Test-Path -LiteralPath $evalOutFile) 'eval --out writes report file'
         $outJson = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($evalOutFile)) 'eval --out content'
-        Assert-True ($outJson.total_cases -eq 20) 'eval --out content matches report'
+        Assert-True ($outJson.total_cases -eq $evJson.total_cases) 'eval --out content matches report'
         $baseJson = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText($baselineFile)) 'saved baseline'
         foreach ($k in @('recall_at_5', 'recall_at_10', 'mrr', 'ndcg_at_10', 'stale_accuracy', 'forbidden_cases')) {
             Assert-True ($baseJson.PSObject.Properties.Name -contains $k) "saved baseline includes $k"
@@ -812,6 +812,122 @@ try {
     $rBadText = Invoke-Memlog -Arguments @('doctor', '--deep') -DataDir $DeepData -AllowFailure
     Assert-True ($rBadText.ExitCode -eq 1 -and $rBadText.StdOut.Contains('invalid_json') -and $rBadText.StdOut.Contains('memlog sleep')) 'doctor --deep text mode reports issues and repair commands with exit 1'
     $null = $evA
+
+    # 15. record --supersedes, retract --event, explain --event superseded/retracted, read-only diagnostics
+    $script:StepCount++
+    $SupData = Join-Path $script:TempRoot 'sup_ret_cli_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $SupData
+    $l2SupPath = Join-Path $SupData 'l2\events.jsonl'
+
+    $l2B0 = Get-L2Snapshot $SupData
+    $r = Invoke-Memlog -Arguments @('record', '--content', 'chainSupTarget quasarPoolSize initial pool size 10 decision', '--project-root', $RepoA, '--session', 'sup_s1', '--touched-files', 'src/pool.rs', '--role', 'decision') -DataDir $SupData
+    $evtSupA = $r.StdOut.Trim()
+    Assert-L2AppendOnly $l2B0 (Get-L2Snapshot $SupData) 'after supersede base record A'
+
+    $l2B1 = Get-L2Snapshot $SupData
+    $r = Invoke-Memlog -Arguments @('record', '--content', 'chainSupTarget quasarPoolSize upgraded pool size 32 decision', '--project-root', $RepoA, '--session', 'sup_s1', '--touched-files', 'src/pool.rs', '--role', 'decision', '--supersedes', $evtSupA) -DataDir $SupData
+    $evtSupB = $r.StdOut.Trim()
+    $l2AfterB = Get-L2Snapshot $SupData
+    Assert-L2AppendOnly $l2B1 $l2AfterB 'after record --supersedes B'
+    $supLines = @($l2AfterB.Trim() -split "`n")
+    $lastSupEv = ($supLines[$supLines.Count - 1]) | ConvertFrom-Json
+    Assert-True ($lastSupEv.tool_name -eq "supersedes:$evtSupA" -and $lastSupEv.id -eq $evtSupB) 'record --supersedes persists supersedes:<id> marker in L2'
+
+    $r = Invoke-Memlog -Arguments @('search', 'chainSupTarget', '--project-root', $RepoA, '--json') -DataDir $SupData
+    $hitsSup = @(ConvertFrom-MemlogJson $r.StdOut 'search superseded pair')
+    $posA = -1; $posB = -1
+    for ($k = 0; $k -lt $hitsSup.Count; $k++) {
+        if ($hitsSup[$k].event_id -eq $evtSupA -and $posA -lt 0) { $posA = $k }
+        if ($hitsSup[$k].event_id -eq $evtSupB -and $posB -lt 0) { $posB = $k }
+    }
+    Assert-True ($posA -ge 0 -and $posB -ge 0 -and $posB -lt $posA) 'superseding decision ranks ahead of superseded event without hiding it'
+
+    $r = Invoke-Memlog -Arguments @('explain', 'chainSupTarget', '--event', $evtSupA, '--json') -DataDir $SupData
+    $exSupA = ConvertFrom-MemlogJson $r.StdOut 'explain superseded target A'
+    Assert-True ($exSupA.target.found -eq $true -and $exSupA.target.score.superseded -eq $true) 'explain --event reports superseded=true for superseded event'
+    Assert-True ([Math]::Abs([double]$exSupA.target.score.superseded_factor - 0.2) -lt 1e-9) 'superseded target has superseded_factor=0.2'
+    Assert-True ($exSupA.target.filter_reason -eq '' -and $exSupA.target.rank -ge 2) 'superseded target remains matched with filter_reason empty and demoted rank'
+
+    $r = Invoke-Memlog -Arguments @('record', '--content', 'chainSupTarget quasarPoolSize final pool size 64 with PgBouncer decision', '--project-root', $RepoA, '--session', 'sup_s2', '--touched-files', 'src/pool.rs', '--role', 'decision', '--supersedes', $evtSupB) -DataDir $SupData
+    $evtSupC = $r.StdOut.Trim()
+    $null = Invoke-Memlog -Arguments @('sleep', '--shallow') -DataDir $SupData
+
+    $r = Invoke-Memlog -Arguments @('search', 'chainSupTarget', '--project-root', $RepoA, '--json') -DataDir $SupData
+    $hitsChain = @(ConvertFrom-MemlogJson $r.StdOut 'search chain after shallow sleep')
+    Assert-True ($hitsChain.Count -ge 3 -and $hitsChain[0].event_id -eq $evtSupC) 'after shallow sleep latest decision C ranks #1 in A->B->C chain'
+    foreach ($oldPair in @(@($evtSupA, 'A'), @($evtSupB, 'B'))) {
+        $r = Invoke-Memlog -Arguments @('explain', 'chainSupTarget', '--event', $oldPair[0], '--json') -DataDir $SupData
+        $exOld = ConvertFrom-MemlogJson $r.StdOut "explain superseded $($oldPair[1]) after shallow sleep"
+        Assert-True ($exOld.target.score.superseded -eq $true) "explain after shallow sleep marks chain ancestor $($oldPair[1]) superseded=true"
+    }
+    $r = Invoke-Memlog -Arguments @('explain', 'chainSupTarget', '--event', $evtSupC, '--json') -DataDir $SupData
+    $exCur = ConvertFrom-MemlogJson $r.StdOut 'explain chain head C'
+    Assert-True ($exCur.target.score.superseded -eq $false -and $exCur.target.rank -eq 1) 'explain chain head C has superseded=false and rank=1'
+
+    $l2BeforeRet = Get-L2Snapshot $SupData
+    $r = Invoke-Memlog -Arguments @('retract', '--event', $evtSupC, '--reason', 'retractWrongPoolSize erroneous pool config', '--project-root', $RepoA, '--session', 'sup_s3') -DataDir $SupData
+    $retMarkerId = $r.StdOut.Trim()
+    Assert-True ($retMarkerId.StartsWith('evt_') -and $retMarkerId -ne $evtSupC) 'retract --event returns new marker event id'
+    $l2AfterRet = Get-L2Snapshot $SupData
+    Assert-L2AppendOnly $l2BeforeRet $l2AfterRet 'after retract --event'
+    $retLines = @($l2AfterRet.Trim() -split "`n")
+    $retLineObj = ($retLines[$retLines.Count - 1]) | ConvertFrom-Json
+    Assert-True ($retLineObj.id -eq $retMarkerId -and $retLineObj.tool_name -eq "retract:$evtSupC" -and $retLineObj.content -eq 'retractWrongPoolSize erroneous pool config') 'retract marker JSON fields persisted accurately'
+
+    $r = Invoke-Memlog -Arguments @('search', 'chainSupTarget', '--project-root', $RepoA, '--json') -DataDir $SupData
+    $hitsAfterRet = @(ConvertFrom-MemlogJson $r.StdOut 'search after retract')
+    Assert-True (@($hitsAfterRet | Where-Object { $_.event_id -eq $evtSupC }).Count -eq 0) 'search excludes retracted event C'
+    $r = Invoke-Memlog -Arguments @('search', 'retractWrongPoolSize', '--project-root', $RepoA, '--json') -DataDir $SupData
+    $hitsMarkerSearch = @(ConvertFrom-MemlogJson $r.StdOut 'search retract marker text')
+    Assert-True (@($hitsMarkerSearch | Where-Object { $_.event_id -eq $retMarkerId }).Count -eq 0) 'retract marker itself is not indexed as a retrievable document'
+
+    $r = Invoke-Memlog -Arguments @('explain', 'chainSupTarget', '--event', $evtSupC, '--json') -DataDir $SupData
+    $exRet = ConvertFrom-MemlogJson $r.StdOut 'explain --event retracted target'
+    Assert-True ($exRet.target.found -eq $true -and $exRet.target.filter_reason -eq 'retracted') 'explain --event reports target filter_reason=retracted'
+    Assert-True ($exRet.filter_reason -eq 'retracted') 'explain top-level filter_reason is retracted'
+    Assert-True (@($exRet.docs | Where-Object { $_.event_id -eq $evtSupC }).Count -eq 0) 'explain docs excludes retracted event C'
+
+    $watchFiles = @('l2\events.jsonl', 'l1\index.dat', 'l2\offsets.json', 'l0\global.md')
+    $hashBeforeDiag = @{}
+    foreach ($wf in $watchFiles) { $hashBeforeDiag[$wf] = Get-Sha256OfFile (Join-Path $SupData $wf) }
+    $null = Invoke-Memlog -Arguments @('explain', 'chainSupTarget', '--event', $evtSupC, '--json') -DataDir $SupData
+    $null = Invoke-Memlog -Arguments @('status', '--json') -DataDir $SupData
+    $null = Invoke-Memlog -Arguments @('doctor', '--json') -DataDir $SupData
+    $null = Invoke-Memlog -Arguments @('doctor', '--deep', '--json') -DataDir $SupData -AllowFailure
+    $diagExportDir = Join-Path $script:TempRoot 'sup_diag_export'
+    $null = Invoke-Memlog -Arguments @('export', '--format', 'okf', '--out', $diagExportDir) -DataDir $SupData
+    foreach ($wf in $watchFiles) {
+        Assert-True ((Get-Sha256OfFile (Join-Path $SupData $wf)) -eq $hashBeforeDiag[$wf]) "read-only diagnostics do not modify $wf"
+    }
+
+    # 16. Real git worktree path normalization across record / search / explain / MCP-compatible boundaries
+    $script:StepCount++
+    $WtMain = Join-Path $script:TempRoot 'wt_main_repo'
+    $null = New-Item -ItemType Directory -Path $WtMain -Force
+    $null = Invoke-NativeCapture 'git' @('init') $WtMain
+    $null = Invoke-NativeCapture 'git' @('config', 'user.email', 'e2e@example.local') $WtMain
+    $null = Invoke-NativeCapture 'git' @('config', 'user.name', 'E2E Tester') $WtMain
+    Write-Utf8NoBom (Join-Path $WtMain 'README.md') "worktree main repo`n"
+    $null = Invoke-NativeCapture 'git' @('add', 'README.md') $WtMain
+    $null = Invoke-NativeCapture 'git' @('commit', '-m', 'init') $WtMain
+    $WtPath = Join-Path $script:TempRoot 'wt_linked_dir'
+    $wtAdd = Invoke-NativeCapture 'git' @('-C', $WtMain, 'worktree', 'add', '-b', 'feature/wt-mem', $WtPath) $script:TempRoot
+    Assert-True ($wtAdd.ExitCode -eq 0) "git worktree add succeeds: $($wtAdd.StdErr)"
+
+    $r = Invoke-Memlog -Arguments @('record', '--content', 'wtBridgeUniqueSignal cross worktree shared decision', '--project-root', $WtPath, '--session', 'wt_sess_1', '--role', 'decision') -DataDir $SupData
+    $wtEvtId = $r.StdOut.Trim()
+    $wtL2Lines = @((Get-L2Snapshot $SupData) -split "`n" | Where-Object { $_.Trim().Length -gt 0 })
+    $wtStored = $wtL2Lines[$wtL2Lines.Count - 1] | ConvertFrom-Json
+    Assert-True ($wtStored.id -eq $wtEvtId -and $wtStored.project_root -notmatch 'wt_linked_dir') 'record from linked git worktree resolves project_root to main repo root'
+
+    foreach ($prArg in @($WtMain, $WtPath)) {
+        $r = Invoke-Memlog -Arguments @('search', 'wtBridgeUniqueSignal', '--project-root', $prArg, '--json') -DataDir $SupData
+        $wHits = @(ConvertFrom-MemlogJson $r.StdOut "search worktree project-root $prArg")
+        Assert-True (@($wHits | Where-Object { $_.event_id -eq $wtEvtId }).Count -ge 1) "search --project-root finds cross-worktree event when given $prArg"
+        $r = Invoke-Memlog -Arguments @('explain', 'wtBridgeUniqueSignal', '--project-root', $prArg, '--json') -DataDir $SupData
+        $wEx = ConvertFrom-MemlogJson $r.StdOut "explain worktree project-root $prArg"
+        Assert-True (@($wEx.docs | Where-Object { $_.event_id -eq $wtEvtId }).Count -ge 1) "explain --project-root finds cross-worktree event when given $prArg"
+    }
 
     Write-Host ""
     Write-Host "============================================================"

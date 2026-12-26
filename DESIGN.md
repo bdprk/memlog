@@ -27,10 +27,15 @@
 - 主索引：`<data_dir>/l1/index.dat`
 - 睡眠状态：`<data_dir>/l1/sleep_state.json`
 - 睡眠锁：`<data_dir>/l1/sleep.lock` 与进程级 `sleep.lock.guard`
-- 检索信号：中英与代码混合分词、BM25、时间衰减、Git `stale` 降权。
+- 检索信号：中英与代码混合分词（下划线 `snake_case` 标识符作为完整原子词项保留）、BM25、idf 加权查询覆盖率、完整标识符加权、时间衰减、Git `stale` 降权。
 - `IndexedDoc` 记录只读元字段 `role`、`raw_weight`、`content_len`，用于从单一评分核 `explain_score_doc` 同时输出 `index_search` 命中分数与 `index_explain` 逐项拆解，保证评分公式单一真源。
-- 评分公式：`bm25_raw * (raw_weight * role_factor * tool_len_factor) * stale_factor * superseded_factor * decay_factor`，其中 `stale_factor = 0.45`（stale 时）或 `1.0`，`superseded_factor = 0.20`（被取代决策）或 `1.0`，`decay_factor = 1/(1 + age_days * 0.005)`；CJK 2-gram/3-gram 词项分别采用 `0.45`/`0.25` 权重平衡重叠 n-gram 膨胀；已撤回事件（`retract`）在索引过滤阶段直接排除。
-- L1 预分词缓存按 L2/L1 文件字节数校验有效性，避免重复分词；L2 追加写入通过 `events.jsonl.lock` 排他锁保证并发安全。
+- 评分公式：`bm25_raw * effective_weight * coverage_factor * stale_factor * superseded_factor * decay_factor`：
+  - `effective_weight = prior_weight_factor(raw_weight) * role_factor * tool_len_factor`，其中 `prior_weight_factor(w) = 1 + (w - 1) * 0.5`（缓和人工权重先验，避免 1.5 倍决策先验压过精确多词项匹配），`role_factor` 为 decision `1.04` / user `1.03` / 其他 `1.0`，长工具输出 `tool_len_factor` 介于 `0.60` 与 `1.0`；
+  - `coverage_factor = 1 + matched_idf / total_idf`（查询去重词项的 idf 加权命中覆盖率加成，`explain` 逐项展示）；
+  - 词项权重：完整 snake_case 标识符（含 `_`）采用 `2.5` 精确标识符权重，普通 ASCII 词项为 `1.0`，CJK 2-gram/3-gram 分别为 `0.45`/`0.25` 平衡重叠 n-gram 膨胀；
+  - `stale_factor = 0.45`（stale 时）或 `1.0`，`superseded_factor = 0.20`（被取代决策，支持 A→B→C 链式标记）或 `1.0`，`decay_factor = 1/(1 + age_days * 0.005)`；已撤回事件（`retract`）在索引过滤阶段直接排除。
+- `project_root` 在 `record`（CLI 与 MCP）、`search`、`explain` 与 `eval` 加载/查询边界统一走 `normalize_project_root`：斜杠/反斜杠、`.`/`..`、尾斜杠归一化，真实存在的 Git worktree 目录解析到主仓库根。
+- L1 预分词缓存（`l1/index_cache.jsonl`，版本 `2`）按 L2/L1 文件字节数校验有效性，避免重复分词；L2 追加写入通过 `events.jsonl.lock` 排他锁保证并发安全。
 
 ### L2：原始事件流
 
@@ -117,8 +122,8 @@ CLI 与 MCP 只执行读取、检索或向 L2 追加事件；不会隐式重建�
 
 `memlog explain QUERY [--query TEXT] [--project-root DIR] [--file-filter PATH] [--event ID] [--limit 5] [--now TS] [--json]` 复用 `index_explain` 与 `src/explain.ae` 的 JSON/文本渲染：
 
-- 返回 `query_tokens`、语料统计（`total_docs`/`candidate_docs`/`matched_docs`/`avgdl`）、Top-K 文档的逐项评分拆解、每个命中词项的 `tf`/`df`/`idf`/`bm25_contrib` 与未命中词项。
-- 指定 `--event ID` 时即使被项目/文件过滤或零词项命中，也独立计算目标分数拆解并给出 `filter_reason`（`project_root_mismatch` / `file_filter_mismatch` / `zero_term_match` / `event_not_found`），用于快速定位“为什么搜不到”。
+- 返回 `query_tokens`、语料统计（`total_docs`/`candidate_docs`/`matched_docs`/`avgdl`）、Top-K 文档的逐项评分拆解（含 `coverage_factor`、`superseded`、`superseded_factor`）、每个命中词项的 `tf`/`df`/`idf`/`bm25_contrib` 与未命中词项。
+- 指定 `--event ID` 时即使被项目/文件过滤、已撤回或零词项命中，也独立计算目标分数拆解并给出 `filter_reason`（`retracted` / `project_root_mismatch` / `file_filter_mismatch` / `zero_term_match` / `event_not_found`），用于快速定位“为什么搜不到”。
 - `--now` 缺省为 `now_seconds()`；`search` 也支持可选 `--now TS`，便于在同一时间点核对两者分数完全一致。
 
 ### 评测归因与基线门禁
@@ -197,7 +202,9 @@ src/
 pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 ```
 
-端到端测试不使用 Mock，真实调用 `memlog.exe`，覆盖 `init`、`record`、三类日志采集与增量续传、`search`、`explain`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
+端到端测试不使用 Mock，真实调用 `memlog.exe`（16 组场景、361 条断言），覆盖 `init`、`record`（含 `--supersedes` 与 A→B→C 链）、`retract --event`、`explain --event`（`superseded=true`、`filter_reason="retracted"`）、诊断只读哈希校验、真实 `git worktree` 跨路径归一化、三类日志采集与增量续传、`search`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
+
+离线金标 `eval/golden.jsonl` 共 50 条用例（事件库 `eval/sessions/sample_cn_code.jsonl` 68 条事件），在原有中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离之外新增：长上下文工具输出噪声（5 条）、A→B→C 多轮决策链（7 条）、跨 worktree/路径归一化（8 条）、中英混排代码符号（10 条）。当前基线指标：`recall@5=0.9933`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9910`、`stale_acc=1.0`、`forbidden_cases=0`。
 
 ## 10. AE 1.0.2 实现约束
 

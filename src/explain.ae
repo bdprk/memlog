@@ -2,6 +2,7 @@
 
 use "./types.ae";
 use "./store.ae";
+use "./ingest.ae";
 use "./index.ae";
 use "./mcp.ae";
 use "../../ae/ae/std/std/fs.ae";
@@ -52,22 +53,24 @@ fn explain_score_json(score: &ExplainScore) -> string {
         push(terms, explain_term_json(&score.matched_terms[i]));
         i += 1;
     }
-    return "{"
+    var out = "{"
         + json_quote("bm25_raw") + ":" + explain_f64(score.bm25_raw)
         + "," + json_quote("raw_weight") + ":" + explain_f64(score.raw_weight)
         + "," + json_quote("role_factor") + ":" + explain_f64(score.role_factor)
         + "," + json_quote("tool_len_factor") + ":" + explain_f64(score.tool_len_factor)
-        + "," + json_quote("effective_weight") + ":" + explain_f64(score.effective_weight)
+        + "," + json_quote("effective_weight") + ":" + explain_f64(score.effective_weight);
+    out += "," + json_quote("coverage_factor") + ":" + explain_f64(score.coverage_factor)
         + "," + json_quote("stale") + ":" + explain_bool(score.stale)
         + "," + json_quote("stale_factor") + ":" + explain_f64(score.stale_factor)
         + "," + json_quote("superseded") + ":" + explain_bool(score.superseded)
-        + "," + json_quote("superseded_factor") + ":" + explain_f64(score.superseded_factor)
-        + "," + json_quote("age_days") + ":" + explain_f64(score.age_days)
+        + "," + json_quote("superseded_factor") + ":" + explain_f64(score.superseded_factor);
+    out += "," + json_quote("age_days") + ":" + explain_f64(score.age_days)
         + "," + json_quote("decay_factor") + ":" + explain_f64(score.decay_factor)
         + "," + json_quote("final_score") + ":" + explain_f64(score.final_score)
         + "," + json_quote("matched_terms") + ":[" + join(terms, ",") + "]"
         + "," + json_quote("unmatched_terms") + ":" + explain_string_array(&score.unmatched_terms)
         + "}";
+    return out;
 }
 
 fn explain_doc_json(doc: &ExplainDoc) -> string {
@@ -84,20 +87,22 @@ fn explain_doc_json(doc: &ExplainDoc) -> string {
 }
 
 fn explain_flat_score_fields(score: &ExplainScore) -> string {
-    return "," + json_quote("bm25_raw") + ":" + explain_f64(score.bm25_raw)
+    var out = "," + json_quote("bm25_raw") + ":" + explain_f64(score.bm25_raw)
         + "," + json_quote("raw_weight") + ":" + explain_f64(score.raw_weight)
         + "," + json_quote("role_factor") + ":" + explain_f64(score.role_factor)
         + "," + json_quote("tool_len_factor") + ":" + explain_f64(score.tool_len_factor)
-        + "," + json_quote("effective_weight") + ":" + explain_f64(score.effective_weight)
+        + "," + json_quote("effective_weight") + ":" + explain_f64(score.effective_weight);
+    out += "," + json_quote("coverage_factor") + ":" + explain_f64(score.coverage_factor)
         + "," + json_quote("stale") + ":" + explain_bool(score.stale)
         + "," + json_quote("stale_factor") + ":" + explain_f64(score.stale_factor)
         + "," + json_quote("superseded") + ":" + explain_bool(score.superseded)
-        + "," + json_quote("superseded_factor") + ":" + explain_f64(score.superseded_factor)
-        + "," + json_quote("age_days") + ":" + explain_f64(score.age_days)
+        + "," + json_quote("superseded_factor") + ":" + explain_f64(score.superseded_factor);
+    out += "," + json_quote("age_days") + ":" + explain_f64(score.age_days)
         + "," + json_quote("decay_factor") + ":" + explain_f64(score.decay_factor)
         + "," + json_quote("final_score") + ":" + explain_f64(score.final_score)
         + "," + json_quote("matched_terms") + ":" + explain_matched_terms_json(score)
         + "," + json_quote("unmatched_terms") + ":" + explain_string_array(&score.unmatched_terms);
+    return out;
 }
 
 fn explain_matched_terms_json(score: &ExplainScore) -> string {
@@ -173,6 +178,7 @@ fn explain_score_text(score: &ExplainScore) -> string {
         + " role_factor=" + explain_f64(score.role_factor)
         + " tool_len_factor=" + explain_f64(score.tool_len_factor)
         + " effective_weight=" + explain_f64(score.effective_weight)
+        + " coverage_factor=" + explain_f64(score.coverage_factor)
         + " stale=" + explain_bool(score.stale)
         + " stale_factor=" + explain_f64(score.stale_factor)
         + " superseded=" + explain_bool(score.superseded)
@@ -284,11 +290,7 @@ limit: i64
     let trimmed = trim(project_root);
     var normalized_root = "";
     if len(trimmed) > 0 {
-        let slashed = replace(trimmed, "\\", "/");
-        normalized_root = normalize(slashed);
-        while len(normalized_root) > 1 && ends_with(normalized_root, "/") && !ends_with(normalized_root, ":/") {
-            normalized_root = slice(normalized_root, 0, len(normalized_root) - 1);
-        }
+        normalized_root = normalize_project_root(trimmed);
     }
     return index_explain(&idx, query, normalized_root, file_filter, target_event_id, now_ts, limit);
 }
