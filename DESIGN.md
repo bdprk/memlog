@@ -317,3 +317,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 - **禁止裸 move 借用值**：不得将借用结构体字段或 `Vec[string]` 元素直接传给按值 `string` 参数（AE 生成的 C 会在被调函数内 `ae_str_release` 释放调用方仍持有的字符串，造成 `0xC0000374` 堆损坏）；辅助函数统一使用 `&string` 参数，结构体字面量来自 `vec[i].field` 时显式 `slice(..., 0, len(...))` 深拷贝。
 - 字符串 `+` 拼接与 `join` 会消费参数所有权，复用字符串必须显式复制；不支持括号内的 `if/else` 值表达式与 `&local_string` 显式取址，需使用普通 `if` 赋值与自动借用。
 - 字节截断必须使用 UTF-8 边界安全函数，避免切碎中文与多字节字符。
+
+### Eval 绝对门禁
+
+CI 在基线比较后运行全量 E2E，直接检查真实 CLI 的 JSON 指标。即使更新基线或调整比较容差，仍须满足 recall@5 ≥ 0.96、recall@10 = 1、MRR ≥ 0.97、nDCG@10 ≥ 0.95、stale_accuracy = 1、forbidden_cases = 0。

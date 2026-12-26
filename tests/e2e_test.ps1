@@ -652,6 +652,12 @@ try {
         $evalOutFile = Join-Path $script:TempRoot 'eval_report.json'
         $r = Invoke-Memlog -Arguments @('eval', '--json', '--save-baseline', $baselineFile, '--out', $evalOutFile) -DataDir (Join-Path $script:TempRoot 'eval_data')
         $evJson = ConvertFrom-MemlogJson $r.StdOut 'eval --json --save-baseline --out'
+        Assert-True ($evJson.recall_at_5 -ge 0.96) 'recall@5 >= 0.96'
+        Assert-True ($evJson.recall_at_10 -eq 1.0) 'recall@10 == 1'
+        Assert-True ($evJson.mrr -ge 0.97) 'MRR >= 0.97'
+        Assert-True ($evJson.ndcg_at_10 -ge 0.95) 'nDCG@10 >= 0.95'
+        Assert-True ($evJson.stale_accuracy -eq 1.0) 'stale accuracy == 1'
+        Assert-True ($evJson.forbidden_cases -eq 0) 'zero forbidden cases'
         Assert-True ($evJson.total_cases -ge 40 -and @($evJson.cases).Count -eq $evJson.total_cases) 'eval --json reports all golden cases (>=40) as clean JSON'
         Assert-True ($evJson.PSObject.Properties.Name -contains 'forbidden_cases') 'eval JSON includes forbidden_cases'
         Assert-True (Test-Path -LiteralPath $evalOutFile) 'eval --out writes report file'

@@ -217,3 +217,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 ```
 
 内置金标 `eval/golden.jsonl` 包含 50 条用例（覆盖中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离、长上下文工具噪声、A→B→C 决策链、跨 worktree 路径归一化与中英混排代码符号），当前基线：`recall@5=0.9933`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9910`、`stale_acc=1.0`、`forbidden_cases=0`。
+
+### Eval 绝对门禁
+
+CI 在基线比较后运行全量 E2E，直接检查真实 CLI 的 JSON 指标。即使更新基线或调整比较容差，仍须满足 recall@5 ≥ 0.96、recall@10 = 1、MRR ≥ 0.97、nDCG@10 ≥ 0.95、stale_accuracy = 1、forbidden_cases = 0。
