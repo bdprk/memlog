@@ -22,22 +22,3 @@ pub struct SearchHit {
     snippet: string,
     touched_files: string,
 }
-
-pub struct EvalCase {
-    id: string,
-    category: string,
-    query: string,
-    project_root: string,
-    expected_ids: Vec[string],
-    forbidden_ids: Vec[string],
-}
-
-pub struct EvalReport {
-    total_cases: i64,
-    recall_at_5: f64,
-    recall_at_10: f64,
-    mrr: f64,
-    ndcg_at_10: f64,
-    stale_accuracy: f64,
-    forbidden_cases: i64,
-}

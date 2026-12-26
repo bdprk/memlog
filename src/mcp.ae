@@ -178,72 +178,13 @@ fn mem_doc_bool(doc: &JsonDoc, node: i64, key: &string, fallback: bool) -> bool 
     return json_boolean(doc, field);
 }
 
-pub fn memlog_owned(text: &string) -> string {
-    return mem_owned(text);
-}
-
 // ---------------------------------------------------------------------------
 // Paths, offsets and L0 profile files
 // ---------------------------------------------------------------------------
 
 
-pub fn memlog_global_dir(data_dir: &string) -> string {
-    return child(data_dir, "l0");
-}
-
-pub fn memlog_projects_dir(data_dir: &string) -> string {
-    return child(memlog_global_dir(data_dir), "projects");
-}
-
-pub fn memlog_global_profile_path(data_dir: &string) -> string {
-    return child(memlog_global_dir(data_dir), "global.md");
-}
-
-pub fn memlog_events_path(data_dir: &string) -> string {
-    return child(child(data_dir, "l2"), "events.jsonl");
-}
-
-pub fn memlog_offsets_path(data_dir: &string) -> string {
-    return child(child(data_dir, "l2"), "offsets.json");
-}
-
 pub fn memlog_index_path(data_dir: &string) -> string {
     return child(child(data_dir, "l1"), "index.dat");
-}
-
-fn mem_sanitize_key(text: &string) -> string {
-    var out = "";
-    let raw = bytes(text);
-    var i = 0;
-    while i < len(raw) {
-        let b = raw[i];
-        let keep = (b >= 48 && b <= 57)
-        || (b >= 65 && b <= 90)
-        || (b >= 97 && b <= 122)
-        || b == 95
-        || b == 45;
-        if keep {
-            out += to_string(b as u32 as char);
-        } else {
-            out += "_";
-        }
-        i = i + 1;
-    }
-    if len(out) == 0 {
-        out = "project";
-    }
-    return out;
-}
-
-pub fn memlog_project_key(project_root: &string) -> string {
-    let normalized = normalize(project_root);
-    let base = name(normalized);
-    let stem = mem_sanitize_key(base);
-    return stem + "-" + to_string(fnv1a32(normalized));
-}
-
-pub fn memlog_project_profile_path(data_dir: &string, project_root: &string) -> string {
-    return child(memlog_projects_dir(data_dir), memlog_project_key(project_root) + ".md");
 }
 
 pub fn memlog_profile_get(data_dir: &string, project_root: &string) -> string {
@@ -300,49 +241,6 @@ pub fn memlog_init(data_dir: &string) -> bool {
 // L2 event JSONL codec and append-only store
 // ---------------------------------------------------------------------------
 
-pub fn memlog_event_to_json(ev: &MemEvent) -> string {
-    var parts: Vec[string] = Vec[];
-    push(parts, mem_json_kv_str("id", ev.id));
-    push(parts, mem_json_kv_str("session_id", ev.session_id));
-    push(parts, mem_json_kv_str("project_root", ev.project_root));
-    push(parts, mem_json_kv_i64("timestamp", ev.timestamp));
-    push(parts, mem_json_kv_str("role", ev.role));
-    push(parts, mem_json_kv_str("content", ev.content));
-    push(parts, mem_json_kv_str("tool_name", ev.tool_name));
-    push(parts, mem_json_kv_str("touched_files", ev.touched_files));
-    push(parts, mem_json_kv_f64("weight", ev.weight));
-    return mem_json_object(&parts);
-}
-
-pub fn memlog_event_from_doc(doc: &JsonDoc) -> MemEvent {
-    let ts = mem_doc_i64(doc, doc.root, "timestamp", 0);
-    return MemEvent {
-        id: mem_doc_string(doc, doc.root, "id"),
-        session_id: mem_doc_string(doc, doc.root, "session_id"),
-        project_root: mem_doc_string(doc, doc.root, "project_root"),
-        timestamp: ts,
-        role: mem_doc_string(doc, doc.root, "role"),
-        content: mem_doc_string(doc, doc.root, "content"),
-        tool_name: mem_doc_string(doc, doc.root, "tool_name"),
-        touched_files: mem_doc_string(doc, doc.root, "touched_files"),
-        weight: mem_doc_f64(doc, doc.root, "weight", 1.0),
-    };
-}
-
-fn mem_event_from_store(ev: &Event) -> MemEvent {
-    return MemEvent {
-        id: mem_owned(ev.id),
-        session_id: mem_owned(ev.session_id),
-        project_root: mem_owned(ev.project_root),
-        timestamp: ev.timestamp,
-        role: mem_owned(ev.role),
-        content: mem_owned(ev.content),
-        tool_name: mem_owned(ev.tool_name),
-        touched_files: mem_owned(ev.touched_files),
-        weight: ev.weight,
-    };
-}
-
 fn mem_event_to_store(ev: &MemEvent) -> Event {
     return Event {
         id: mem_owned(ev.id),
@@ -355,22 +253,6 @@ fn mem_event_to_store(ev: &MemEvent) -> Event {
         touched_files: mem_owned(ev.touched_files),
         weight: ev.weight,
     };
-}
-
-pub fn memlog_load_events(data_dir: &string) -> Vec[MemEvent] {
-    var events: Vec[MemEvent] = Vec[];
-    let stored = load_events_from_data_dir(data_dir);
-    var i = 0;
-    while i < len(stored) {
-        push(events, mem_event_from_store(&stored[i]));
-        i = i + 1;
-    }
-    return events;
-}
-
-pub fn memlog_append_event(data_dir: &string, ev: &MemEvent) -> bool {
-    let event = mem_event_to_store(ev);
-    return append_event_to_data_dir(data_dir, &event);
 }
 
 pub fn memlog_record(
@@ -697,16 +579,6 @@ pub fn memlog_hits_json_at(hits: &Vec[MemHit], now_ts: i64) -> string {
 // ---------------------------------------------------------------------------
 // Context window reading (前后 N 轮 with a byte budget)
 // ---------------------------------------------------------------------------
-
-fn mem_format_event(ev: &MemEvent) -> string {
-    var head = "[" + mem_owned(ev.id) + "] " + mem_owned(ev.role);
-    if len(ev.touched_files) > 0 {
-        let with_files = head + " files=" + mem_owned(ev.touched_files);
-        head = with_files;
-    }
-    let line = head + "\n" + mem_owned(ev.content) + "\n";
-    return line;
-}
 
 pub fn memlog_read_context(
 data_dir: &string,

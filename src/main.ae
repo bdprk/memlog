@@ -82,10 +82,6 @@ fn main_owned(text: &string) -> string {
     return slice(text, 0, len(text));
 }
 
-fn main_option(argv: &Vec[string], name: &string, fallback: &string) -> string {
-    return flag_value_or(argv, name, fallback);
-}
-
 fn main_i64_option(argv: &Vec[string], name: &string, fallback: i64) -> i64 {
     let text = flag_value_or(argv, name, "");
     if len(text) == 0 {

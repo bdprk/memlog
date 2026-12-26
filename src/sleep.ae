@@ -42,14 +42,6 @@ pub struct StaleMark {
     files: Vec[FileStaleInfo],
 }
 
-pub struct ShallowSleepReport {
-    event_count: i64,
-    file_count: i64,
-    stale_count: i64,
-    clean_count: i64,
-    marks: Vec[StaleMark],
-}
-
 struct SleepResolvedPath {
     full_path: string,
     git_path: string,
@@ -100,18 +92,6 @@ pub struct DeepSleepReport {
     issues: i64,
     duplicate_rules: Vec[DuplicateRule],
     broken_references: Vec[BrokenReference],
-}
-
-pub struct DeepSleepCursor {
-    cursor: i64,
-    processed_events: i64,
-    skipped_lines: i64,
-    events: Vec[Event],
-}
-
-pub struct DeepSleepResult {
-    report: DeepSleepReport,
-    cursor: DeepSleepCursor,
 }
 
 fn sleep_copy(text: &string) -> string {
@@ -480,14 +460,12 @@ key: &string,
 repo: &string,
 raw_file: &string
 ) -> SleepBaseFile {
-    var i = 0;
-    while i < len(cache.keys) {
-        if cache.keys[i] == key {
-            return sleep_copy_base(&cache.files[i]);
-        }
-        i += 1;
+    match map_get(cache.index_of, key) {
+        IntResult::Ok(pos) => { return sleep_copy_base(&cache.files[pos]); }
+        IntResult::Err(_) => {}
     }
     let probed = sleep_probe_uncached(repo, raw_file);
+    cache.index_of[sleep_copy(key)] = len(cache.keys);
     push(cache.keys, sleep_copy(key));
     push(cache.files, sleep_copy_base(&probed));
     return probed;
@@ -630,27 +608,6 @@ pub fn shallow_sleep(events: &Vec[Event], project_root: &string) -> Vec[StaleMar
     return marks;
 }
 
-pub fn shallow_sleep_report(events: &Vec[Event], project_root: &string) -> ShallowSleepReport {
-    let marks = shallow_sleep(events, project_root);
-    var stale_count = 0;
-    var file_count = 0;
-    var i = 0;
-    while i < len(marks) {
-        if marks[i].stale {
-            stale_count += 1;
-        }
-        file_count += len(marks[i].files);
-        i += 1;
-    }
-    return ShallowSleepReport {
-        event_count: len(events),
-        file_count: file_count,
-        stale_count: stale_count,
-        clean_count: len(events) - stale_count,
-        marks: marks,
-    };
-}
-
 // Fast stale flag computation without per-event StaleMark/FileStaleInfo allocations.
 // Returns parallel Vec[i64] of 0/1 stale flags matching shallow_sleep exactly.
 struct SleepTextCache {
@@ -732,127 +689,6 @@ pub fn sleep_stale_flags_fast(events: &Vec[Event], project_root: &string) -> Vec
         ei += 1;
     }
     return flags;
-}
-
-pub fn shallow_sleep_run(events: &Vec[Event], project_root: &string) -> ShallowSleepReport {
-    return shallow_sleep_report(events, project_root);
-}
-
-pub fn stale_mark_table(marks: &Vec[StaleMark]) -> Map[string, i64] {
-    var table: Map[string, i64] = map_new();
-    var i = 0;
-    while i < len(marks) {
-        if marks[i].stale {
-            table[marks[i].event_id] = 1;
-        } else {
-            table[marks[i].event_id] = 0;
-        }
-        i += 1;
-    }
-    return table;
-}
-
-pub fn stale_mark_lookup(table: &Map[string, i64], event_id: &string) -> bool {
-    match map_get(table, event_id) {
-        IntResult::Ok(value) => { return value != 0; }
-        IntResult::Err(_) => { return false; }
-    }
-    return false;
-}
-
-fn sleep_hex_digit(value: i64) -> string {
-    return slice("0123456789abcdef", value, value + 1);
-}
-
-fn sleep_json_escape(text: &string) -> string {
-    let raw = bytes(text);
-    let n = len(raw);
-    var out = "";
-    var i = 0;
-    while i < n {
-        let b = raw[i];
-        if b == 34 {
-            out += "\\\"";
-            i += 1;
-        } else if b == 92 {
-            out += "\\\\";
-            i += 1;
-        } else if b == 10 {
-            out += "\\n";
-            i += 1;
-        } else if b == 13 {
-            out += "\\r";
-            i += 1;
-        } else if b == 9 {
-            out += "\\t";
-            i += 1;
-        } else if b < 32 {
-            out += "\\u00" + sleep_hex_digit((b >> 4) &15) + sleep_hex_digit(b &15);
-            i += 1;
-        } else if b < 127 {
-            out += to_string(b as u32 as char);
-            i += 1;
-        } else {
-            let end = utf8_next_boundary(&raw, i);
-            out += slice(text, i, end);
-            i = end;
-        }
-    }
-    return out;
-}
-
-fn sleep_json_quote(text: &string) -> string {
-    return "\"" + sleep_json_escape(text) + "\"";
-}
-
-fn sleep_json_bool(value: bool) -> string {
-    if value {
-        return "true";
-    }
-    return "false";
-}
-
-pub fn stale_marks_to_json(marks: &Vec[StaleMark]) -> string {
-    var out = "[";
-    var i = 0;
-    while i < len(marks) {
-        if i > 0 {
-            out += ",";
-        }
-        var item = "{\"event_id\":" + sleep_json_quote(marks[i].event_id)
-        + ",\"session_id\":" + sleep_json_quote(marks[i].session_id)
-        + ",\"project_root\":" + sleep_json_quote(marks[i].project_root)
-        + ",\"stale\":" + sleep_json_bool(marks[i].stale)
-        + ",\"changed_at\":" + to_string(marks[i].changed_at)
-        + ",\"reason\":" + sleep_json_quote(marks[i].reason)
-        + ",\"files\":[";
-        var fi = 0;
-        while fi < len(marks[i].files) {
-            if fi > 0 {
-                item += ",";
-            }
-            item += "{\"file\":" + sleep_json_quote(marks[i].files[fi].file)
-            + ",\"full_path\":" + sleep_json_quote(marks[i].files[fi].full_path)
-            + ",\"exists\":" + sleep_json_bool(marks[i].files[fi].exists)
-            + ",\"status\":" + sleep_json_quote(marks[i].files[fi].status)
-            + ",\"changed_at\":" + to_string(marks[i].files[fi].changed_at)
-            + ",\"commit_time\":" + to_string(marks[i].files[fi].commit_time)
-            + ",\"mtime\":" + to_string(marks[i].files[fi].mtime)
-            + ",\"stale\":" + sleep_json_bool(marks[i].files[fi].stale)
-            + ",\"reason\":" + sleep_json_quote(marks[i].files[fi].reason)
-            + "}";
-            fi += 1;
-        }
-        item += "]}";
-        out += item;
-        i += 1;
-    }
-    out += "]";
-    return out;
-}
-
-pub fn stale_marks_json(marks: &Vec[StaleMark]) -> string {
-    return stale_marks_to_json(marks);
 }
 
 fn sleep_strip_blockquote(line: &string) -> string {
@@ -1266,127 +1102,6 @@ fn sleep_deep_check(markdown: &string, project_root: &string, source: &string) -
     };
 }
 
-fn sleep_merge_duplicate(target: &mut DeepSleepReport, item: &DuplicateRule) -> () {
-    push(target.duplicate_rules, DuplicateRule {
-        source: sleep_copy(item.source),
-        rule: sleep_copy(item.rule),
-        first_line: item.first_line,
-        line: item.line,
-        last_line: item.last_line,
-        count: item.count,
-    });
-}
-
-fn sleep_merge_broken(target: &mut DeepSleepReport, item: &BrokenReference) -> () {
-    push(target.broken_references, BrokenReference {
-        source: sleep_copy(item.source),
-        line: item.line,
-        reference: sleep_copy(item.reference),
-        resolved_path: sleep_copy(item.resolved_path),
-        reason: sleep_copy(item.reason),
-    });
-}
-
-fn sleep_merge_deep(target: &mut DeepSleepReport, part: &DeepSleepReport) -> () {
-    target.checked_lines += part.checked_lines;
-    target.files_checked += part.files_checked;
-    var di = 0;
-    while di < len(part.duplicate_rules) {
-        sleep_merge_duplicate(target, &part.duplicate_rules[di]);
-        di += 1;
-    }
-    var bi = 0;
-    while bi < len(part.broken_references) {
-        sleep_merge_broken(target, &part.broken_references[bi]);
-        bi += 1;
-    }
-    var duplicate_extra = 0;
-    var i = 0;
-    while i < len(target.duplicate_rules) {
-        duplicate_extra += target.duplicate_rules[i].count - 1;
-        i += 1;
-    }
-    target.duplicate_count = len(target.duplicate_rules);
-    target.duplicate_line_count = duplicate_extra;
-    target.broken_reference_count = len(target.broken_references);
-    target.issues = duplicate_extra + target.broken_reference_count;
-    target.healthy = target.issues == 0;
-}
-
-pub fn deep_sleep_scan(data_dir: &string, project_root: &string) -> DeepSleepReport {
-    var combined = DeepSleepReport {
-        healthy: true,
-        checked_lines: 0,
-        files_checked: 0,
-        duplicate_count: 0,
-        duplicate_line_count: 0,
-        broken_reference_count: 0,
-        issues: 0,
-        duplicate_rules: Vec[],
-        broken_references: Vec[],
-    };
-    let files = profile_l0_files(data_dir);
-    var i = 0;
-    while i < len(files) {
-        let path = files[i];
-        match read_text(path) {
-            ReadResult::Ok(text) => {
-                let part = sleep_deep_check(text, project_root, path);
-                sleep_merge_deep(&mut combined, &part);
-            }
-            ReadResult::Err(_) => {}
-        }
-        i += 1;
-    }
-    combined.healthy = combined.issues == 0;
-    return combined;
-}
-
-pub fn deep_sleep_report_to_json(report: &DeepSleepReport) -> string {
-    var out = "{\"healthy\":" + sleep_json_bool(report.healthy)
-    + ",\"checked_lines\":" + to_string(report.checked_lines)
-    + ",\"files_checked\":" + to_string(report.files_checked)
-    + ",\"duplicate_count\":" + to_string(report.duplicate_count)
-    + ",\"duplicate_line_count\":" + to_string(report.duplicate_line_count)
-    + ",\"broken_reference_count\":" + to_string(report.broken_reference_count)
-    + ",\"issues\":" + to_string(report.issues)
-    + ",\"duplicate_rules\":[";
-    var di = 0;
-    while di < len(report.duplicate_rules) {
-        if di > 0 {
-            out += ",";
-        }
-        out += "{\"source\":" + sleep_json_quote(report.duplicate_rules[di].source)
-        + ",\"rule\":" + sleep_json_quote(report.duplicate_rules[di].rule)
-        + ",\"first_line\":" + to_string(report.duplicate_rules[di].first_line)
-        + ",\"line\":" + to_string(report.duplicate_rules[di].line)
-        + ",\"last_line\":" + to_string(report.duplicate_rules[di].last_line)
-        + ",\"count\":" + to_string(report.duplicate_rules[di].count)
-        + "}";
-        di += 1;
-    }
-    out += "],\"broken_references\":[";
-    var bi = 0;
-    while bi < len(report.broken_references) {
-        if bi > 0 {
-            out += ",";
-        }
-        out += "{\"source\":" + sleep_json_quote(report.broken_references[bi].source)
-        + ",\"line\":" + to_string(report.broken_references[bi].line)
-        + ",\"reference\":" + sleep_json_quote(report.broken_references[bi].reference)
-        + ",\"resolved_path\":" + sleep_json_quote(report.broken_references[bi].resolved_path)
-        + ",\"reason\":" + sleep_json_quote(report.broken_references[bi].reason)
-        + "}";
-        bi += 1;
-    }
-    out += "]}";
-    return out;
-}
-
-pub fn deep_sleep_report_json(report: &DeepSleepReport) -> string {
-    return deep_sleep_report_to_json(report);
-}
-
 // ---------------------------------------------------------------------------
 // L0 budget / anti-bloat health, sleep mutex, state file, and gated auto sleep
 // ---------------------------------------------------------------------------
@@ -1600,42 +1315,6 @@ pub fn check_l0_health(data_dir: &string, project_root: &string, max_lines: i64)
     }
     report.healthy = report.issues == 0;
     return report;
-}
-
-pub fn l0_health_to_json(report: &L0HealthReport) -> string {
-    var out = "{\"healthy\":" + lifecycle_json_bool(report.healthy)
-        + ",\"max_lines\":" + to_string(report.max_lines)
-        + ",\"files_checked\":" + to_string(report.files_checked)
-        + ",\"total_lines\":" + to_string(report.total_lines)
-        + ",\"max_file_lines\":" + to_string(report.max_file_lines)
-        + ",\"over_budget_files\":" + to_string(report.over_budget_files)
-        + ",\"duplicate_count\":" + to_string(report.duplicate_count)
-        + ",\"duplicate_line_count\":" + to_string(report.duplicate_line_count)
-        + ",\"broken_reference_count\":" + to_string(report.broken_reference_count)
-        + ",\"broken_path_count\":" + to_string(report.broken_path_count)
-        + ",\"issues\":" + to_string(report.issues)
-        + ",\"warnings\":" + lifecycle_json_str_array(&report.warnings)
-        + ",\"file_reports\":[";
-    var i = 0;
-    while i < len(report.file_reports) {
-        if i > 0 {
-            out += ",";
-        }
-        out += "{\"path\":" + json_quote(report.file_reports[i].path)
-            + ",\"exists\":" + lifecycle_json_bool(report.file_reports[i].exists)
-            + ",\"lines\":" + to_string(report.file_reports[i].lines)
-            + ",\"max_lines\":" + to_string(report.file_reports[i].max_lines)
-            + ",\"over_budget\":" + lifecycle_json_bool(report.file_reports[i].over_budget)
-            + ",\"duplicate_count\":" + to_string(report.file_reports[i].duplicate_count)
-            + ",\"broken_reference_count\":" + to_string(report.file_reports[i].broken_reference_count)
-            + ",\"issues\":" + to_string(report.file_reports[i].issues) + "}";
-        i += 1;
-    }
-    return out + "]}";
-}
-
-pub fn l0_health_json(report: &L0HealthReport) -> string {
-    return l0_health_to_json(report);
 }
 
 pub fn sleep_lock_path(data_dir: &string) -> string {
@@ -2119,10 +1798,6 @@ pub fn sleep_run_report_to_json(report: &SleepRunReport) -> string {
         + ",\"last_deep_ts\":" + to_string(report.last_deep_ts)
         + "}";
     return out;
-}
-
-pub fn sleep_run_report_json(report: &SleepRunReport) -> string {
-    return sleep_run_report_to_json(report);
 }
 
 fn sleep_l1_index_path(data_dir: &string) -> string {
@@ -2864,10 +2539,6 @@ pub struct L0Maintenance {
     manual_review: i64,
     diff: string,
     notes: string,
-}
-
-fn l0a_copy(text: &string) -> string {
-    return slice(text, 0, len(text));
 }
 
 fn l0a_is_marker_token(tok: &string) -> bool {

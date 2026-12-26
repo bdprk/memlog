@@ -385,10 +385,6 @@ fn eval_fmt_fixed(value: f64, digits: i64) -> string {
     return sign + to_string(whole) + "." + eval_zero_pad(fraction, digits);
 }
 
-fn eval_fmt_pct(value: f64) -> string {
-    return eval_fmt_fixed(value * 100.0, 2) + "%";
-}
-
 fn eval_json_num(value: f64) -> string {
     return eval_fmt_fixed(value, 6);
 }
@@ -407,16 +403,6 @@ fn eval_json_strings_csv(csv: &string) -> string {
         i += 1;
     }
     return "[" + join(encoded, ",") + "]";
-}
-
-fn eval_say(text: &string) {
-    let _a = write_stdout(text);
-    let _b = write_stdout("\n");
-}
-
-fn eval_warn(text: &string) {
-    let _a = write_stderr(text);
-    let _b = write_stderr("\n");
 }
 
 fn eval_append_label(labels: &Vec[string], label: &string) -> Vec[string] {
@@ -594,18 +580,6 @@ fn eval_count_sessions(events: &Vec[Event]) -> i64 {
     return len(sessions);
 }
 
-fn eval_empty_report(total_cases: i64) -> EvalReport {
-    return EvalReport {
-        total_cases: total_cases,
-        recall_at_5: 0.0,
-        recall_at_10: 0.0,
-        mrr: 0.0,
-        ndcg_at_10: 0.0,
-        stale_accuracy: 0.0,
-        forbidden_cases: 0,
-    };
-}
-
 fn eval_empty_suite(total_cases: i64, warnings: &Vec[string]) -> EvalSuite {
     var cases: Vec[EvalCaseResult] = Vec[];
     var copied: Vec[string] = Vec[];
@@ -630,127 +604,6 @@ fn eval_empty_suite(total_cases: i64, warnings: &Vec[string]) -> EvalSuite {
         stale_events_count: 0,
         cases: cases,
         warnings: copied,
-    };
-}
-
-fn eval_print_case_line(result: &EvalCaseResult) -> () {
-    var top1 = "fresh";
-    if result.top1_stale { top1 = "STALE"; }
-    eval_say(result.case_id
-        + " [" + result.category + "]"
-        + " R@5=" + eval_fmt_fixed(result.recall5, 3)
-        + " R@10=" + eval_fmt_fixed(result.recall10, 3)
-        + " RR=" + eval_fmt_fixed(result.reciprocal_rank, 3)
-        + " nDCG@10=" + eval_fmt_fixed(result.ndcg10, 3)
-        + " hits=" + to_string(result.hit_count) + " expected=" + to_string(result.relevant_count)
-        + " forbidden=" + to_string(result.forbidden_hits)
-        + " top1=" + top1
-        + " attribution=" + result.attribution);
-    if len(result.missing_ids_csv) > 0 {
-        eval_say("  missing_ids=" + result.missing_ids_csv);
-    }
-    if len(result.forbidden_hit_ids_csv) > 0 {
-        eval_say("  forbidden_hit_ids=" + result.forbidden_hit_ids_csv);
-    }
-    if len(result.stale_mismatch_ids_csv) > 0 {
-        eval_say("  stale_mismatch_ids=" + result.stale_mismatch_ids_csv);
-    }
-}
-
-fn eval_print_category_summary(results: &Vec[EvalCaseResult]) -> () {
-    var seen: Vec[string] = Vec[];
-    var i = 0;
-    while i < len(results) {
-        let category = slice(results[i].category, 0, len(results[i].category));
-        var already = false;
-        var s = 0;
-        while s < len(seen) {
-            if seen[s] == category { already = true; }
-            s += 1;
-        }
-        if !already {
-            push(seen, eval_copy(category));
-            var count = 0;
-            var sum5 = 0.0;
-            var sum10 = 0.0;
-            var sum_rr = 0.0;
-            var sum_ndcg = 0.0;
-            var j = 0;
-            while j < len(results) {
-                if results[j].category == category {
-                    count += 1;
-                    sum5 += results[j].recall5;
-                    sum10 += results[j].recall10;
-                    sum_rr += results[j].reciprocal_rank;
-                    sum_ndcg += results[j].ndcg10;
-                }
-                j += 1;
-            }
-            if count > 0 {
-                eval_say("  " + category + " (" + to_string(count) + " 例)"
-                    + "  R@5=" + eval_fmt_fixed(sum5 / to_f64(count), 3)
-                    + "  R@10=" + eval_fmt_fixed(sum10 / to_f64(count), 3)
-                    + "  MRR=" + eval_fmt_fixed(sum_rr / to_f64(count), 3)
-                    + "  nDCG@10=" + eval_fmt_fixed(sum_ndcg / to_f64(count), 3));
-            }
-        }
-        i += 1;
-    }
-}
-
-/// Run the complete offline benchmark and print the report.
-pub fn eval_run(events_path: &string, golden_path: &string, requested_now: i64) -> EvalReport {
-    eval_say("");
-    eval_say("============================================================");
-    eval_say(" memlog 离线检索评测 (AE 1.0.2)");
-    eval_say("============================================================");
-    let suite = eval_suite_run(events_path, golden_path, requested_now);
-    var wi = 0;
-    while wi < len(suite.warnings) {
-        eval_warn(suite.warnings[wi]);
-        wi += 1;
-    }
-    if suite.events_count == 0 || suite.total_cases == 0 {
-        eval_say("错误: 事件或评测用例为空，无法评测。");
-        return eval_empty_report(0);
-    }
-
-    eval_say("事件: " + to_string(suite.events_count)
-        + " 条 | 会话: " + to_string(suite.sessions_count)
-        + " 个 | 评测用例: " + to_string(suite.total_cases) + " 条"
-        + " | stale 事件: " + to_string(suite.stale_events_count));
-    eval_say("评分: Recall@5 / Recall@10 / MRR / nDCG@10 / Stale Accuracy");
-    eval_say("------------------------------------------------------------");
-
-    var ci = 0;
-    while ci < len(suite.cases) {
-        eval_print_case_line(&suite.cases[ci]);
-        ci += 1;
-    }
-
-    eval_say("------------------------------------------------------------");
-    eval_say(" 汇总");
-    eval_say("  Recall@5      : " + eval_fmt_fixed(suite.recall_at_5, 4));
-    eval_say("  Recall@10     : " + eval_fmt_fixed(suite.recall_at_10, 4));
-    eval_say("  MRR           : " + eval_fmt_fixed(suite.mrr, 4));
-    eval_say("  nDCG@10       : " + eval_fmt_fixed(suite.ndcg_at_10, 4));
-    eval_say("  Stale Accuracy (stale_accuracy): " + eval_fmt_pct(suite.stale_accuracy)
-        + "  (" + to_string(suite.stale_correct) + "/" + to_string(suite.stale_total) + " stale 标记正确)");
-    eval_say("  Forbidden 命中 : " + to_string(suite.forbidden_cases) + " / " + to_string(suite.total_cases) + " 例");
-    eval_say("------------------------------------------------------------");
-    eval_say(" 分类汇总");
-    eval_print_category_summary(&suite.cases);
-    eval_say("============================================================");
-    eval_say("");
-
-    return EvalReport {
-        total_cases: suite.total_cases,
-        recall_at_5: suite.recall_at_5,
-        recall_at_10: suite.recall_at_10,
-        mrr: suite.mrr,
-        ndcg_at_10: suite.ndcg_at_10,
-        stale_accuracy: suite.stale_accuracy,
-        forbidden_cases: suite.forbidden_cases,
     };
 }
 

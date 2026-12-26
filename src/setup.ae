@@ -3,10 +3,6 @@ use "../../ae/ae/std/std/path.ae";
 use "../../ae/ae/std/core/json_value.ae";
 use "../../ae/ae/std/core/string_utils.ae";
 
-fn setup_owned(text: &string) -> string {
-    return slice(text, 0, len(text));
-}
-
 fn setup_toml_quote(text: &string) -> string {
     var escaped = replace(text, "\\", "\\\\");
     escaped = replace(escaped, "\"", "\\\"");
@@ -32,10 +28,6 @@ fn setup_canonical_agent(agent: &string) -> string {
 
 pub fn setup_valid_agent(agent: &string) -> bool {
     return len(setup_canonical_agent(agent)) > 0;
-}
-
-fn setup_mcp_args_json(data_dir: &string) -> string {
-    return "[\"mcp-serve\",\"--data-dir\"," + json_quote(data_dir) + "]";
 }
 
 fn setup_json_snippet(data_dir: &string) -> string {

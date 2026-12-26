@@ -169,12 +169,6 @@ fn prior_weight_factor(raw_weight: f64) -> f64 {
     return 1.0 + (raw_weight - 1.0) * 0.5;
 }
 
-fn effective_doc_weight(ev: &Event) -> f64 {
-    return prior_weight_factor(ev.weight)
-    * role_weight(ev.role)
-    * tool_output_weight(ev.role, len(ev.content));
-}
-
 // Approximate natural log for BM25 IDF without external math dependency.
 fn approx_ln(x: f64) -> f64 {
     if x <= 1.0 { return 0.0; }
@@ -776,21 +770,6 @@ pub fn copy_explain_doc(doc: &ExplainDoc) -> ExplainDoc {
         vector_score: doc.vector_score,
         rrf_score: doc.rrf_score,
         score: copy_explain_score(&doc.score),
-    };
-}
-
-fn copy_explain_target(target: &ExplainTarget) -> ExplainTarget {
-    return ExplainTarget {
-        requested: target.requested,
-        event_id: slice(target.event_id, 0, len(target.event_id)),
-        found: target.found,
-        filter_reason: slice(target.filter_reason, 0, len(target.filter_reason)),
-        rank: target.rank,
-        bm25_rank: target.bm25_rank,
-        vector_rank: target.vector_rank,
-        vector_score: target.vector_score,
-        rrf_score: target.rrf_score,
-        score: copy_explain_score(&target.score),
     };
 }
 

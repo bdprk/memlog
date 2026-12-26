@@ -75,14 +75,6 @@ pub fn profile_project_path(data_dir: &string, project_root: &string) -> string 
     return child(profile_projects_dir(data_dir), file_name);
 }
 
-pub fn project_profile_path(data_dir: &string, project_root: &string) -> string {
-    return profile_project_path(data_dir, project_root);
-}
-
-pub fn profile_read(path: &string) -> ReadResult {
-    return read_text(path);
-}
-
 pub fn profile_write(path: &string, content: &string) -> StatusResult {
     let dir = parent(path);
     if len(dir) > 0 {
@@ -152,35 +144,6 @@ pub fn profile_update(data_dir: &string, project_root: &string, content: &string
         return profile_write_project(data_dir, project_root, content);
     }
     return profile_write_global(data_dir, content);
-}
-
-pub fn profile_ensure(data_dir: &string) -> bool {
-    let made_l0 = mkdir(profile_l0_dir(data_dir));
-    match made_l0 {
-        StatusResult::Ok => {}
-        StatusResult::Err(_) => { return false; }
-    }
-    let made_projects = mkdir(profile_projects_dir(data_dir));
-    match made_projects {
-        StatusResult::Ok => { return true; }
-        StatusResult::Err(_) => { return false; }
-    }
-    return false;
-}
-
-pub fn profile_init(data_dir: &string) -> bool {
-    if !profile_ensure(data_dir) {
-        return false;
-    }
-    let path = profile_global_path(data_dir);
-    if exists(path) {
-        return true;
-    }
-    match write_text(path, "# Global Memory\n\n") {
-        WriteResult::Ok(_) => { return true; }
-        WriteResult::Err(_) => { return false; }
-    }
-    return false;
 }
 
 pub fn profile_project_files(data_dir: &string) -> Vec[string] {

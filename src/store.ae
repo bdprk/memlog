@@ -269,28 +269,6 @@ pub fn event_from_json(line: &string) -> Result[Event, string] {
     return store_parse_event_doc(&doc);
 }
 
-/// Compatibility alias for event_to_json.
-pub fn serialize_event(ev: &Event) -> string {
-    return event_to_json(ev);
-}
-
-/// Compatibility alias for event_from_json.
-pub fn deserialize_event(line: &string) -> Result[Event, string] {
-    return event_from_json(line);
-}
-
-/// Serialize a vector of Events as JSONL text (each line newline-terminated).
-pub fn events_to_jsonl(events: &Vec[Event]) -> string {
-    var out = "";
-    var i = 0;
-    while i < len(events) {
-        out += event_to_json(&events[i]);
-        out += "\n";
-        i += 1;
-    }
-    return out;
-}
-
 /// Parse valid Event lines from JSONL text, skipping blank or corrupt lines.
 pub fn events_from_jsonl(text: &string) -> Vec[Event] {
     var events: Vec[Event] = Vec[];
@@ -310,31 +288,6 @@ pub fn events_from_jsonl(text: &string) -> Vec[Event] {
         i += 1;
     }
     return events;
-}
-
-/// Strict JSONL parser: the first malformed event fails the whole load.
-pub fn try_events_from_jsonl(text: &string) -> Result[Vec[Event], string] {
-    var events: Vec[Event] = Vec[];
-    let raw_lines = lines(text);
-    var i = 0;
-    while i < len(raw_lines) {
-        let line = trim(raw_lines[i]);
-        if len(line) > 0 {
-            let parsed = event_from_json(line);
-            match parsed {
-                Result::Ok(ev) => {
-                    push(events, copy_event(ev));
-                }
-                Result::Err(reason) => {
-                    return Result[Vec[Event], string]::Err(
-                        "line " + to_string(i + 1) + ": " + reason
-                    );
-                }
-            }
-        }
-        i += 1;
-    }
-    return Result[Vec[Event], string]::Ok(events);
 }
 
 fn store_resolve_events_path(path: &string) -> string {
@@ -438,15 +391,6 @@ pub fn append_event(path: &string, ev: &Event) -> bool {
     return false;
 }
 
-/// Boolean batch append helper.
-pub fn append_events(path: &string, events: &Vec[Event]) -> bool {
-    match try_append_events(path, events) {
-        WriteResult::Ok(_) => { return true; }
-        WriteResult::Err(_) => { return false; }
-    }
-    return false;
-}
-
 /// Load all valid Events from events.jsonl. Missing files and corrupt lines
 /// are ignored so the append-only log remains recoverable.
 pub fn load_events(path: &string) -> Vec[Event] {
@@ -461,27 +405,6 @@ pub fn load_events(path: &string) -> Vec[Event] {
     return empty;
 }
 
-/// Load events strictly, reporting the first malformed line. A missing file is
-/// an empty log.
-pub fn try_load_events(path: &string) -> Result[Vec[Event], string] {
-    let resolved = store_resolve_events_path(path);
-    if !exists(resolved) {
-        var empty: Vec[Event] = Vec[];
-        return Result[Vec[Event], string]::Ok(empty);
-    }
-    match read_text(resolved) {
-        ReadResult::Ok(text) => {
-            return try_events_from_jsonl(text);
-        }
-        ReadResult::Err(reason) => {
-            return Result[Vec[Event], string]::Err(
-                "cannot read events file: " + reason
-            );
-        }
-    }
-    return Result[Vec[Event], string]::Err("cannot read events file");
-}
-
 /// Load events from `<data_dir>/l2/events.jsonl`.
 pub fn load_events_from_data_dir(data_dir: &string) -> Vec[Event] {
     return load_events(l2_events_path(data_dir));
@@ -490,17 +413,6 @@ pub fn load_events_from_data_dir(data_dir: &string) -> Vec[Event] {
 /// Append an Event to `<data_dir>/l2/events.jsonl`.
 pub fn append_event_to_data_dir(data_dir: &string, ev: &Event) -> bool {
     return append_event(l2_events_path(data_dir), ev);
-}
-
-/// Sum the UTF-8 content bytes of a vector of Events.
-pub fn context_bytes(events: &Vec[Event]) -> i64 {
-    var total = 0;
-    var i = 0;
-    while i < len(events) {
-        total += len(events[i].content);
-        i += 1;
-    }
-    return total;
 }
 
 /// Read an ordered context window around `event_id` within `session_id`.
