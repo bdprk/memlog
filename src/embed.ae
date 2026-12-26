@@ -128,14 +128,6 @@ pub fn embed_api_key() -> string {
 
 // ---- Deterministic local-hash embedding ----
 
-fn emb_sign_hash(h1: i64, h2: i64) -> f64 {
-    let mix = (h1 + h2) % 3;
-    if mix == 0 {
-        return -1.0;
-    }
-    return 1.0;
-}
-
 fn emb_sqrt(x: f64) -> f64 {
     if x <= 0.0 { return 0.0; }
     var r = x / 2.0 + 0.5;
@@ -279,9 +271,10 @@ fn emb_extract_embeddings(body: &string, expected_n: i64, dims_hint: i64) -> Emb
             return res;
         }
         let ec = json_count(&doc, emb_node);
-        if dim <= 0 { dim = ec; }
-        if ec != dim {
-            res.error = "inconsistent embedding dimensions in batch";
+        if dim <= 0 {
+            dim = ec;
+        } else if ec != dim {
+            res.error = "embedding dimension mismatch: server returned " + to_string(ec) + " dims, requested " + to_string(dim);
             return res;
         }
         var j = 0;
