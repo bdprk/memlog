@@ -287,10 +287,7 @@ gen: &mut MemIdGen
         touched_files: main_owned(touched),
         weight: weight,
     };
-    if !append_event_to_data_dir(data_dir, &event) {
-        return "";
-    }
-    return event_id;
+    return append_generated_event(data_dir, &event);
 }
 
 fn main_project_root(argv: &Vec[string]) -> string {
@@ -395,11 +392,12 @@ fn main_cmd_retract(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         touched_files: "",
         weight: 1.0,
     };
-    if !append_event_to_data_dir(data_dir, &event) {
+    let stored_id = append_generated_event(data_dir, &event);
+    if len(stored_id) == 0 {
         let _err = write_stderr("memlog retract: append failed\n");
         exit(1);
     }
-    print(event_id);
+    print(stored_id);
 }
 
 fn main_cmd_ingest(argv: &Vec[string], ci: i64, data_dir: &string) -> () {

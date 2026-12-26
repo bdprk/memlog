@@ -373,6 +373,28 @@ fn store_l2_lock_path(resolved_events_path: &string) -> string {
     return store_copy_string(resolved_events_path) + ".lock";
 }
 
+/// Finalize locally generated IDs under the append lock. Imported source IDs
+/// use try_append_event(s) unchanged so repeated ingestion remains idempotent.
+pub fn append_generated_event(data_dir: &string, ev: &Event) -> string {
+    let path = l2_events_path(data_dir);
+    store_ensure_parent(path);
+    let guard = lock_exclusive(store_l2_lock_path(path));
+    if !guard.held() { return ""; }
+    var offset = 0;
+    match try_file_info(path) {
+        FileResult::Ok(meta) => { offset = meta.size; }
+        FileResult::Err(_) => { if exists(path) { return ""; } }
+    }
+    var row = copy_event(ev);
+    row.id = store_copy_string(ev.id) + "_" + to_string(offset);
+    let line = event_to_json(&row) + "\n";
+    match append_text(path, line) {
+        WriteResult::Ok(_) => { return store_copy_string(row.id); }
+        WriteResult::Err(_) => { return ""; }
+    }
+    return "";
+}
+
 /// Append one Event as one JSONL line. `path` may be the events.jsonl path, an
 /// existing data directory, or a new data directory (gets /l2/events.jsonl).
 pub fn try_append_event(path: &string, ev: &Event) -> WriteResult {

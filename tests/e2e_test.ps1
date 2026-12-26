@@ -902,6 +902,13 @@ try {
     Assert-True ($exRet.filter_reason -eq 'retracted') 'explain top-level filter_reason is retracted'
     Assert-True (@($exRet.docs | Where-Object { $_.event_id -eq $evtSupC }).Count -eq 0) 'explain docs excludes retracted event C'
 
+    function Get-DiagnosticTreeDigest([string]$Root) {
+        $rows = foreach ($file in (Get-ChildItem -LiteralPath $Root -Force -File -Recurse | Sort-Object FullName)) {
+            "$($file.FullName) $(Get-Sha256OfFile $file.FullName)"
+        }
+        return ($rows -join "|")
+    }
+    $treeBefore = Get-DiagnosticTreeDigest $SupData
     $watchFiles = @('l2/events.jsonl', 'l1/index.dat', 'l2/offsets.json', 'l0/global.md')
     $hashBeforeDiag = @{}
     foreach ($wf in $watchFiles) { $hashBeforeDiag[$wf] = Get-Sha256OfFile (Join-Path $SupData $wf) }
@@ -914,6 +921,8 @@ try {
     foreach ($wf in $watchFiles) {
         Assert-True ((Get-Sha256OfFile (Join-Path $SupData $wf)) -eq $hashBeforeDiag[$wf]) "read-only diagnostics do not modify $wf"
     }
+
+    Assert-True ((Get-DiagnosticTreeDigest $SupData) -ceq $treeBefore) 'all diagnostic paths preserve every file and create no state'
 
     # 16. Real git worktree path normalization across record / search / explain / MCP-compatible boundaries
     $script:StepCount++
@@ -1456,6 +1465,42 @@ return $served
     Assert-True ($badScope.ExitCode -ne 0) 'export rejects invalid --scope'
     $r = Invoke-Memlog -Arguments @('import', '--format', 'okf', '--from', $SyncTeamOkf, '--team', 'atlas-team') -DataDir $SyncMine
     Assert-Contains $r.StdOut 'imported 0 team item(s)' 'import text mode reports skipped idempotent import'
+
+    # 22. Independent processes, multi-kilobyte UTF-8 records and exact byte offsets.
+    $script:StepCount++
+    $writersDir = Join-Path $script:TempRoot 'parallel-writers'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $writersDir
+    $null = Invoke-Memlog -Arguments @('record','--content','prefix 原始行') -DataDir $writersDir
+    $prefix = Get-L2Snapshot $writersDir
+    $writers = foreach ($n in 1..12) {
+        $psi = [Diagnostics.ProcessStartInfo]::new($MemlogExe)
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $payload = "writer$n " + ('并发追加' * 512)
+        foreach ($arg in @('record','--data-dir',$writersDir,'--content',$payload,'--project-root',$RepoA)) {
+            $psi.ArgumentList.Add($arg)
+        }
+        [pscustomobject]@{ Proc = [Diagnostics.Process]::Start($psi); Payload = $payload }
+    }
+    $byId = @{}
+    foreach ($writer in $writers) {
+        $proc = $writer.Proc
+        try {
+            if (!$proc.WaitForExit(60000) -or $proc.ExitCode -ne 0) { throw 'concurrent record failed' }
+            $byId.Add($proc.StandardOutput.ReadToEnd().Trim(), $writer.Payload)
+        } finally { $proc.Dispose() }
+    }
+    $after = Get-L2Snapshot $writersDir
+    Assert-L2AppendOnly $prefix $after 'concurrent record'
+    $offset = [Text.Encoding]::UTF8.GetByteCount($prefix)
+    foreach ($line in ($after.Substring($prefix.Length) -split "\n")) {
+        if (!$line) { continue }
+        $row = ConvertFrom-MemlogJson $line 'concurrent record'
+        Assert-True ($row.id.EndsWith("_$offset") -and $row.content -ceq $byId[$row.id]) 'returned ID points to the exact UTF-8 record at its append offset'
+        $byId.Remove($row.id)
+        $offset += [Text.Encoding]::UTF8.GetByteCount($line) + 1
+    }
+    Assert-True ($byId.Count -eq 0) 'all twelve concurrent records persisted exactly once'
 
     Write-Host ""
     Write-Host "============================================================"

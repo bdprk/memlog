@@ -469,10 +469,8 @@ gen: &mut MemIdGen
         touched_files: mem_owned(touched_files),
         weight: weight,
     };
-    if !memlog_append_event(data_dir, &event) {
-        return "";
-    }
-    return mem_owned(event.id);
+    let stored = mem_event_to_store(&event);
+    return append_generated_event(data_dir, &stored);
 }
 
 // ---------------------------------------------------------------------------
@@ -2319,9 +2317,7 @@ gen: &mut MemIdGen
                 touched_files: mem_owned(touched),
                 weight: 1.5,
             };
-            if append_event_to_data_dir(data_dir, &event) {
-                event_id = new_id;
-            }
+            event_id = append_generated_event(data_dir, &event);
         } else {
             event_id = memlog_record(data_dir, project_root, content, touched, "mcp", "decision", 1.5, gen);
         }
@@ -2361,10 +2357,11 @@ gen: &mut MemIdGen
             touched_files: "",
             weight: 1.0,
         };
-        if !append_event_to_data_dir(data_dir, &event) {
+        let stored_id = append_generated_event(data_dir, &event);
+        if len(stored_id) == 0 {
             return mcp_server_tool_text_reply(doc, root, "retract failed", true);
         }
-        return mcp_server_tool_text_reply(doc, root, "{\"event_id\":" + json_quote(new_id) + ",\"retracted\":" + json_quote(target_id) + "}", false);
+        return mcp_server_tool_text_reply(doc, root, "{\"event_id\":" + json_quote(stored_id) + ",\"retracted\":" + json_quote(target_id) + "}", false);
     }
     if name == "memory_status" {
         return mcp_server_tool_text_reply(doc, root, mem_mcp_status_json(data_dir), false);
