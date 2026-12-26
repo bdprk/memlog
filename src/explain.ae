@@ -4,6 +4,8 @@ use "./types.ae";
 use "./store.ae";
 use "./ingest.ae";
 use "./index.ae";
+use "./embed.ae";
+use "./hybrid.ae";
 use "./mcp.ae";
 use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/std/path.ae";
@@ -80,8 +82,12 @@ fn explain_doc_json(doc: &ExplainDoc) -> string {
         + "," + json_quote("project_root") + ":" + json_quote(doc.project_root)
         + "," + json_quote("timestamp") + ":" + to_string(doc.timestamp)
         + "," + json_quote("touched_files") + ":" + json_quote(doc.touched_files)
-        + "," + json_quote("snippet") + ":" + json_quote(doc.snippet)
-        + "," + json_quote("score") + ":" + explain_score_json(&doc.score);
+        + "," + json_quote("snippet") + ":" + json_quote(doc.snippet);
+    out += "," + json_quote("bm25_rank") + ":" + to_string(doc.bm25_rank)
+        + "," + json_quote("vector_rank") + ":" + to_string(doc.vector_rank)
+        + "," + json_quote("vector_score") + ":" + explain_f64(doc.vector_score)
+        + "," + json_quote("rrf_score") + ":" + explain_f64(doc.rrf_score);
+    out += "," + json_quote("score") + ":" + explain_score_json(&doc.score);
     out += explain_flat_score_fields(&doc.score);
     return out + "}";
 }
@@ -122,6 +128,10 @@ fn explain_target_json(target: &ExplainTarget) -> string {
         + "," + json_quote("found") + ":" + explain_bool(target.found)
         + "," + json_quote("filter_reason") + ":" + json_quote(target.filter_reason)
         + "," + json_quote("rank") + ":" + to_string(target.rank)
+        + "," + json_quote("bm25_rank") + ":" + to_string(target.bm25_rank)
+        + "," + json_quote("vector_rank") + ":" + to_string(target.vector_rank)
+        + "," + json_quote("vector_score") + ":" + explain_f64(target.vector_score)
+        + "," + json_quote("rrf_score") + ":" + explain_f64(target.rrf_score)
         + "," + json_quote("score") + ":" + explain_score_json(&target.score);
     out += explain_flat_score_fields(&target.score);
     return out + "}";
@@ -142,6 +152,10 @@ pub fn explain_to_json(report: &ExplainResult) -> string {
         + "," + json_quote("candidate_docs") + ":" + to_string(report.candidate_docs)
         + "," + json_quote("matched_docs") + ":" + to_string(report.matched_docs)
         + "," + json_quote("avgdl") + ":" + explain_f64(report.avgdl)
+        + "," + json_quote("hybrid_enabled") + ":" + explain_bool(report.hybrid_enabled)
+        + "," + json_quote("vector_active") + ":" + explain_bool(report.vector_active)
+        + "," + json_quote("embed_backend") + ":" + json_quote(report.embed_backend)
+        + "," + json_quote("hybrid_note") + ":" + json_quote(report.hybrid_note)
         + "," + json_quote("docs") + ":" + docs_array_a
         + "," + json_quote("results") + ":" + docs_array_b
         + "," + json_quote("target") + ":" + explain_target_json(&report.target);
@@ -192,6 +206,10 @@ fn explain_score_text(score: &ExplainScore) -> string {
 
 pub fn explain_to_text(report: &ExplainResult) -> string {
     var out_lines: Vec[string] = Vec[];
+    push(out_lines, "hybrid_enabled=" + explain_bool(report.hybrid_enabled)
+        + " vector_active=" + explain_bool(report.vector_active)
+        + " embed_backend=" + report.embed_backend
+        + " hybrid_note=" + json_quote(report.hybrid_note));
     push(out_lines, "query_tokens=" + explain_string_array(&report.query_tokens));
     push(out_lines, "total_docs=" + to_string(report.total_docs)
         + " candidate_docs=" + to_string(report.candidate_docs)
@@ -217,6 +235,9 @@ pub fn explain_to_text(report: &ExplainResult) -> string {
 
 fn explain_doc_line(rank: i64, doc: &ExplainDoc) -> string {
     return to_string(rank) + ". " + doc.event_id
+        + " bm25_rank=" + to_string(doc.bm25_rank)
+        + " vector_rank=" + to_string(doc.vector_rank)
+        + " rrf_score=" + explain_f64(doc.rrf_score)
         + " project_root=" + doc.project_root
         + " touched_files=" + doc.touched_files
         + " " + explain_score_text(&doc.score);
@@ -293,4 +314,192 @@ limit: i64
         normalized_root = normalize_project_root(trimmed);
     }
     return index_explain(&idx, query, normalized_root, file_filter, target_event_id, now_ts, limit);
+}
+
+fn explain_hyb_lookup_doc(
+idx: &MemoryIndex,
+base_docs: &Vec[ExplainDoc],
+fused_id: &string,
+q_tokens: &Vec[string],
+safe_avgdl: f64,
+now_ts: i64,
+bm25_rank: i64,
+vector_rank: i64,
+vector_score: f64,
+rrf_score: f64
+) -> ExplainDoc {
+    var ei = 0;
+    while ei < len(base_docs) {
+        if base_docs[ei].event_id == fused_id {
+            var found_doc = copy_explain_doc(&base_docs[ei]);
+            found_doc.bm25_rank = bm25_rank;
+            found_doc.vector_rank = vector_rank;
+            found_doc.vector_score = vector_score;
+            found_doc.rrf_score = rrf_score;
+            return found_doc;
+        }
+        ei += 1;
+    }
+    var di = 0;
+    while di < len(idx.docs) {
+        if idx.docs[di].event_id == fused_id {
+            let sc = explain_score_doc(idx, di, q_tokens, safe_avgdl, now_ts);
+            return ExplainDoc {
+                event_id: slice(idx.docs[di].event_id, 0, len(idx.docs[di].event_id)),
+                session_id: slice(idx.docs[di].session_id, 0, len(idx.docs[di].session_id)),
+                project_root: slice(idx.docs[di].project_root, 0, len(idx.docs[di].project_root)),
+                timestamp: idx.docs[di].timestamp,
+                touched_files: slice(idx.docs[di].touched_files, 0, len(idx.docs[di].touched_files)),
+                snippet: slice(idx.docs[di].snippet, 0, len(idx.docs[di].snippet)),
+                bm25_rank: bm25_rank,
+                vector_rank: vector_rank,
+                vector_score: vector_score,
+                rrf_score: rrf_score,
+                score: sc,
+            };
+        }
+        di += 1;
+    }
+    let empty_sc = explain_empty_score();
+    return ExplainDoc {
+        event_id: slice(fused_id, 0, len(fused_id)),
+        session_id: "",
+        project_root: "",
+        timestamp: 0,
+        touched_files: "",
+        snippet: "",
+        bm25_rank: bm25_rank,
+        vector_rank: vector_rank,
+        vector_score: vector_score,
+        rrf_score: rrf_score,
+        score: empty_sc,
+    };
+}
+
+pub fn memlog_explain_with_embed(
+data_dir: &string,
+query: string,
+project_root: string,
+file_filter: string,
+target_event_id: string,
+now_ts: i64,
+limit: i64,
+embed_cfg: EmbedConfig
+) -> ExplainResult {
+    if !embed_cfg.enabled {
+        return memlog_explain(data_dir, query, project_root, file_filter, target_event_id, now_ts, limit);
+    }
+    var idx = explain_build_index(data_dir);
+    let trimmed_root = trim(project_root);
+    var normalized_root = "";
+    if len(trimmed_root) > 0 {
+        normalized_root = normalize_project_root(trimmed_root);
+    }
+    var cand_k = limit * 20;
+    if cand_k < 200 { cand_k = 200; }
+    var base = index_explain(
+        &idx,
+        slice(query, 0, len(query)),
+        slice(normalized_root, 0, len(normalized_root)),
+        slice(file_filter, 0, len(file_filter)),
+        slice(target_event_id, 0, len(target_event_id)),
+        now_ts,
+        cand_k
+    );
+    var hyb = hybrid_search_with_index(
+        &idx,
+        data_dir,
+        query,
+        normalized_root,
+        file_filter,
+        now_ts,
+        limit,
+        &embed_cfg,
+        target_event_id
+    );
+
+    var safe_avgdl = base.avgdl;
+    if safe_avgdl <= 0.0 { safe_avgdl = 1.0; }
+    var out_docs: Vec[ExplainDoc] = Vec[];
+    if hyb.active {
+        var fi = 0;
+        while fi < len(hyb.fused_hits) {
+            let fid = slice(hyb.fused_hits[fi].event_id, 0, len(hyb.fused_hits[fi].event_id));
+            var bmr = 0;
+            var vr = 0;
+            var vs = 0.0;
+            var rrfs = hyb.fused_hits[fi].score;
+            match map_get(hyb.bm25_ranks, fid) {
+                IntResult::Ok(v1) => { bmr = v1; }
+                IntResult::Err(_) => {}
+            }
+            match map_get(hyb.vector_ranks, fid) {
+                IntResult::Ok(v2) => { vr = v2; }
+                IntResult::Err(_) => {}
+            }
+            match map_get(hyb.vector_scores, fid) {
+                FloatResult::Ok(v3) => { vs = v3; }
+                FloatResult::Err(_) => {}
+            }
+            push(out_docs, explain_hyb_lookup_doc(&idx, &base.docs, fid, &base.query_tokens, safe_avgdl, now_ts, bmr, vr, vs, rrfs));
+            fi += 1;
+        }
+    } else {
+        let bn = len(base.docs);
+        var keep = limit;
+        if bn < keep { keep = bn; }
+        var di2 = 0;
+        while di2 < keep {
+            push(out_docs, copy_explain_doc(&base.docs[di2]));
+            di2 += 1;
+        }
+    }
+
+    var tgt = ExplainTarget {
+        requested: base.target.requested,
+        event_id: slice(base.target.event_id, 0, len(base.target.event_id)),
+        found: base.target.found,
+        filter_reason: slice(base.target.filter_reason, 0, len(base.target.filter_reason)),
+        rank: base.target.rank,
+        bm25_rank: base.target.bm25_rank,
+        vector_rank: 0,
+        vector_score: 0.0,
+        rrf_score: 0.0,
+        score: copy_explain_score(&base.target.score),
+    };
+    if hyb.active {
+        tgt.vector_rank = hyb.target_vector_rank;
+        tgt.vector_score = hyb.target_vector_score;
+        if tgt.filter_reason == "retracted" {
+            tgt.vector_rank = 0;
+        }
+        match map_get(hyb.rrf_scores, target_event_id) {
+            FloatResult::Ok(rv) => { tgt.rrf_score = rv; }
+            FloatResult::Err(_) => {}
+        }
+    }
+
+    return ExplainResult {
+        query_tokens: explain_hyb_copy_strings(&base.query_tokens),
+        total_docs: base.total_docs,
+        candidate_docs: base.candidate_docs,
+        matched_docs: base.matched_docs,
+        avgdl: base.avgdl,
+        hybrid_enabled: hyb.enabled,
+        vector_active: hyb.active,
+        embed_backend: slice(hyb.model_tag, 0, len(hyb.model_tag)),
+        hybrid_note: slice(hyb.note, 0, len(hyb.note)),
+        docs: out_docs,
+        target: tgt,
+    };
+}
+
+fn explain_hyb_copy_strings(items: &Vec[string]) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(items) {
+        push(out, slice(items[i], 0, len(items[i])));
+        i += 1;
+    }
+    return out;
 }

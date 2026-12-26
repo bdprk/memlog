@@ -153,6 +153,29 @@ out/
 - `INDEX.md` 与文档内链接形成双向可导航的交叉引用。
 - 导出目标之外不写入任何文件，L2 保持字节不变。
 
+## 6.5 可选混合检索（Hybrid Search，默认关闭）
+
+向量检索通道完全可选，默认 `--embed-backend none`（或 `MEMLOG_EMBED_BACKEND` 未设置），保持零外部依赖、纯离线行为，原有 `search` 与 `eval` 分数完全不变。
+
+### Embedding 后端接口（`src/embed.ae`）
+
+- `none`：关闭语义通道。
+- `local-hash`：纯进程内确定性特征哈希向量（默认 384 维）：对分词 token（snake_case 权重更高）与 ASCII 3-char shingles 做双哈希（`fnv1a32`/`hash_str_31`）符号投影，L2 归一化；无需网络、模型文件或第三方库。
+- `openai`（别名 `openai-compatible`）：OpenAI 兼容 `/v1/embeddings` 接口（`--embed-endpoint` / `MEMLOG_EMBED_ENDPOINT`、`--embed-model` / `MEMLOG_EMBED_MODEL`、API Key 读取 `MEMLOG_EMBED_API_KEY` 或 `OPENAI_API_KEY`，不落盘密钥）。为避免 AE 1.0.2 `tcp_connect`/`tcp_dial` 连接失败直接 trap 退出进程，外部请求通过系统 `curl` 子进程发送（JSON body 先写入 `l1/embed_req_*.json` 临时文件并以 `--data-binary @file` 传入，绕开 `run_command` 参数双引号限制，请求后删除临时文件）；连接拒绝、超时、HTTP 非 200 或模型维度不匹配均返回结构化错误，自动回退到 BM25（`vector_active=false`、`hybrid_note` 说明原因），绝不使进程异常退出。
+
+### 向量持久化（`src/vectors.ae`）
+
+- 可重建向量文件：`<data_dir>/l1/vectors.dat` 与 `<data_dir>/l1/vectors_meta.json`（记录 `model_tag = kind:model` 与 `dim`），属 L1 派生数据，删除后可通过 `sleep` 从 L2 全量重建，绝不写入 L2。
+- 浅层睡眠增量：仅对尚未出现在 `vectors.dat` 的非撤回标记事件生成向量，以追加方式写入；向量以定宽 4 hex 字符的量化 int16 编码（往返零浮点字符串解析开销）。
+- 深层睡眠合并：从当前 L2 全量去重重算并原子重写 `vectors.dat`，清理过期/无效向量记录（被 `retract` 的事件本身向量允许保留在文件中，但检索阶段会被严格过滤，且撤回标记本身从不向量化）。
+- 模型标签不一致时自动触发全量重建，避免跨模型向量混用。
+
+### 混合融合与可解释性（`src/hybrid.ae`）
+
+- 向量相似度：查询向量与已存向量计算 cosine，候选文档先经与 BM25 相同的 `index_doc_visible` 过滤（排除 `retracted`、满足 `project_root`/`file_filter`），再叠加 `stale_factor`/`superseded_factor` 惩罚。
+- 融合：BM25 Top-N 与向量 Top-N 使用既有 `index_rrf_fuse`（`k=60`）融合，融合后的 `SearchHit.score` 即 `rrf_score`。
+- `explain` 透明字段：顶层新增 `hybrid_enabled`、`vector_active`、`embed_backend`、`hybrid_note`；每条 `docs` 与 `target` 均含 `bm25_rank`、`vector_rank`、`vector_score`、`rrf_score`（向量未命中或未进候选窗口时 `vector_rank=0`；`bm25_rank=0` 表示在 BM25 候选窗口之外或被过滤）。混合模式下 `docs` 按 `rrf_score` 排序，但每条 `final_score` 仍严格等于 `explain_score_doc` 的纯 BM25 内核分数，保证两套分数同时可核对。
+
 ## 7. MCP 契约
 
 `src/mcp.ae` 通过 stdin/stdout 提供 JSON-RPC 2.0 服务，stdout 仅输出协议响应，诊断信息写入 stderr。
@@ -180,7 +203,10 @@ src/
   tokenizer.ae  # 中英/代码混合分词
   store.ae      # L2 JSONL 只追加读写、上下文窗口与偏移量
   ingest.ae     # Pi/Claude/Codex/通用 JSONL 增量采集
-  index.ae      # 倒排索引、BM25、时间衰减、stale 降权
+  index.ae      # 倒排索引、BM25、时间衰减、stale 降权与 RRF 融合
+  embed.ae      # 可插拔 Embedding 后端（none / local-hash / OpenAI 兼容接口）
+  vectors.ae    # 可重建 L1 向量存储 l1/vectors.dat 增量与合并
+  hybrid.ae     # BM25 + 向量 RRF 混合检索与通道排名归因
   profile.ae    # L0 Markdown 画像读写与分文件管理
   sleep.ae      # 浅层/深层/自动睡眠、L0 体检、锁与状态
   status.ae     # status/doctor 汇总与文本/JSON 输出

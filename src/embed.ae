@@ -1,0 +1,528 @@
+// Pluggable embedding backends for optional hybrid retrieval.
+// Default is disabled ("none") so memlog stays zero-dependency and offline by default.
+// Backends:
+//   - "local-hash": deterministic in-process feature-hashing embedding (384 dims default).
+//   - "openai": OpenAI-compatible /v1/embeddings HTTP(S) endpoint.
+
+use "./tokenizer.ae";
+use "../../ae/ae/std/core/string_utils.ae";
+use "../../ae/ae/std/std/env.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
+use "../../ae/ae/std/std/checksum.ae";
+use "../../ae/ae/std/std/cli_flags.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/core/json_value.ae";
+use "../../ae/ae/std/net/http_stream.ae";
+
+pub struct EmbedConfig {
+    enabled: bool,
+    kind: string,       // none | local-hash | openai
+    endpoint: string,   // full http(s)://host[:port]/path URL for openai backend
+    model: string,      // model tag persisted in vectors metadata
+    dims: i64,          // fixed output dims (local-hash; 0 = auto from server for openai)
+    timeout_ms: i64,
+}
+
+pub fn embed_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+pub fn embed_config_default() -> EmbedConfig {
+    return EmbedConfig {
+        enabled: false,
+        kind: "none",
+        endpoint: "",
+        model: "",
+        dims: 384,
+        timeout_ms: 15000,
+    };
+}
+
+pub fn embed_normalize_kind(raw: &string) -> string {
+    let k = to_lower_ascii(trim(raw));
+    if len(k) == 0 || k == "none" || k == "off" || k == "disabled" {
+        return "none";
+    }
+    if k == "local" || k == "hash" || k == "local-hash" {
+        return "local-hash";
+    }
+    if k == "openai" || k == "openai-compatible" || k == "http" {
+        return "openai";
+    }
+    return k;
+}
+
+pub fn embed_config_from_values(kind_raw: &string, endpoint_raw: &string, model_raw: &string, dims: i64, timeout_ms: i64) -> EmbedConfig {
+    let kind = embed_normalize_kind(kind_raw);
+    var cfg = embed_config_default();
+    cfg.kind = embed_copy(kind);
+    cfg.enabled = kind != "none";
+    var endpoint = embed_copy(trim(endpoint_raw));
+    if len(endpoint) == 0 {
+        endpoint = env_or("MEMLOG_EMBED_ENDPOINT", "https://api.openai.com/v1/embeddings");
+    }
+    cfg.endpoint = endpoint;
+    var model = embed_copy(trim(model_raw));
+    if len(model) == 0 {
+        model = env_or("MEMLOG_EMBED_MODEL", "");
+    }
+    if len(model) == 0 {
+        if kind == "local-hash" {
+            model = "local-hash-384";
+        } else {
+            model = "text-embedding-3-small";
+        }
+    }
+    cfg.model = model;
+    if dims > 0 {
+        cfg.dims = dims;
+    } else if kind == "openai" {
+        cfg.dims = 0;
+    } else {
+        cfg.dims = 384;
+    }
+    if timeout_ms > 0 {
+        cfg.timeout_ms = timeout_ms;
+    }
+    return cfg;
+}
+
+pub fn embed_config_resolve(argv: &Vec[string]) -> EmbedConfig {
+    var kind_raw = flag_value_or(argv, "--embed-backend", "");
+    if len(kind_raw) == 0 {
+        kind_raw = env_or("MEMLOG_EMBED_BACKEND", "none");
+    }
+    let endpoint = flag_value_or(argv, "--embed-endpoint", "");
+    let model = flag_value_or(argv, "--embed-model", "");
+    var dims = 0;
+    let dims_text = flag_value_or(argv, "--embed-dims", "");
+    if len(dims_text) > 0 {
+        match parse_int(dims_text) {
+            IntResult::Ok(v) => { dims = v; }
+            IntResult::Err(_) => { dims = 0; }
+        }
+    }
+    var timeout_ms = 15000;
+    let t_text = flag_value_or(argv, "--embed-timeout-ms", "");
+    if len(t_text) > 0 {
+        match parse_int(t_text) {
+            IntResult::Ok(v) => { timeout_ms = v; }
+            IntResult::Err(_) => { timeout_ms = 15000; }
+        }
+    }
+    return embed_config_from_values(kind_raw, endpoint, model, dims, timeout_ms);
+}
+
+pub fn embed_model_tag(cfg: &EmbedConfig) -> string {
+    return cfg.kind + ":" + cfg.model;
+}
+
+pub fn embed_api_key() -> string {
+    let k1 = env_or("MEMLOG_EMBED_API_KEY", "");
+    if len(k1) > 0 {
+        return k1;
+    }
+    return env_or("OPENAI_API_KEY", "");
+}
+
+// ---- Deterministic local-hash embedding ----
+
+fn emb_sign_hash(h1: i64, h2: i64) -> f64 {
+    let mix = (h1 + h2) % 3;
+    if mix == 0 {
+        return -1.0;
+    }
+    return 1.0;
+}
+
+fn emb_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0; }
+    var r = x / 2.0 + 0.5;
+    var it = 0;
+    while it < 32 {
+        r = 0.5 * (r + x / r);
+        it += 1;
+    }
+    return r;
+}
+
+pub fn embed_local_hash(text: &string, dims: i64) -> Vec[f64] {
+    var data: Vec[f64] = Vec[];
+    var d = 0;
+    while d < dims {
+        push(data, 0.0);
+        d += 1;
+    }
+    if dims <= 0 {
+        return data;
+    }
+    let safe_text = slice(text, 0, len(text));
+    let toks = tokenize_text(safe_text);
+    var i = 0;
+    while i < len(toks) {
+        let t = slice(toks[i], 0, len(toks[i]));
+        var w = 1.0;
+        if contains(t, "_") {
+            w = 1.8;
+        }
+        let bs = bytes(t);
+        if bs[0] >= 128 {
+            w = 0.9;
+        }
+        let feat = "t:" + slice(t, 0, len(t));
+        let h1 = fnv1a32(feat);
+        let h2 = hash_str_31(feat);
+        let idx1 = h1 % dims;
+        let sgn1 = (h1 + h2) % 3;
+        var delta1 = w;
+        if sgn1 == 0 { delta1 = -w; }
+        data[idx1] = data[idx1] + delta1;
+
+        if bs[0] < 128 && len(t) >= 4 {
+            var sh_i = 0;
+            while sh_i + 3 <= len(t) {
+                let sh = slice(t, sh_i, sh_i + 3);
+                let sh_feat = "s:" + slice(sh, 0, len(sh));
+                let sh1 = fnv1a32(sh_feat);
+                let sh2 = hash_str_31(sh_feat);
+                let sidx = sh1 % dims;
+                var sdelta = 0.22;
+                if (sh1 + sh2) % 3 == 0 { sdelta = -0.22; }
+                data[sidx] = data[sidx] + sdelta;
+                sh_i += 1;
+            }
+        }
+        i += 1;
+    }
+    var sum_sq = 0.0;
+    var k = 0;
+    while k < dims {
+        sum_sq += data[k] * data[k];
+        k += 1;
+    }
+    let norm = emb_sqrt(sum_sq);
+    if norm > 0.000001 {
+        k = 0;
+        while k < dims {
+            data[k] = data[k] / norm;
+            k += 1;
+        }
+    }
+    return data;
+}
+
+pub fn embed_cosine(a: &Vec[f64], a_off: i64, b: &Vec[f64], b_off: i64, dim: i64) -> f64 {
+    if dim <= 0 {
+        return 0.0;
+    }
+    var dot = 0.0;
+    var na = 0.0;
+    var nb = 0.0;
+    var i = 0;
+    while i < dim {
+        let va = a[a_off + i];
+        let vb = b[b_off + i];
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+        i += 1;
+    }
+    if na <= 0.0 || nb <= 0.0 {
+        return 0.0;
+    }
+    let sa = emb_sqrt(na);
+    let sb = emb_sqrt(nb);
+    if sa * sb <= 0.0 {
+        return 0.0;
+    }
+    return dot / (sa * sb);
+}
+
+// ---- OpenAI-compatible HTTP(S) backend ----
+
+pub struct EmbExtractResult {
+    ok: bool,
+    dim: i64,
+    flat: Vec[f64],
+    error: string,
+}
+
+fn emb_extract_embeddings(body: &string, expected_n: i64, dims_hint: i64) -> EmbExtractResult {
+    var res = EmbExtractResult { ok: false, dim: dims_hint, flat: Vec[], error: "" };
+    let doc = json_parse(body);
+    if !doc.ok || json_kind(&doc, doc.root) != 5 {
+        res.error = "embedding response is not a JSON object";
+        return res;
+    }
+    let data_node = json_member(&doc, doc.root, "data");
+    if data_node < 0 || json_kind(&doc, data_node) != 4 {
+        res.error = "embedding response missing data array (check endpoint, auth and model)";
+        return res;
+    }
+    let count = json_count(&doc, data_node);
+    if count != expected_n {
+        res.error = "embedding count mismatch with input batch";
+        return res;
+    }
+    var dim = dims_hint;
+    var i = 0;
+    while i < count {
+        let item = json_child(&doc, data_node, i);
+        if item < 0 {
+            res.error = "embedding item missing";
+            return res;
+        }
+        let emb_node = json_member(&doc, item, "embedding");
+        if emb_node < 0 || json_kind(&doc, emb_node) != 4 {
+            res.error = "embedding item missing embedding array";
+            return res;
+        }
+        let ec = json_count(&doc, emb_node);
+        if dim <= 0 { dim = ec; }
+        if ec != dim {
+            res.error = "inconsistent embedding dimensions in batch";
+            return res;
+        }
+        var j = 0;
+        while j < ec {
+            let val_node = json_child(&doc, emb_node, j);
+            push(res.flat, json_number(&doc, val_node));
+            j += 1;
+        }
+        i += 1;
+    }
+    res.ok = true;
+    res.dim = dim;
+    return res;
+}
+
+fn emb_curl_bin() -> string {
+    if env_or("OS", "") == "Windows_NT" {
+        let sys_curl = "C:/Windows/System32/curl.exe";
+        if exists(sys_curl) { return sys_curl; }
+    }
+    return "curl";
+}
+
+pub struct EmbHttpReply {
+    ok: bool,
+    status: i64,
+    body: string,
+    error: string,
+}
+
+fn emb_http_post_json(data_dir: &string, endpoint: &string, payload: &string, timeout_ms: i64) -> EmbHttpReply {
+    if !starts_with(endpoint, "http://") && !starts_with(endpoint, "https://") {
+        return EmbHttpReply { ok: false, status: 0, body: "", error: "endpoint must start with http:// or https://" };
+    }
+    var secs = timeout_ms / 1000;
+    if timeout_ms % 1000 != 0 { secs += 1; }
+    if secs < 1 { secs = 1; }
+    let l1_dir = child(data_dir, "l1");
+    if !is_dir(l1_dir) { let _mk = mkdir(l1_dir); }
+    let tag = fnv1a32(payload);
+    let tmp_name = "embed_req_" + to_string(now_millis()) + "_" + to_string(tag) + ".json";
+    let tmp_path = child(l1_dir, tmp_name);
+    match write_text(tmp_path, payload) {
+        WriteResult::Ok(_) => {}
+        WriteResult::Err(werr) => {
+            return EmbHttpReply { ok: false, status: 0, body: "", error: "cannot write temp embed payload: " + slice(werr, 0, len(werr)) };
+        }
+    }
+    let tmp_slashed = replace(tmp_path, "\\", "/");
+    let data_arg = "@" + tmp_slashed;
+    var cargs: Vec[string] = Vec[];
+    push(cargs, "-s");
+    push(cargs, "--max-time");
+    push(cargs, to_string(secs));
+    push(cargs, "-X");
+    push(cargs, "POST");
+    push(cargs, slice(endpoint, 0, len(endpoint)));
+    push(cargs, "-H");
+    push(cargs, "Content-Type: application/json");
+    push(cargs, "-H");
+    push(cargs, "Accept: application/json");
+    let key = embed_api_key();
+    if len(key) > 0 {
+        push(cargs, "-H");
+        push(cargs, "Authorization: Bearer " + key);
+    }
+    push(cargs, "--data-binary");
+    push(cargs, data_arg);
+    push(cargs, "-w");
+    push(cargs, "\n%{http_code}");
+    let cmd_res = run_command(emb_curl_bin(), cargs);
+    let _rm = remove(tmp_path);
+    match cmd_res {
+        CommandResult::Ok(fin) => {
+            let out = slice(fin.output, 0, len(fin.output));
+            let raw = bytes(out);
+            var last_nl = -1;
+            var k = len(raw) - 1;
+            while k >= 0 {
+                if raw[k] == 10 { last_nl = k; break; }
+                k -= 1;
+            }
+            if last_nl < 0 {
+                return EmbHttpReply { ok: false, status: 0, body: "", error: "curl produced no HTTP status (exit " + to_string(fin.status) + ")" };
+            }
+            let status_txt = trim(slice(out, last_nl + 1, len(out)));
+            var status_code = 0;
+            match parse_int(status_txt) {
+                IntResult::Ok(sc) => { status_code = sc; }
+                IntResult::Err(_) => { status_code = 0; }
+            }
+            let body_txt = slice(out, 0, last_nl);
+            if fin.status != 0 && status_code == 0 {
+                return EmbHttpReply { ok: false, status: 0, body: "", error: "embedding endpoint unreachable (curl exit " + to_string(fin.status) + ")" };
+            }
+            return EmbHttpReply { ok: true, status: status_code, body: body_txt, error: "" };
+        }
+        CommandResult::Err(reason) => {
+            return EmbHttpReply { ok: false, status: 0, body: "", error: "curl failed to start: " + slice(reason, 0, len(reason)) };
+        }
+    }
+}
+pub struct EmbVecResult {
+    ok: bool,
+    flat: Vec[f64],
+    error: string,
+}
+
+fn emb_vec_ok(v: Vec[f64]) -> EmbVecResult {
+    return EmbVecResult { ok: true, flat: v, error: "" };
+}
+
+fn emb_vec_err(msg: string) -> EmbVecResult {
+    return EmbVecResult { ok: false, flat: Vec[], error: msg };
+}
+
+fn embed_openai_batch(cfg: &EmbedConfig, data_dir: &string, texts: &Vec[string]) -> EmbVecResult {
+    var out_flat: Vec[f64] = Vec[];
+    var n = len(texts);
+    var i = 0;
+    while i < n {
+        var batch: Vec[string] = Vec[];
+        var b = 0;
+        while b < 16 && i + b < n {
+            let raw_t = slice(texts[i + b], 0, len(texts[i + b]));
+            let t_utf8 = truncate_utf8(raw_t, 6000);
+            push(batch, json_quote(t_utf8));
+            b += 1;
+        }
+        let payload = "{\"model\":" + json_quote(cfg.model) + ",\"input\":[" + join(batch, ",") + "]}";
+        let hr = emb_http_post_json(data_dir, cfg.endpoint, payload, cfg.timeout_ms);
+        if !hr.ok {
+            return emb_vec_err(slice(hr.error, 0, len(hr.error)));
+        }
+        if hr.status != 200 {
+            return emb_vec_err("embedding http status " + to_string(hr.status));
+        }
+        let er = emb_extract_embeddings(hr.body, len(batch), cfg.dims);
+        if !er.ok {
+            return emb_vec_err(slice(er.error, 0, len(er.error)));
+        }
+        var k = 0;
+        while k < len(er.flat) {
+            push(out_flat, er.flat[k]);
+            k += 1;
+        }
+        i += 16;
+    }
+    return emb_vec_ok(out_flat);
+}
+pub fn embed_texts_flat(cfg: &EmbedConfig, data_dir: &string, texts: &Vec[string]) -> EmbVecResult {
+    if cfg.kind == "local-hash" {
+        var d = 384;
+        if cfg.dims > 0 { d = cfg.dims; }
+        var out: Vec[f64] = Vec[];
+        var i = 0;
+        while i < len(texts) {
+            let v = embed_local_hash(texts[i], d);
+            var k = 0;
+            while k < len(v) {
+                push(out, v[k]);
+                k += 1;
+            }
+            i += 1;
+        }
+        return emb_vec_ok(out);
+    }
+    if cfg.kind == "openai" {
+        return embed_openai_batch(cfg, data_dir, texts);
+    }
+    return emb_vec_err("unsupported embed backend");
+}
+
+pub fn embed_query_vector(cfg: &EmbedConfig, data_dir: &string, text: &string) -> EmbVecResult {
+    if !cfg.enabled {
+        return emb_vec_ok(Vec[]);
+    }
+    if cfg.kind == "local-hash" {
+        var d = 384;
+        if cfg.dims > 0 { d = cfg.dims; }
+        return emb_vec_ok(embed_local_hash(text, d));
+    }
+    if cfg.kind == "openai" {
+        var one: Vec[string] = Vec[];
+        push(one, slice(text, 0, len(text)));
+        return embed_openai_batch(cfg, data_dir, &one);
+    }
+    return emb_vec_err("unsupported embed backend");
+}
+
+// Encode unit f64 vector to fixed-width hex int16 string (zero per-component strings).
+fn emb_hex_nibble(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 97 + 10; }
+    if b >= 65 && b <= 70 { return b - 65 + 10; }
+    return 0;
+}
+
+pub fn embed_encode_vec(values: &Vec[f64]) -> string {
+    var sb: Vec[i64] = Vec[];
+    let n = len(values);
+    var i = 0;
+    let hex_chars = "0123456789abcdef";
+    let hb = bytes(hex_chars);
+    while i < n {
+        var v = values[i];
+        if v != v { v = 0.0; }
+        if v > 1.0 { v = 1.0; }
+        if v < -1.0 { v = -1.0; }
+        var q: i64 = 0;
+        // round to nearest
+        if v >= 0.0 {
+            q = ((v * 9999.0) + 0.5) as i64;
+        } else {
+            q = ((v * 9999.0) - 0.5) as i64;
+        }
+        let u = q + 10000; // 1..19999
+        push(sb, hb[u / 4096]);
+        push(sb, hb[(u / 256) % 16]);
+        push(sb, hb[(u / 16) % 16]);
+        push(sb, hb[u % 16]);
+        i += 1;
+    }
+    let encoded = bytes_from_i64_vec(&sb);
+    return bytes_as_text(&encoded);
+}
+
+pub fn embed_decode_vec(hex_str: &string) -> Vec[f64] {
+    var out: Vec[f64] = Vec[];
+    let raw = bytes(hex_str);
+    let n = len(raw);
+    let dim = n / 4;
+    var i = 0;
+    while i < dim {
+        let o = i * 4;
+        let u = (emb_hex_nibble(raw[o]) * 4096)
+            + (emb_hex_nibble(raw[o + 1]) * 256)
+            + (emb_hex_nibble(raw[o + 2]) * 16)
+            + emb_hex_nibble(raw[o + 3]);
+        push(out, to_f64(u - 10000) / 9999.0);
+        i += 1;
+    }
+    return out;
+}

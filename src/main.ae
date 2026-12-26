@@ -34,6 +34,8 @@ use "./status.ae";
 use "./setup.ae";
 use "./export.ae";
 use "./index.ae";
+use "./embed.ae";
+use "./hybrid.ae";
 use "./explain.ae";
 use "./eval.ae";
 use "./doctor.ae";
@@ -64,6 +66,7 @@ fn main_usage() {
     print("            [--save-baseline FILE] [--baseline FILE]");
     print("  explain   QUERY [--query TEXT] [--project-root DIR] [--file-filter PATH]");
     print("            [--event ID] [--limit 5] [--now TS] [--json]");
+    print("            [--embed-backend none|local-hash|openai] [--embed-endpoint URL] [--embed-model M] [--embed-dims N]");
     print("  mcp-serve");
     print("");
     print("global: --data-dir DIR (default: MEMLOG_DATA_DIR or .memlog)");
@@ -131,6 +134,11 @@ fn main_option_takes_value(name: &string) -> bool {
     if name == "--threshold" { return true; }
     if name == "--baseline" { return true; }
     if name == "--save-baseline" { return true; }
+    if name == "--embed-backend" { return true; }
+    if name == "--embed-endpoint" { return true; }
+    if name == "--embed-model" { return true; }
+    if name == "--embed-dims" { return true; }
+    if name == "--embed-timeout-ms" { return true; }
     return false;
 }
 
@@ -437,7 +445,13 @@ fn main_cmd_search(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
     let file_filter = flag_value_or(argv, "--file-filter", "");
     let limit = main_i64_option(argv, "--limit", 10);
     let now_ts = main_i64_option(argv, "--now", now_seconds());
-    let hits = memlog_search_at(data_dir, query, project_root, file_filter, limit, now_ts);
+    let embed_cfg = embed_config_resolve(argv);
+    var hits: Vec[MemHit] = Vec[];
+    if embed_cfg.enabled {
+        hits = memlog_search_hybrid_at(data_dir, query, project_root, file_filter, limit, now_ts, embed_cfg);
+    } else {
+        hits = memlog_search_at(data_dir, query, project_root, file_filter, limit, now_ts);
+    }
     if has_flag(argv, "--json") {
         print(memlog_hits_json(&hits));
         return;
@@ -529,7 +543,8 @@ fn main_cmd_sleep(argv: &Vec[string], data_dir: &string) -> () {
     }
     let force = has_flag(argv, "--force");
     let project_root = flag_value_or(argv, "--project-root", "");
-    let report = memlog_run_sleep(data_dir, mode, force, project_root);
+    let embed_cfg = embed_config_resolve(argv);
+    let report = memlog_run_sleep_embed(data_dir, mode, force, project_root, embed_cfg);
     if has_flag(argv, "--json") {
         print(sleep_run_report_to_json(&report));
     } else {
@@ -544,7 +559,8 @@ fn main_cmd_sleep(argv: &Vec[string], data_dir: &string) -> () {
             print(report.mode + " sleep: indexed=" + to_string(report.indexed)
             + " stale=" + to_string(report.stale)
             + " issues=" + to_string(report.l0_issues)
-            + " over_budget_files=" + to_string(report.l0_over_budget_files));
+            + " over_budget_files=" + to_string(report.l0_over_budget_files)
+            + " vec_written=" + to_string(report.vec_written));
         }
         var wi = 0;
         while wi < len(report.l0_warnings) {
@@ -828,14 +844,16 @@ fn main_cmd_explain(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         }
         ReadResult::Err(_) => {}
     }
-    let report = memlog_explain(
+    let embed_cfg = embed_config_resolve(argv);
+    let report = memlog_explain_with_embed(
         data_dir,
         main_owned(query),
         main_owned(project_root),
         main_owned(file_filter),
         main_owned(target_event_id),
         now_ts,
-        limit
+        limit,
+        embed_cfg
     );
     if has_flag(argv, "--json") {
         print(explain_to_json(&report));

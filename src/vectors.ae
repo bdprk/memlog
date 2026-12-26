@@ -1,0 +1,340 @@
+// Rebuildable L1 vector store (l1/vectors.dat) for optional hybrid search.
+// L2 remains the sole authority; vectors.dat can be deleted and rebuilt by sleep.
+
+use "./types.ae";
+use "./embed.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/fs_atomic.ae";
+use "../../ae/ae/std/core/json_value.ae";
+
+pub struct VectorSet {
+    ok: bool,
+    count: i64,
+    dim: i64,
+    model_tag: string,
+    ids: Vec[string],
+    flat: Vec[f64],
+}
+
+pub struct VecSyncReport {
+    written: i64,
+    total: i64,
+    dim: i64,
+    rebuilt: bool,
+    error: string,
+}
+
+pub fn vectors_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "vectors.dat");
+}
+
+pub fn vectors_meta_path(data_dir: &string) -> string {
+    return child(child(data_dir, "l1"), "vectors_meta.json");
+}
+
+fn vec_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+pub struct VecMetaInfo {
+    model_tag: string,
+    dim: i64,
+}
+
+fn vectors_read_meta(data_dir: &string) -> VecMetaInfo {
+    var info = VecMetaInfo { model_tag: "", dim: 0 };
+    let path = vectors_meta_path(data_dir);
+    if !exists(path) { return info; }
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let doc = json_parse(text);
+            if doc.ok && json_kind(&doc, doc.root) == 5 {
+                let mt = json_member(&doc, doc.root, "model_tag");
+                let dn = json_member(&doc, doc.root, "dim");
+                if dn >= 0 && json_kind(&doc, dn) == 2 {
+                    info.dim = json_number(&doc, dn) as i64;
+                }
+                if mt >= 0 && json_kind(&doc, mt) == 3 {
+                    info.model_tag = json_text(&doc, mt);
+                }
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return info;
+}
+
+fn vectors_write_meta(data_dir: &string, model_tag: &string, dim: i64, count: i64) -> bool {
+    let body = "{\"version\":1,\"model_tag\":" + json_quote(model_tag)
+        + ",\"dim\":" + to_string(dim)
+        + ",\"count\":" + to_string(count) + "}";
+    match write_atomic(vectors_meta_path(data_dir), body) {
+        StatusResult::Ok => { return true; }
+        StatusResult::Err(_) => { return false; }
+    }
+    return false;
+}
+
+fn vectors_is_retract_marker(ev: &Event) -> bool {
+    return starts_with(ev.tool_name, "retract:");
+}
+
+// Fast scan of existing event ids in vectors.dat without parsing hex payloads.
+fn vectors_scan_ids(path: &string) -> Map[string, i64] {
+    var seen: Map[string, i64] = map_new();
+    if !exists(path) { return seen; }
+    match read_text(path) {
+        ReadResult::Ok(text) => {
+            let rows = lines(text);
+            var i = 0;
+            while i < len(rows) {
+                let row = rows[i];
+                if len(row) > 12 {
+                    match find(row, "\"id\":\"") {
+                        IntResult::Ok(pos) => {
+                            let start = pos + 6;
+                            let rb = bytes(row);
+                            var end = start;
+                            while end < len(rb) && rb[end] != 34 {
+                                end += 1;
+                            }
+                            if end > start {
+                                let id = slice(row, start, end);
+                                seen[id] = 1;
+                            }
+                        }
+                        IntResult::Err(_) => {}
+                    }
+                }
+                i += 1;
+            }
+        }
+        ReadResult::Err(_) => {}
+    }
+    return seen;
+}
+
+fn vector_row_json(id: &string, dim: i64, hex: &string) -> string {
+    return "{\"id\":" + json_quote(id) + ",\"dim\":" + to_string(dim) + ",\"vec\":" + json_quote(hex) + "}";
+}
+
+fn vector_hex_chunk(flat: &Vec[f64], offset: i64, dim: i64) -> string {
+    var slice_v: Vec[f64] = Vec[];
+    var k = 0;
+    while k < dim {
+        push(slice_v, flat[offset + k]);
+        k += 1;
+    }
+    return embed_encode_vec(&slice_v);
+}
+
+pub fn vectors_sync(data_dir: &string, events: &Vec[Event], cfg: &EmbedConfig, force_full: bool) -> VecSyncReport {
+    var report = VecSyncReport { written: 0, total: 0, dim: cfg.dims, rebuilt: false, error: "" };
+    if !cfg.enabled {
+        return report;
+    }
+    let path = vectors_path(data_dir);
+    let model_tag = embed_model_tag(cfg);
+    let meta = vectors_read_meta(data_dir);
+    let meta_dim = meta.dim;
+    let stored_tag = slice(meta.model_tag, 0, len(meta.model_tag));
+    let full = force_full || stored_tag != model_tag;
+
+    var pending_events: Vec[string] = Vec[];
+    var pending_ids: Vec[string] = Vec[];
+    if !full {
+        let existing_ids = vectors_scan_ids(path);
+        let existing_count = len(keys(existing_ids));
+        var i = 0;
+        while i < len(events) {
+            let id = slice(events[i].id, 0, len(events[i].id));
+            if !vectors_is_retract_marker(&events[i]) {
+                var known = false;
+                match map_get(existing_ids, id) {
+                    IntResult::Ok(_) => { known = true; }
+                    IntResult::Err(_) => {}
+                }
+                if !known && len(events[i].content) > 0 {
+                    push(pending_ids, id);
+                    push(pending_events, vec_copy(events[i].content));
+                }
+            }
+            i += 1;
+        }
+        // Build appended lines and append atomically under caller's sleep lock.
+        var new_lines: Vec[string] = Vec[];
+        var dim = meta_dim;
+        if dim <= 0 { dim = cfg.dims; }
+        var pos = 0;
+        while pos < len(pending_events) {
+            var batch: Vec[string] = Vec[];
+            var b = 0;
+            while b < 64 && pos + b < len(pending_events) {
+                push(batch, vec_copy(pending_events[pos + b]));
+                b += 1;
+            }
+            let emb_r = embed_texts_flat(cfg, data_dir, &batch);
+            if !emb_r.ok {
+                report.error = slice(emb_r.error, 0, len(emb_r.error));
+                return report;
+            }
+            let bn = len(batch);
+            if bn > 0 { dim = len(emb_r.flat) / bn; }
+            var j = 0;
+            while j < bn {
+                let hex = vector_hex_chunk(&emb_r.flat, j * dim, dim);
+                push(new_lines, vector_row_json(pending_ids[pos + j], dim, hex));
+                j += 1;
+            }
+            report.written += bn;
+            pos += 64;
+        }
+        report.dim = dim;
+        if len(new_lines) > 0 {
+            var body = join(new_lines, "\n") + "\n";
+            match append_text(path, body) {
+                WriteResult::Ok(_) => {}
+                WriteResult::Err(reason) => {
+                    report.error = "vectors.dat append failed: " + reason;
+                    return report;
+                }
+            }
+        }
+        let _wmeta = vectors_write_meta(data_dir, model_tag, dim, existing_count + report.written);
+        report.total = existing_count + report.written;
+        return report;
+    }
+
+    // Full rebuild / compaction path (deep sleep or model switch): dedup by event id, last non-retract wins? Keep chronological first occurrence.
+    var seen_ids: Map[string, i64] = map_new();
+    var all_ids: Vec[string] = Vec[];
+    var all_texts: Vec[string] = Vec[];
+    var ei = 0;
+    while ei < len(events) {
+        if !vectors_is_retract_marker(&events[ei]) && len(events[ei].content) > 0 {
+            let id = slice(events[ei].id, 0, len(events[ei].id));
+            var dup = false;
+            match map_get(seen_ids, id) {
+                IntResult::Ok(_) => { dup = true; }
+                IntResult::Err(_) => {}
+            }
+            if !dup {
+                seen_ids[id] = 1;
+                push(all_ids, id);
+                push(all_texts, vec_copy(events[ei].content));
+            }
+        }
+        ei += 1;
+    }
+    var out_lines: Vec[string] = Vec[];
+    var full_dim = cfg.dims;
+    if full_dim <= 0 { full_dim = meta_dim; }
+    var p2 = 0;
+    while p2 < len(all_texts) {
+        var batch2: Vec[string] = Vec[];
+        var b2 = 0;
+        while b2 < 64 && p2 + b2 < len(all_texts) {
+            push(batch2, vec_copy(all_texts[p2 + b2]));
+            b2 += 1;
+        }
+        let emb_r2 = embed_texts_flat(cfg, data_dir, &batch2);
+        if !emb_r2.ok {
+            report.error = slice(emb_r2.error, 0, len(emb_r2.error));
+            return report;
+        }
+        let bn2 = len(batch2);
+        if bn2 > 0 { full_dim = len(emb_r2.flat) / bn2; }
+        var j2 = 0;
+        while j2 < bn2 {
+            let hex2 = vector_hex_chunk(&emb_r2.flat, j2 * full_dim, full_dim);
+            push(out_lines, vector_row_json(all_ids[p2 + j2], full_dim, hex2));
+            j2 += 1;
+        }
+        report.written += bn2;
+        p2 += 64;
+    }
+    var body_all = "";
+    if len(out_lines) > 0 {
+        body_all = join(out_lines, "\n") + "\n";
+    }
+    match write_atomic(path, body_all) {
+        StatusResult::Ok => {}
+        StatusResult::Err(reason_w) => {
+            report.error = "vectors.dat write failed: " + reason_w;
+            return report;
+        }
+    }
+    report.dim = full_dim;
+    report.rebuilt = true;
+    report.total = len(all_ids);
+    if report.total == 0 { report.total = report.written; }
+    let _wm2 = vectors_write_meta(data_dir, model_tag, full_dim, report.written);
+    return report;
+}
+
+pub fn vectors_load(data_dir: &string, expected_model_tag: &string) -> VectorSet {
+    var vs = VectorSet {
+        ok: false,
+        count: 0,
+        dim: 0,
+        model_tag: "",
+        ids: Vec[],
+        flat: Vec[],
+    };
+    let meta_path = vectors_meta_path(data_dir);
+    if !exists(meta_path) || !exists(vectors_path(data_dir)) {
+        return vs;
+    }
+    let meta = vectors_read_meta(data_dir);
+    let dim = meta.dim;
+    let stored_tag = slice(meta.model_tag, 0, len(meta.model_tag));
+    if stored_tag != expected_model_tag || dim <= 0 {
+        return vs;
+    }
+    match read_text(vectors_path(data_dir)) {
+        ReadResult::Ok(text) => {
+            let rows = lines(text);
+            var seen: Map[string, i64] = map_new();
+            var i = 0;
+            while i < len(rows) {
+                let row = trim(rows[i]);
+                if len(row) > 0 {
+                    let doc = json_parse(row);
+                    if doc.ok && json_kind(&doc, doc.root) == 5 {
+                        let idn = json_member(&doc, doc.root, "id");
+                        let vn = json_member(&doc, doc.root, "vec");
+                        if idn >= 0 && vn >= 0 && json_kind(&doc, idn) == 3 && json_kind(&doc, vn) == 3 {
+                            let id = json_text(&doc, idn);
+                            var dup = false;
+                            match map_get(seen, id) {
+                                IntResult::Ok(_) => { dup = true; }
+                                IntResult::Err(_) => {}
+                            }
+                            if !dup {
+                                seen[id] = 1;
+                                let hex = json_text(&doc, vn);
+                                let row_vec = embed_decode_vec(hex);
+                                let got_dim = len(row_vec);
+                                if got_dim == dim {
+                                    push(vs.ids, id);
+                                    var rk = 0;
+                                    while rk < got_dim {
+                                        push(vs.flat, row_vec[rk]);
+                                        rk += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            vs.count = len(vs.ids);
+            vs.dim = dim;
+            vs.model_tag = stored_tag;
+            vs.ok = vs.count > 0 && len(vs.flat) == vs.count * dim;
+        }
+        ReadResult::Err(_) => {}
+    }
+    return vs;
+}

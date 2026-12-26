@@ -929,6 +929,140 @@ try {
         Assert-True (@($wEx.docs | Where-Object { $_.event_id -eq $wtEvtId }).Count -ge 1) "explain --project-root finds cross-worktree event when given $prArg"
     }
 
+
+    # 17. Optional hybrid search (local-hash + external OpenAI-compatible HTTP + vectors.dat incremental/compaction)
+    $script:StepCount++
+    $HybData = Join-Path $script:TempRoot 'hyb_data'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $HybData
+    $h1 = (Invoke-Memlog -Arguments @('record', '--content', 'hybTopicAlpha 事件驱动同步队列 消除轮询延迟', '--project-root', $RepoA, '--role', 'decision') -DataDir $HybData).StdOut.Trim()
+    $h2 = (Invoke-Memlog -Arguments @('record', '--content', 'hybTopicBeta 本地优先只追加日志 存储层架构', '--project-root', $RepoA, '--role', 'decision') -DataDir $HybData).StdOut.Trim()
+    $h3 = (Invoke-Memlog -Arguments @('record', '--content', 'hybTopicGamma 无关界面配色 按钮圆角讨论', '--project-root', $RepoA, '--role', 'assistant') -DataDir $HybData).StdOut.Trim()
+    $h4 = (Invoke-Memlog -Arguments @('record', '--content', 'retractInHybToken 事件驱动同步向量通道测试', '--project-root', $RepoA, '--role', 'decision') -DataDir $HybData).StdOut.Trim()
+
+    $defaultExplain = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动 同步', '--project-root', $RepoA, '--now', '1800000000', '--json') -DataDir $HybData).StdOut 'default explain before hybrid'
+    Assert-True ($defaultExplain.hybrid_enabled -eq $false -and $defaultExplain.vector_active -eq $false) 'default explain keeps hybrid disabled by default'
+
+    $l2BeforeVec = Get-Sha256OfFile (Join-Path $HybData 'l2\events.jsonl')
+    $slV = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('sleep', '--shallow', '--embed-backend', 'local-hash', '--json') -DataDir $HybData).StdOut 'sleep with local-hash vectors'
+    Assert-True ($slV.executed -eq $true -and $slV.vec_written -eq 4 -and $slV.vec_error -eq '') 'shallow sleep generates 4 local-hash vectors into vectors.dat'
+    $vecPath = Join-Path $HybData 'l1\vectors.dat'
+    Assert-True (Test-Path -LiteralPath $vecPath) 'l1/vectors.dat exists after embedding sleep'
+    Assert-True ((Get-Sha256OfFile (Join-Path $HybData 'l2\events.jsonl')) -eq $l2BeforeVec) 'embedding sleep never modifies L2'
+
+    $retH4Marker = (Invoke-Memlog -Arguments @('retract', '--event', $h4, '--reason', 'hyb retract check', '--project-root', $RepoA) -DataDir $HybData).StdOut.Trim()
+
+    $sHyb = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', '事件驱动 同步', '--project-root', $RepoA, '--embed-backend', 'local-hash', '--json') -DataDir $HybData).StdOut 'hybrid search')
+    Assert-True ($sHyb.Count -ge 1 -and @($sHyb | Where-Object { $_.event_id -eq $h1 }).Count -ge 1) 'hybrid search returns matching memory'
+    Assert-True (@($sHyb | Where-Object { $_.event_id -eq $h4 }).Count -eq 0) 'hybrid search excludes retracted event even when its vector exists in vectors.dat'
+
+    $exHyb = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动 同步', '--project-root', $RepoA, '--embed-backend', 'local-hash', '--limit', '5', '--now', '1800000000', '--json') -DataDir $HybData).StdOut 'hybrid explain'
+    Assert-True ($exHyb.hybrid_enabled -eq $true -and $exHyb.vector_active -eq $true) 'hybrid explain reports hybrid_enabled and vector_active true'
+    Assert-True ($exHyb.embed_backend -eq 'local-hash:local-hash-384') 'explain reports embed_backend model tag'
+    Assert-True (@($exHyb.docs).Count -ge 1 -and @($exHyb.docs).Count -le 5) 'hybrid explain respects --limit'
+    foreach ($hd in $exHyb.docs) {
+        foreach ($f in @('bm25_rank', 'vector_rank', 'vector_score', 'rrf_score')) {
+            Assert-True ($hd.PSObject.Properties.Name -contains $f) "hybrid explain doc includes $f"
+        }
+        Assert-True ($hd.vector_rank -ge 1 -and $hd.rrf_score -gt 0) 'hybrid active doc has positive vector_rank and rrf_score'
+    }
+    $prevRrf = [double]::MaxValue
+    foreach ($hd in $exHyb.docs) {
+        Assert-True ([double]$hd.rrf_score -le $prevRrf + 1e-12) 'hybrid explain docs ordered by descending rrf_score'
+        $prevRrf = [double]$hd.rrf_score
+        $bmDoc = @($defaultExplain.docs | Where-Object { $_.event_id -eq $hd.event_id } | Select-Object -First 1)
+        if ($bmDoc.Count -eq 1) {
+            Assert-True ([Math]::Abs([double]$hd.final_score - [double]$bmDoc[0].final_score) -lt 1e-9) 'hybrid explain still reports identical BM25 final_score kernel value'
+        }
+    }
+    $exHybTarget = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动 同步', '--event', $h4, '--project-root', $RepoA, '--embed-backend', 'local-hash', '--json') -DataDir $HybData).StdOut 'hybrid explain retracted target'
+    Assert-True ($exHybTarget.target.filter_reason -eq 'retracted' -and $exHybTarget.target.vector_rank -eq 0 -and [double]$exHybTarget.target.vector_score -eq 0.0) 'hybrid explain retracted target has filter_reason=retracted and zero vector rank'
+
+    $h5 = (Invoke-Memlog -Arguments @('record', '--content', 'hybDeltaOnlyToken incremental vector append check', '--project-root', $RepoA, '--role', 'decision') -DataDir $HybData).StdOut.Trim()
+    $slV2 = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('sleep', '--shallow', '--embed-backend', 'local-hash', '--json') -DataDir $HybData).StdOut 'second vector sleep'
+    Assert-True ($slV2.vec_written -eq 1 -and $slV2.vec_error -eq '') 'shallow sleep only embeds newly added events incrementally (1 new vector)'
+
+    $slDeepV = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('sleep', '--deep', '--embed-backend', 'local-hash', '--json') -DataDir $HybData).StdOut 'deep sleep vector compaction'
+    Assert-True ($slDeepV.vec_written -ge 5 -and $slDeepV.vec_error -eq '') 'deep sleep rebuilds/compacts vector store'
+    $vecLines = @(Get-Content -LiteralPath $vecPath -Encoding UTF8 | Where-Object { $_.Trim().Length -gt 0 })
+    $vecJoined = ($vecLines -join "`n")
+    Assert-True ($vecLines.Count -eq 5 -and -not $vecJoined.Contains($retH4Marker)) 'compacted vectors.dat has exactly 5 non-marker events and excludes retract marker rows'
+
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $freePort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    $srvState = [hashtable]::Synchronized(@{ stop = $false; lastError = ''; count = 0 })
+
+    $srvCode = @'
+param($l, $st)
+$served = 0
+while (-not $st.stop) {
+    if ($l.Pending()) {
+        $client = $l.AcceptTcpClient()
+        try {
+            $stream = $client.GetStream()
+            $stream.ReadTimeout = 5000
+            $ms = [System.IO.MemoryStream]::new()
+            $tmp = New-Object byte[] 8192
+            $headEnd = -1
+            while ($headEnd -lt 0) {
+                $rn = $stream.Read($tmp, 0, $tmp.Length)
+                if ($rn -le 0) { throw 'client closed before headers' }
+                $ms.Write($tmp, 0, $rn)
+                $allB = $ms.ToArray()
+                for ($k = 0; $k -le $allB.Length - 4; $k++) {
+                    if ($allB[$k] -eq 13 -and $allB[$k+1] -eq 10 -and $allB[$k+2] -eq 13 -and $allB[$k+3] -eq 10) { $headEnd = $k; break }
+                }
+            }
+            $hdrText = [System.Text.Encoding]::ASCII.GetString($ms.ToArray(), 0, $headEnd)
+            $cl = 0
+            if ($hdrText -match 'Content-Length: (\d+)') { $cl = [int]$Matches[1] }
+            while (($ms.Length - ($headEnd + 4)) -lt $cl) {
+                $rn2 = $stream.Read($tmp, 0, $tmp.Length)
+                if ($rn2 -le 0) { break }
+                $ms.Write($tmp, 0, $rn2)
+            }
+            $reqBody = [System.Text.Encoding]::UTF8.GetString($ms.ToArray(), $headEnd + 4, $cl)
+            $reqJson = $reqBody | ConvertFrom-Json
+            $n = @($reqJson.input).Count
+            $items = @()
+            for ($i = 0; $i -lt $n; $i++) { $items += @{ index = $i; embedding = @(0.6, 0.8, 0.0, 0.0) } }
+            $respBody = (@{ data = $items } | ConvertTo-Json -Compress -Depth 5)
+            $respBytes = [System.Text.Encoding]::UTF8.GetBytes($respBody)
+            $hdr = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($respBytes.Length)`r`nConnection: close`r`n`r`n"
+            $hb = [System.Text.Encoding]::ASCII.GetBytes($hdr)
+            $stream.Write($hb, 0, $hb.Length)
+            $stream.Write($respBytes, 0, $respBytes.Length)
+            $served++
+        } catch { $st.lastError = $_.Exception.Message } finally { try { $client.Close() } catch {}; $st.count = $st.count + 1 }
+    } else {
+        Start-Sleep -Milliseconds 10
+    }
+}
+return $served
+'@
+
+    $httpPs = [System.Management.Automation.PowerShell]::Create()
+    $null = $httpPs.AddScript($srvCode).AddArgument($listener).AddArgument($srvState)
+    $httpAsync = $httpPs.BeginInvoke()
+    try {
+        $epUrl = "http://127.0.0.1:$freePort/v1/embeddings"
+        $slO = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('sleep', '--shallow', '--embed-backend', 'openai', '--embed-endpoint', $epUrl, '--embed-model', 'e2e-emb-4d', '--json') -DataDir $HybData).StdOut 'sleep openai backend'
+        Assert-True ($slO.vec_error -eq '') "external openai-compatible HTTP embedding sleep succeeds without error (got $($slO.vec_error); srvCount=$($srvState.count) srvErr=$($srvState.lastError))"
+        $exO = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动 同步', '--project-root', $RepoA, '--embed-backend', 'openai', '--embed-endpoint', $epUrl, '--embed-model', 'e2e-emb-4d', '--json') -DataDir $HybData).StdOut 'explain openai backend'
+        Assert-True ($exO.vector_active -eq $true -and $exO.embed_backend -eq 'openai:e2e-emb-4d') 'external openai HTTP backend activates vector channel in explain'
+        Assert-True (@($exO.docs | Where-Object { $_.vector_rank -ge 1 -and $_.rrf_score -gt 0 }).Count -ge 1) 'external openai vector hits carry vector_rank and rrf_score'
+
+        $exFallback = ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('explain', '事件驱动', '--project-root', $RepoA, '--embed-backend', 'openai', '--embed-endpoint', 'http://127.0.0.1:1/v1/embeddings', '--embed-model', 'e2e-emb-4d', '--json') -DataDir $HybData).StdOut 'openai fallback explain'
+        Assert-True ($exFallback.hybrid_enabled -eq $true -and $exFallback.vector_active -eq $false -and $exFallback.hybrid_note.Length -gt 0) 'unreachable external embed backend falls back to BM25 with hybrid_note'
+        Assert-True (@($exFallback.docs).Count -ge 1) 'fallback explain still returns BM25 docs'
+    } finally {
+        $srvState.stop = $true
+        $listener.Stop()
+        try { $null = $httpPs.EndInvoke($httpAsync) } catch {}
+        $httpPs.Dispose()
+    }
+
+
     Write-Host ""
     Write-Host "============================================================"
     Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"

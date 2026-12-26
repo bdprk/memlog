@@ -1,0 +1,284 @@
+// Optional hybrid retrieval combining BM25 with vector cosine similarity via RRF.
+// Disabled by default; default search/explain keep pure BM25 final_score semantics.
+
+use "./types.ae";
+use "./index.ae";
+use "./embed.ae";
+use "./vectors.ae";
+use "./ingest.ae";
+use "../../ae/ae/std/std/str_bytes.ae";
+
+pub struct HybridOutcome {
+    enabled: bool,
+    active: bool,
+    note: string,
+    model_tag: string,
+    dim: i64,
+    fused_hits: Vec[SearchHit],
+    bm25_ranks: Map[string, i64],
+    vector_ranks: Map[string, i64],
+    vector_scores: Map[string, f64],
+    rrf_scores: Map[string, f64],
+    target_vector_rank: i64,
+    target_vector_score: f64,
+}
+
+pub struct VecTargetInfo {
+    rank: i64,
+    score: f64,
+}
+
+fn hyb_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn hyb_top_search_hits(cands: &Vec[SearchHit], limit: i64) -> Vec[SearchHit] {
+    var out: Vec[SearchHit] = Vec[];
+    let n = len(cands);
+    if limit <= 0 || n == 0 {
+        return out;
+    }
+    var used: Vec[bool] = Vec[];
+    var i = 0;
+    while i < n {
+        push(used, false);
+        i += 1;
+    }
+    var take = limit;
+    if n < take { take = n; }
+    var picked = 0;
+    while picked < take {
+        var best = 0;
+        var has_best = false;
+        var r = 0;
+        while r < n {
+            if !used[r] {
+                if !has_best || cands[r].score > cands[best].score {
+                    best = r;
+                    has_best = true;
+                }
+            }
+            r += 1;
+        }
+        if has_best {
+            used[best] = true;
+            push(out, SearchHit {
+                event_id: slice(cands[best].event_id, 0, len(cands[best].event_id)),
+                session_id: slice(cands[best].session_id, 0, len(cands[best].session_id)),
+                project_root: slice(cands[best].project_root, 0, len(cands[best].project_root)),
+                timestamp: cands[best].timestamp,
+                score: cands[best].score,
+                stale: cands[best].stale,
+                snippet: slice(cands[best].snippet, 0, len(cands[best].snippet)),
+                touched_files: slice(cands[best].touched_files, 0, len(cands[best].touched_files)),
+            });
+        }
+        picked += 1;
+    }
+    return out;
+}
+
+pub fn hybrid_normalize_root(project_root: &string) -> string {
+    let t = trim(project_root);
+    if len(t) == 0 {
+        return "";
+    }
+    return normalize_project_root(t);
+}
+
+fn hyb_build_bm25_ranks(bm25_cands: &Vec[SearchHit]) -> Map[string, i64] {
+    var ranks: Map[string, i64] = map_new();
+    var bi = 0;
+    while bi < len(bm25_cands) {
+        let bid = slice(bm25_cands[bi].event_id, 0, len(bm25_cands[bi].event_id));
+        ranks[bid] = bi + 1;
+        bi += 1;
+    }
+    return ranks;
+}
+
+fn hyb_build_doc_pos(idx: &MemoryIndex) -> Map[string, i64] {
+    var doc_pos: Map[string, i64] = map_new();
+    var di = 0;
+    while di < len(idx.docs) {
+        let did = slice(idx.docs[di].event_id, 0, len(idx.docs[di].event_id));
+        doc_pos[did] = di;
+        di += 1;
+    }
+    return doc_pos;
+}
+
+fn hyb_collect_vec_cands(
+idx: &MemoryIndex,
+vs: &VectorSet,
+qvec: &Vec[f64],
+pr_norm: &string,
+ff: &string
+) -> Vec[SearchHit] {
+    var doc_pos = hyb_build_doc_pos(idx);
+    var vec_cands: Vec[SearchHit] = Vec[];
+    var vi = 0;
+    while vi < vs.count {
+        let vid = slice(vs.ids[vi], 0, len(vs.ids[vi]));
+        var doc_i = -1;
+        match map_get(doc_pos, vid) {
+            IntResult::Ok(p) => { doc_i = p; }
+            IntResult::Err(_) => {}
+        }
+        if doc_i >= 0 && index_doc_visible(idx, doc_i, pr_norm, ff) {
+            let raw_sim = embed_cosine(qvec, 0, &vs.flat, vi * vs.dim, vs.dim);
+            var weight = 1.0;
+            if idx.docs[doc_i].stale { weight = weight * 0.45; }
+            weight = weight * index_superseded_factor_of(idx, idx.docs[doc_i].event_id);
+            let adj = raw_sim * weight;
+            if adj > 0.0 {
+                push(vec_cands, SearchHit {
+                    event_id: slice(idx.docs[doc_i].event_id, 0, len(idx.docs[doc_i].event_id)),
+                    session_id: slice(idx.docs[doc_i].session_id, 0, len(idx.docs[doc_i].session_id)),
+                    project_root: slice(idx.docs[doc_i].project_root, 0, len(idx.docs[doc_i].project_root)),
+                    timestamp: idx.docs[doc_i].timestamp,
+                    score: adj,
+                    stale: idx.docs[doc_i].stale,
+                    snippet: slice(idx.docs[doc_i].snippet, 0, len(idx.docs[doc_i].snippet)),
+                    touched_files: slice(idx.docs[doc_i].touched_files, 0, len(idx.docs[doc_i].touched_files)),
+                });
+            }
+        }
+        vi += 1;
+    }
+    return vec_cands;
+}
+
+fn hyb_vec_ranks_map(vec_top: &Vec[SearchHit]) -> Map[string, i64] {
+    var ranks: Map[string, i64] = map_new();
+    var i = 0;
+    while i < len(vec_top) {
+        let vid = slice(vec_top[i].event_id, 0, len(vec_top[i].event_id));
+        ranks[vid] = i + 1;
+        i += 1;
+    }
+    return ranks;
+}
+
+fn hyb_vec_scores_map(vec_top: &Vec[SearchHit]) -> Map[string, f64] {
+    var scores: Map[string, f64] = f64map_new();
+    var i = 0;
+    while i < len(vec_top) {
+        let vid = slice(vec_top[i].event_id, 0, len(vec_top[i].event_id));
+        scores[vid] = vec_top[i].score;
+        i += 1;
+    }
+    return scores;
+}
+
+fn hyb_rrf_scores_map(fused: &Vec[SearchHit]) -> Map[string, f64] {
+    var scores: Map[string, f64] = f64map_new();
+    var i = 0;
+    while i < len(fused) {
+        let fid = slice(fused[i].event_id, 0, len(fused[i].event_id));
+        scores[fid] = fused[i].score;
+        i += 1;
+    }
+    return scores;
+}
+
+fn hyb_target_vec_info(vec_cands: &Vec[SearchHit], target_id: &string, vranks: &Map[string, i64]) -> VecTargetInfo {
+    var info = VecTargetInfo { rank: 0, score: 0.0 };
+    if len(target_id) == 0 {
+        return info;
+    }
+    var ti = 0;
+    while ti < len(vec_cands) {
+        if vec_cands[ti].event_id == target_id {
+            info.score = vec_cands[ti].score;
+            var ahead = 0;
+            var tj = 0;
+            while tj < len(vec_cands) {
+                if vec_cands[tj].score > info.score { ahead += 1; }
+                tj += 1;
+            }
+            info.rank = ahead + 1;
+        }
+        ti += 1;
+    }
+    match map_get(vranks, target_id) {
+        IntResult::Ok(rk) => { info.rank = rk; }
+        IntResult::Err(_) => {}
+    }
+    return info;
+}
+
+pub fn hybrid_search_with_index(
+idx: &MemoryIndex,
+data_dir: &string,
+query: &string,
+project_root: &string,
+file_filter: &string,
+now_ts: i64,
+limit: i64,
+cfg: &EmbedConfig,
+target_event_id: &string
+) -> HybridOutcome {
+    var pr_norm = hybrid_normalize_root(project_root);
+    var ff = hyb_copy(file_filter);
+    var cand_k = limit * 20;
+    if cand_k < 200 { cand_k = 200; }
+
+    let bm25_cands = index_search(idx, hyb_copy(query), hyb_copy(pr_norm), hyb_copy(ff), now_ts, cand_k);
+    var bm25_ranks = hyb_build_bm25_ranks(&bm25_cands);
+    var vector_ranks: Map[string, i64] = map_new();
+    var vector_scores: Map[string, f64] = f64map_new();
+    var rrf_scores: Map[string, f64] = f64map_new();
+    let bm25_top = index_search(idx, hyb_copy(query), hyb_copy(pr_norm), hyb_copy(ff), now_ts, limit);
+    var fused_hits: Vec[SearchHit] = bm25_top;
+
+    var active = false;
+    var note = "";
+    var model_tag = "";
+    var dim = 0;
+    var t_vrank = 0;
+    var t_vscore = 0.0;
+
+    if cfg.enabled {
+        model_tag = embed_model_tag(cfg);
+        let vs = vectors_load(data_dir, model_tag);
+        if !vs.ok {
+            note = "vectors.dat missing, empty, or model mismatch (run sleep with --embed-backend)";
+        } else {
+            dim = vs.dim;
+            let qres = embed_query_vector(cfg, data_dir, query);
+            if !qres.ok {
+                note = "query embedding failed: " + slice(qres.error, 0, len(qres.error));
+            } else if len(qres.flat) != vs.dim {
+                note = "query vector dim mismatch with vectors.dat";
+            } else {
+                let vec_cands = hyb_collect_vec_cands(idx, &vs, &qres.flat, pr_norm, ff);
+                let vec_top = hyb_top_search_hits(&vec_cands, cand_k);
+                vector_ranks = hyb_vec_ranks_map(&vec_top);
+                vector_scores = hyb_vec_scores_map(&vec_top);
+                let tinfo = hyb_target_vec_info(&vec_cands, target_event_id, &vector_ranks);
+                t_vrank = tinfo.rank;
+                t_vscore = tinfo.score;
+                let fused = index_rrf_fuse(&bm25_cands, &vec_top, 60.0, limit);
+                rrf_scores = hyb_rrf_scores_map(&fused);
+                fused_hits = fused;
+                active = true;
+            }
+        }
+    }
+
+    return HybridOutcome {
+        enabled: cfg.enabled,
+        active: active,
+        note: note,
+        model_tag: model_tag,
+        dim: dim,
+        fused_hits: fused_hits,
+        bm25_ranks: bm25_ranks,
+        vector_ranks: vector_ranks,
+        vector_scores: vector_scores,
+        rrf_scores: rrf_scores,
+        target_vector_rank: t_vrank,
+        target_vector_score: t_vscore,
+    };
+}

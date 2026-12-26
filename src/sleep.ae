@@ -5,6 +5,8 @@ use "./profile.ae";
 use "./store.ae";
 use "./ingest.ae";
 use "./index.ae";
+use "./embed.ae";
+use "./vectors.ae";
 use "../../ae/ae/std/core/json_value.ae";
 use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/std/fs_atomic.ae";
@@ -2413,6 +2415,8 @@ pub struct SleepRunReport {
     action: string,
     requested_mode: string,
     new_sessions_since_deep: i64,
+    vec_written: i64,
+    vec_error: string,
 }
 
 pub fn sleep_run_report_to_json(report: &SleepRunReport) -> string {
@@ -2435,6 +2439,8 @@ pub fn sleep_run_report_to_json(report: &SleepRunReport) -> string {
         + ",\"new_events\":" + to_string(report.new_events)
         + ",\"new_sessions\":" + to_string(report.new_sessions)
         + ",\"new_sessions_since_deep\":" + to_string(report.new_sessions_since_deep)
+        + ",\"vec_written\":" + to_string(report.vec_written)
+        + ",\"vec_error\":" + json_quote(report.vec_error)
         + ",\"last_shallow_ts\":" + to_string(report.last_shallow_ts)
         + ",\"last_deep_ts\":" + to_string(report.last_deep_ts)
         + "}";
@@ -2770,6 +2776,8 @@ fn sleep_empty_run_report(mode: &string) -> SleepRunReport {
         action: "none",
         requested_mode: sleep_copy(mode),
         new_sessions_since_deep: 0,
+        vec_written: 0,
+        vec_error: "",
     };
 }
 
@@ -2800,3 +2808,42 @@ pub fn memlog_run_sleep(data_dir: &string, mode: &string, force: bool, project_r
     sleep_lock_release(&mut lock);
     return report;
 }
+
+
+pub fn memlog_run_sleep_embed(
+data_dir: &string,
+mode: &string,
+force: bool,
+project_root: &string,
+embed_cfg: EmbedConfig
+) -> SleepRunReport {
+    if !embed_cfg.enabled {
+        return memlog_run_sleep(data_dir, mode, force, project_root);
+    }
+    let l1 = child(data_dir, "l1");
+    if !is_dir(l1) { let _m1 = mkdir(l1); }
+    let l2 = l2_dir(data_dir);
+    if !is_dir(l2) { let _m2 = mkdir(l2); }
+    var run_mode = to_lower_ascii(trim(mode));
+    if len(run_mode) == 0 { run_mode = "shallow"; }
+    var lock = sleep_lock_acquire(data_dir, sleep_default_lock_timeout());
+    var report = sleep_empty_run_report(run_mode);
+    if !lock.acquired {
+        report.executed = false;
+        report.skipped = true;
+        report.reason = "sleep lock is held by another process";
+        report.locked = true;
+        report.action = "skipped";
+    } else {
+        report = sleep_run_locked(data_dir, run_mode, force, project_root);
+        if report.executed && !report.skipped {
+            let events = load_events_from_data_dir(data_dir);
+            let vs = vectors_sync(data_dir, &events, &embed_cfg, run_mode == "deep");
+            report.vec_written = vs.written;
+            report.vec_error = vec_copy_safe(vs.error);
+        }
+    }
+    sleep_lock_release(&mut lock);
+    return report;
+}
+fn vec_copy_safe(t: &string) -> string { return slice(t, 0, len(t)); }

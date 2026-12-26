@@ -29,6 +29,8 @@ use "./ingest.ae";
 use "./profile.ae";
 use "./sleep.ae";
 use "./index.ae";
+use "./embed.ae";
+use "./hybrid.ae";
 use "./tokenizer.ae";
 
 // ---------------------------------------------------------------------------
@@ -2434,4 +2436,33 @@ pub fn memlog_mcp_serve(data_dir: &string) -> i64 {
         }
     }
     return 0;
+}
+
+pub fn memlog_search_hybrid_at(
+data_dir: &string,
+query: &string,
+project_root: &string,
+file_filter: &string,
+limit: i64,
+now_ts: i64,
+embed_cfg: EmbedConfig
+) -> Vec[MemHit] {
+    let idx = memlog_build_index(data_dir);
+    let out = hybrid_search_with_index(&idx, data_dir, query, project_root, file_filter, now_ts, limit, &embed_cfg, "");
+    var hits: Vec[MemHit] = Vec[];
+    var i = 0;
+    while i < len(out.fused_hits) {
+        push(hits, MemHit {
+            event_id: mem_owned(out.fused_hits[i].event_id),
+            session_id: mem_owned(out.fused_hits[i].session_id),
+            project_root: mem_owned(out.fused_hits[i].project_root),
+            timestamp: out.fused_hits[i].timestamp,
+            score: out.fused_hits[i].score,
+            stale: out.fused_hits[i].stale,
+            snippet: mem_owned(out.fused_hits[i].snippet),
+            touched_files: mem_owned(out.fused_hits[i].touched_files),
+        });
+        i += 1;
+    }
+    return hits;
 }

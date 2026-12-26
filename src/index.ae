@@ -52,6 +52,10 @@ pub struct ExplainDoc {
     timestamp: i64,
     touched_files: string,
     snippet: string,
+    bm25_rank: i64,
+    vector_rank: i64,
+    vector_score: f64,
+    rrf_score: f64,
     score: ExplainScore,
 }
 
@@ -61,6 +65,10 @@ pub struct ExplainTarget {
     found: bool,
     filter_reason: string,
     rank: i64,
+    bm25_rank: i64,
+    vector_rank: i64,
+    vector_score: f64,
+    rrf_score: f64,
     score: ExplainScore,
 }
 
@@ -70,6 +78,10 @@ pub struct ExplainResult {
     candidate_docs: i64,
     matched_docs: i64,
     avgdl: f64,
+    hybrid_enabled: bool,
+    vector_active: bool,
+    embed_backend: string,
+    hybrid_note: string,
     docs: Vec[ExplainDoc],
     target: ExplainTarget,
 }
@@ -390,6 +402,28 @@ file_filter: &string
     return true;
 }
 
+pub fn index_doc_visible(
+idx: &MemoryIndex,
+doc_index: i64,
+project_root: &string,
+file_filter: &string
+) -> bool {
+    if doc_index < 0 || doc_index >= len(idx.docs) {
+        return false;
+    }
+    return index_doc_passes_filter(idx, doc_index, project_root, file_filter);
+}
+
+pub fn index_superseded_factor_of(idx: &MemoryIndex, event_id: &string) -> f64 {
+    match map_get(idx.superseded_ids, event_id) {
+        IntResult::Ok(flag) => {
+            if flag != 0 { return 0.20; }
+        }
+        IntResult::Err(_) => {}
+    }
+    return 1.0;
+}
+
 pub fn explain_empty_score() -> ExplainScore {
     return ExplainScore {
         bm25_raw: 0.0,
@@ -569,6 +603,10 @@ pub fn copy_explain_doc(doc: &ExplainDoc) -> ExplainDoc {
         timestamp: doc.timestamp,
         touched_files: slice(doc.touched_files, 0, len(doc.touched_files)),
         snippet: slice(doc.snippet, 0, len(doc.snippet)),
+        bm25_rank: doc.bm25_rank,
+        vector_rank: doc.vector_rank,
+        vector_score: doc.vector_score,
+        rrf_score: doc.rrf_score,
         score: copy_explain_score(&doc.score),
     };
 }
@@ -580,6 +618,10 @@ fn copy_explain_target(target: &ExplainTarget) -> ExplainTarget {
         found: target.found,
         filter_reason: slice(target.filter_reason, 0, len(target.filter_reason)),
         rank: target.rank,
+        bm25_rank: target.bm25_rank,
+        vector_rank: target.vector_rank,
+        vector_score: target.vector_score,
+        rrf_score: target.rrf_score,
         score: copy_explain_score(&target.score),
     };
 }
@@ -612,6 +654,10 @@ limit: i64
         found: false,
         filter_reason: "event_not_found",
         rank: 0,
+        bm25_rank: 0,
+        vector_rank: 0,
+        vector_score: 0.0,
+        rrf_score: 0.0,
         score: explain_empty_score(),
     };
     if len(target_event_id) > 0 {
@@ -640,6 +686,10 @@ limit: i64
                     timestamp: idx.docs[di].timestamp,
                     touched_files: slice(idx.docs[di].touched_files, 0, len(idx.docs[di].touched_files)),
                     snippet: slice(idx.docs[di].snippet, 0, len(idx.docs[di].snippet)),
+                    bm25_rank: 0,
+                    vector_rank: 0,
+                    vector_score: 0.0,
+                    rrf_score: 0.0,
                     score: score,
                 });
             }
@@ -673,7 +723,9 @@ limit: i64
         }
         if has_best {
             used[best_idx] = true;
-            push(docs, copy_explain_doc(&hits[best_idx]));
+            var copied_hit = copy_explain_doc(&hits[best_idx]);
+            copied_hit.bm25_rank = picked + 1;
+            push(docs, copied_hit);
         }
         picked += 1;
     }
@@ -703,6 +755,7 @@ limit: i64
                 ri += 1;
             }
             target.rank = ahead + 1;
+            target.bm25_rank = target.rank;
         }
     }
 
@@ -712,6 +765,10 @@ limit: i64
         candidate_docs: candidate_docs,
         matched_docs: matched_docs,
         avgdl: avgdl,
+        hybrid_enabled: false,
+        vector_active: false,
+        embed_backend: "",
+        hybrid_note: "",
         docs: docs,
         target: target,
     };

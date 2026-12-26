@@ -67,6 +67,26 @@
 
 `status` 与 `doctor` 会报告 L0/L1/L2 路径与存在性、事件/会话/项目数量、索引新鲜度、`stale` 占比、L0 预算与引用问题、睡眠状态、锁状态及建议；两者均支持 `--json`、`--project-root` 与 `--max-lines`。
 
+## 可选混合检索（Hybrid Search）
+
+默认关闭语义检索（`--embed-backend none`），零外部依赖。开启后由 `sleep` 生成向量写入可重建的 `l1/vectors.dat`，检索时用 RRF 融合 BM25 与向量余弦排名：
+
+```powershell
+# 本地确定性特征哈希向量（无需网络、无需模型文件）
+.\memlog.exe sleep --data-dir .\data --shallow --embed-backend local-hash
+.\memlog.exe search --data-dir .\data "事件驱动 同步" --embed-backend local-hash --json
+.\memlog.exe explain --data-dir .\data "事件驱动 同步" --embed-backend local-hash --json
+
+# OpenAI 兼容外部接口（通过系统 curl 发送，失败自动回退 BM25 不崩溃）
+.\memlog.exe sleep --data-dir .\data --shallow --embed-backend openai `
+  --embed-endpoint https://api.openai.com/v1/embeddings --embed-model text-embedding-3-small
+# 密钥通过环境变量 MEMLOG_EMBED_API_KEY 或 OPENAI_API_KEY 提供，不写入任何状态文件
+```
+
+- 浅层睡眠只增量生成新事件向量并追加到 `vectors.dat`；深层睡眠全量去重合并重写 `vectors.dat`；模型标签变化自动重建。
+- 向量候选与 BM25 一样过滤 `retracted` 与 `project_root`/`file_filter`，并施加 `stale`/`superseded` 降权。
+- 混合 `explain` 顶层输出 `hybrid_enabled`、`vector_active`、`embed_backend`、`hybrid_note`，每条结果输出 `bm25_rank`、`vector_rank`、`vector_score`、`rrf_score`（同时保留纯 BM25 评分核的 `final_score` 供对照）；外部向量服务不可达时自动回退 BM25。
+
 ## 检索可解释诊断
 
 `explain` 与 `search` 共用 `src/index.ae` 的单一评分核，保证同一 `now_ts` 下 `final_score` 完全一致：
