@@ -24,7 +24,7 @@
 
 ### L1：可重建索引
 
-- 主索引：`<data_dir>/l1/index.dat`
+- 主检索索引：`<data_dir>/l1/segments/`（manifest + 分段，搜索/explain 的快速路径）；`<data_dir>/l1/index.dat` 为逐事件元数据/stale 存储（status/doctor/回退路径使用）
 - 睡眠状态：`<data_dir>/l1/sleep_state.json`
 - 睡眠锁：`<data_dir>/l1/sleep.lock` 与进程级 `sleep.lock.guard`
 - 检索信号：中英日朝与代码混合分词（下划线 `snake_case` 标识符作为完整原子词项保留）、BM25、idf 加权查询覆盖率、完整标识符加权、时间衰减、Git `stale` 降权。
@@ -43,7 +43,7 @@
   - 浅层睡眠：读取 manifest 水位后的 L2 尾部字节，仅解析新增事件，**追加一个新段文件**并原子更新 manifest/meta/sessions/stale_ids，不重写既有段；`l1/index.dat` 仅追加新事件与 stale 变化行。
   - 深层睡眠：执行 Compaction，将全部事件重写为每段 ≤4096 行的合并段，原子提交新 manifest 后删除 `l1/segments/` 内未被引用的旧段文件；同时重建 meta/sessions/stale_ids。
   - 搜索与 `explain` 共用 `l1_segments_build_index` 只读加载活跃段并补齐未睡眠的 L2 尾部，结果与全量 L2 重建一致；无段时回退到 `l1/index_cache.jsonl`（`search`）或全量 L2 重建（`explain`）。分段加载路径下 `search` 与 `explain` 均不写任何 L1/L0/L2 文件。
-- L2 追加写入通过 `events.jsonl.lock` 排他锁保证并发安全。
+- L2 追加写入通过 `events.jsonl.lock` 排他锁保证并发安全；`ingest` 入口另持阻塞式 `l2/ingest.lock`，串行化「读 offset → 追加 L2 → 写 offset」全程，避免多进程同时摄入同一源时重复追加（进程死亡时锁由 OS 自动释放）。
 
 ### L2：原始事件流
 
@@ -131,6 +131,7 @@ CLI 与 MCP 只执行读取、检索或向 L2 追加事件；不会隐式重建�
 - **L2 JSONL 逐行体检**：对原始 `read_text` 按 `find(..., "\n")` 扫描（不依赖会剥离 CRLF 的 `lines()`），精确记录 1-based `line` 与字节 `byte_offset`；检测 `invalid_json`、`missing_required_field`、`invalid_role`、`invalid_weight`（正有限数）、`duplicate_event_id`。
 - **`offsets.json` 漂移**：兼容扁平与 `{"offsets":{...}}` 结构，使用 `FileInfo.size` 检测 `source_missing`、`offset_ahead_of_eof`、`pending_bytes`（warning）与非法负/非整数 offset。
 - **L1/L2 同步一致性**：检测 `l1_missing`、`l1_behind_l2`、`l1_orphan_event`，空库无 `index.dat` 不误报；修复命令建议映射 `l1_behind_l2 → memlog sleep`、`l1_missing/l1_orphan_event → memlog sleep --deep`。
+- **L1 分段完整性**：检测 manifest 引用但磁盘缺失的段文件 `segment_missing`（error，`memlog sleep --shallow` 可从 L2 全量重写自愈）、未被 manifest 引用的孤儿段 `orphan_segment`（warning，深层 Compaction 清理）、以及段文件存在但 manifest 缺失/损坏的 `segment_manifest_invalid`（warning，搜索正回退全量重建）。
 - 存在 `error` 级 issue 时退出码 `1`，否则 `0`；全程不写 L2/L1/offsets。
 
 ### 检索可解释：`explain`
@@ -208,11 +209,11 @@ pwsh -NoProfile -File scripts\bench_perf.ps1 -OutFile scripts\bench_baseline.jso
 
 | 事件数 | 冷启动 shallow P95 | 增量 record P95 | 增量 shallow P95 | search P95 | explain P95 | deep Compaction | 合并后段数 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10,000 | 1946.1 ms | 13.7 ms | 1159.7 ms | 178.0 ms | 184.7 ms | 1949.9 ms | 3 |
-| 50,000 | 5235.0 ms | 14.4 ms | 1286.3 ms | 870.1 ms | 898.9 ms | 5416.3 ms | 13 |
-| 100,000 | 9323.4 ms | 13.8 ms | 1463.9 ms | 1736.7 ms | 1743.3 ms | 9750.6 ms | 25 |
+| 10,000 | 2276.7 ms | 15.3 ms | 1249.9 ms | 94.9 ms | 119.8 ms | 1952.3 ms | 3 |
+| 50,000 | 5563.0 ms | 14.6 ms | 1480.6 ms | 554.3 ms | 652.5 ms | 6350.7 ms | 13 |
+| 100,000 | 11120.6 ms | 21.0 ms | 2132.1 ms | 873.4 ms | 906.8 ms | 13449.3 ms | 25 |
 
-增量浅层睡眠与增量写入随事件规模近常数（100k 下 1.46s vs 10k 下 1.16s），不再全量重写 L1；`explain` 在 100k 下与 `search` 同为 ~1.74s（旧实现每次 `explain` 需全量重分词 L2）。
+增量浅层睡眠只解析 manifest 水位后的 L2 尾部并追加新段，但仍需重解析 `events_meta.tsv` 以重算全量 stale 标记，故随事件规模线性增长（10k 下 1.25s → 100k 下 2.13s），并非严格近常数；`record` 与 `search`/`explain` 保持低位（100k 下 record ~21ms、search ~873ms）。旧实现每次 `explain` 需全量重分词 L2，现与 `search` 共用段加载路径。基准受本机负载影响，以 `scripts/bench_baseline.json` 为准。
 
 ## 6.5 可选混合检索（Hybrid Search，默认关闭）
 
@@ -293,7 +294,7 @@ src/
 pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 ```
 
-端到端测试不使用 Mock，真实调用 `memlog.exe`（22 组场景、536 条断言），覆盖 `init`、`record`（含 `--supersedes` 与 A→B→C 链）、`retract --event`、`explain --event`（`superseded=true`、`filter_reason="retracted"`）、诊断只读哈希校验、真实 `git worktree` 跨路径归一化、可选混合检索（local-hash + 真实回环 HTTP OpenAI 兼容后端与失败回退）、L1 分段增量追加/Compaction/只读检索与回退、`sleep --deep --apply` L0 待审 diff、`memlog watch` 守护与实时追加采集、OKF 增量导出/只读团队导入/隐私范围隔离、三类日志采集与增量续传、`search`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；测试路径统一使用正斜杠与 `$IsWindows` 分支，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
+端到端测试不使用 Mock，真实调用 `memlog.exe`（24 组场景、568 条断言），覆盖 `init`、`record`（含 `--supersedes` 与 A→B→C 链、非法 `--role` 拒绝）、`retract --event`、`explain --event`（`superseded=true`、`filter_reason="retracted"`）、诊断只读哈希校验、真实 `git worktree` 跨路径归一化、可选混合检索（local-hash + 真实回环 HTTP OpenAI 兼容后端与失败回退）、L1 分段增量追加/Compaction/只读检索与回退/段丢失自愈、并发 record 与并发 ingest 串行化、日文/韩文检索、索引内容上限、`sleep --deep --apply` L0 待审 diff、`memlog watch` 守护与实时追加采集、OKF 增量导出/只读团队导入/隐私范围隔离、三类日志采集与增量续传、`search`、`read`、`profile`、三类睡眠、`status`、`doctor`、`doctor --deep`、`setup`、OKF 导出、MCP stdin/stdout JSON-RPC 与 `eval` 归因/基线门禁；测试路径统一使用正斜杠与 `$IsWindows` 分支，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前先删除旧 `memlog.exe`，确保重复运行稳定通过。
 
 离线金标 `eval/golden.jsonl` 共 53 条用例（事件库 `eval/sessions/sample_cn_code.jsonl` 72 条事件），在原有中文模糊查询、代码标识符、跨会话决策、文件过时、多项目隔离之外新增：长上下文工具输出噪声（5 条）、A→B→C 多轮决策链（7 条）、跨 worktree/路径归一化（8 条）、中英混排代码符号（10 条）、日文/韩文检索（3 条）。当前基线指标：`recall@5=1.0`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.9919`、`stale_acc=1.0`、`forbidden_cases=0`。
 
@@ -305,7 +306,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 - 矩阵：`windows-latest`、`ubuntu-latest`、`macos-latest`（`fail-fast: false`）。
 - 构建：检出 memlog 到 `memlog/`，检出 `bdprk/ae` 的 AE 1.0.2 提交 `256618f` 到 `ae/ae/`（使 `use "../../ae/ae/std/..."` 相对路径成立；私有仓库可配 `secrets.AE_REPO_TOKEN`，默认回退 `github.token`），`cargo build --release --manifest-path ae/ae/Cargo.toml` 构建 AE 编译器，再编译 `src/main.ae -o memlog.exe`（非 Windows 平台 `chmod +x`）。
 - 回归门禁：仓库提交 `eval/baseline.json`（当前基线：`recall@5=1.000000`、`recall@10=1.0`、`mrr=1.0`、`ndcg@10=0.991454`、`stale_acc=1.0`、`forbidden_cases=0`），CI 运行 `memlog.exe eval --json --baseline eval/baseline.json --threshold 0.01`，任何指标回退退出码 `2` 即阻断流水线。
-- 全量验证：`tests/e2e_test.ps1 -SkipBuild -AeCompiler <ae>`（22 组、536 条断言）。
+- 全量验证：`tests/e2e_test.ps1 -SkipBuild -AeCompiler <ae>`（24 组、568 条断言）。
 - 产物打包：Windows 生成 `memlog-windows-x64.zip`（含 `memlog.exe`、README/DESIGN、`eval/`）；Linux 生成 `memlog-linux-x64.tar.gz`；macOS 生成 `memlog-macos-<arch>.tar.gz`（含可执行 `memlog` 与文档/金标）；通过 `actions/upload-artifact@v4` 上传。
 - 发布：推送 `v*` tag 时 `release` job 下载全平台产物并调用 `gh release create "$GITHUB_REF_NAME" dist/* --generate-notes` 自动创建 GitHub Release。
 

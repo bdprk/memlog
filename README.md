@@ -180,9 +180,9 @@ pwsh -NoProfile -File scripts\bench_perf.ps1 -OutFile scripts\bench_baseline.jso
 
 | 事件数 | 冷启动 shallow P95 | 增量 record P95 | 增量 shallow P95 | search P95 | explain P95 | deep Compaction |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10,000 | 1946.1 ms | 13.7 ms | 1159.7 ms | 178.0 ms | 184.7 ms | 1949.9 ms |
-| 50,000 | 5235.0 ms | 14.4 ms | 1286.3 ms | 870.1 ms | 898.9 ms | 5416.3 ms |
-| 100,000 | 9323.4 ms | 13.8 ms | 1463.9 ms | 1736.7 ms | 1743.3 ms | 9750.6 ms |
+| 10,000 | 2276.7 ms | 15.3 ms | 1249.9 ms | 94.9 ms | 119.8 ms | 1952.3 ms |
+| 50,000 | 5563.0 ms | 14.6 ms | 1480.6 ms | 554.3 ms | 652.5 ms | 6350.7 ms |
+| 100,000 | 11120.6 ms | 21.0 ms | 2132.1 ms | 873.4 ms | 906.8 ms | 13449.3 ms |
 
 ## 验证
 
@@ -200,7 +200,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 - `--baseline FILE --threshold N`：检测 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases` 回归；存在回归返回退出码 `2`，无回归返回 `0`。
 - `--no-fail`：未指定基线时跳过硬阈值失败；默认硬阈值仍要求 `recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
 
-端到端测试使用真实 `memlog.exe`（22 组场景、536 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+端到端测试使用真实 `memlog.exe`（24 组场景、568 条断言），覆盖全部 CLI、`record --supersedes` 与非法 `--role` 拒绝、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction/段丢失自愈、并发 record/ingest 串行化、日文/韩文检索、索引内容上限、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset/段完整性、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
 
 ## CI 与发布
 
