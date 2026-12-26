@@ -180,16 +180,36 @@ pub fn memlog_watch_run(data_dir: &string, argv: &Vec[string]) -> WatchSummary {
     let interval_text = flag_value_or(argv, "--interval-seconds", "");
     if len(interval_text) > 0 {
         match parse_int(interval_text) {
-            IntResult::Ok(v) => { if v >= 0 { interval_seconds = v; } }
-            IntResult::Err(_) => {}
+            IntResult::Ok(v) => {
+                if v < 0 {
+                    let _err = write_stderr("memlog watch: --interval-seconds must be >= 0\n");
+                    exit(2);
+                }
+                interval_seconds = v;
+            }
+            IntResult::Err(_) => {
+                let raw = flag_value_or(argv, "--interval-seconds", "");
+                let _err = write_stderr("memlog watch: --interval-seconds must be an integer, got '" + raw + "'\n");
+                exit(2);
+            }
         }
     }
     var cycles = 0;
     let cycles_text = flag_value_or(argv, "--cycles", "");
     if len(cycles_text) > 0 {
         match parse_int(cycles_text) {
-            IntResult::Ok(v) => { if v >= 0 { cycles = v; } }
-            IntResult::Err(_) => {}
+            IntResult::Ok(v) => {
+                if v < 0 {
+                    let _err = write_stderr("memlog watch: --cycles must be >= 0\n");
+                    exit(2);
+                }
+                cycles = v;
+            }
+            IntResult::Err(_) => {
+                let raw = flag_value_or(argv, "--cycles", "");
+                let _err = write_stderr("memlog watch: --cycles must be an integer, got '" + raw + "'\n");
+                exit(2);
+            }
         }
     }
     if has_flag(argv, "--once") {
@@ -199,8 +219,18 @@ pub fn memlog_watch_run(data_dir: &string, argv: &Vec[string]) -> WatchSummary {
     let min_text = flag_value_or(argv, "--min-events", "");
     if len(min_text) > 0 {
         match parse_int(min_text) {
-            IntResult::Ok(v) => { if v >= 0 { min_events = v; } }
-            IntResult::Err(_) => {}
+            IntResult::Ok(v) => {
+                if v < 0 {
+                    let _err = write_stderr("memlog watch: --min-events must be >= 0\n");
+                    exit(2);
+                }
+                min_events = v;
+            }
+            IntResult::Err(_) => {
+                let raw = flag_value_or(argv, "--min-events", "");
+                let _err = write_stderr("memlog watch: --min-events must be an integer, got '" + raw + "'\n");
+                exit(2);
+            }
         }
     }
 

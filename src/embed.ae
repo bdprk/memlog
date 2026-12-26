@@ -99,16 +99,36 @@ pub fn embed_config_resolve(argv: &Vec[string]) -> EmbedConfig {
     let dims_text = flag_value_or(argv, "--embed-dims", "");
     if len(dims_text) > 0 {
         match parse_int(dims_text) {
-            IntResult::Ok(v) => { dims = v; }
-            IntResult::Err(_) => { dims = 0; }
+            IntResult::Ok(v) => {
+                if v < 0 {
+                    let _err = write_stderr("memlog: --embed-dims must be >= 0\n");
+                    exit(2);
+                }
+                dims = v;
+            }
+            IntResult::Err(_) => {
+                let raw = flag_value_or(argv, "--embed-dims", "");
+                let _err = write_stderr("memlog: --embed-dims must be an integer, got '" + raw + "'\n");
+                exit(2);
+            }
         }
     }
     var timeout_ms = 15000;
     let t_text = flag_value_or(argv, "--embed-timeout-ms", "");
     if len(t_text) > 0 {
         match parse_int(t_text) {
-            IntResult::Ok(v) => { timeout_ms = v; }
-            IntResult::Err(_) => { timeout_ms = 15000; }
+            IntResult::Ok(v) => {
+                if v < 0 {
+                    let _err = write_stderr("memlog: --embed-timeout-ms must be >= 0\n");
+                    exit(2);
+                }
+                timeout_ms = v;
+            }
+            IntResult::Err(_) => {
+                let raw = flag_value_or(argv, "--embed-timeout-ms", "");
+                let _err = write_stderr("memlog: --embed-timeout-ms must be an integer, got '" + raw + "'\n");
+                exit(2);
+            }
         }
     }
     return embed_config_from_values(kind_raw, endpoint, model, dims, timeout_ms);

@@ -89,7 +89,11 @@ fn main_i64_option(argv: &Vec[string], name: &string, fallback: i64) -> i64 {
     }
     match parse_int(text) {
         IntResult::Ok(value) => { return value; }
-        IntResult::Err(_) => { return fallback; }
+        IntResult::Err(_) => {
+            let raw = flag_value_or(argv, name, "");
+            let _err = write_stderr("memlog: " + name + " must be an integer, got '" + raw + "'\n");
+            exit(2);
+        }
     }
     return fallback;
 }
@@ -100,8 +104,19 @@ fn main_f64_option(argv: &Vec[string], name: &string, fallback: f64) -> f64 {
         return fallback;
     }
     match parse_float(text) {
-        FloatResult::Ok(value) => { return value; }
-        FloatResult::Err(_) => { return fallback; }
+        FloatResult::Ok(value) => {
+            if value != value {
+                let raw = flag_value_or(argv, name, "");
+                let _err = write_stderr("memlog: " + name + " must be a finite number, got '" + raw + "'\n");
+                exit(2);
+            }
+            return value;
+        }
+        FloatResult::Err(_) => {
+            let raw = flag_value_or(argv, name, "");
+            let _err = write_stderr("memlog: " + name + " must be a number, got '" + raw + "'\n");
+            exit(2);
+        }
     }
     return fallback;
 }
@@ -813,8 +828,8 @@ fn main_cmd_eval(argv: &Vec[string], data_dir: &string) -> () {
     let save_baseline = flag_value_or(argv, "--save-baseline", "");
     let baseline_path = flag_value_or(argv, "--baseline", "");
     let threshold = main_f64_option(argv, "--threshold", 0.01);
-    if threshold < 0.0 {
-        let _err = write_stderr("memlog eval: --threshold must be >= 0\n");
+    if threshold < 0.0 || threshold > 1.7976931348623157e308 {
+        let _err = write_stderr("memlog eval: --threshold must be a finite number >= 0\n");
         exit(1);
     }
 
