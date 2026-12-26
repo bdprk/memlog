@@ -326,9 +326,27 @@ pub fn index_retract_target(ev: &Event) -> string {
     return tid;
 }
 
+// Upper bound on the content span that gets tokenized into the index. L2 keeps
+// the raw event untouched; only retrieval-side tokenization is capped so a
+// single huge tool output cannot blow up indexing, cache serialization or
+// query latency. 256 KiB covers every realistic message; tool output length
+// still feeds tool_output_weight via the full content length.
+pub fn index_content_cap() -> i64 {
+    return 262144;
+}
+
+/// Content span used for indexing: the full content up to `index_content_cap()`
+/// bytes, cut on a UTF-8 boundary.
+pub fn index_content_for_tokens(content: &string) -> string {
+    if len(content) <= index_content_cap() {
+        return slice(content, 0, len(content));
+    }
+    return truncate_utf8(content, index_content_cap());
+}
+
 pub fn index_doc_tokens(ev: &Event) -> Vec[string] {
     let is_sup = starts_with(ev.tool_name, "supersedes:");
-    let c0 = slice(ev.content, 0, len(ev.content));
+    let c0 = index_content_for_tokens(ev.content);
     let tf = slice(ev.touched_files, 0, len(ev.touched_files));
     if is_sup {
         return tokenize_text(c0 + " " + tf);

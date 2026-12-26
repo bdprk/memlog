@@ -1538,6 +1538,20 @@ return $served
     Add-Utf8NoBom (Join-Path $cjkDir 'l2/events.jsonl') "{corrupt line no newline at all"
     $rAfterCorrupt = Invoke-Memlog -Arguments @('read', '--event', $cnEvt, '--session', 'sess_cjk_3', '--before', '1', '--after', '1') -DataDir $cjkDir
     Assert-Contains $rAfterCorrupt.StdOut 'quasarCnToken' 'read tolerates a trailing corrupt line'
+    # Index content cap: huge tool output stays searchable within the cap, tokens beyond it are dropped.
+    $capDir = Join-Path $script:TempRoot 'content-cap'
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $capDir
+    $capBody = ('capword alpha beta gamma
+' * 30000) + 'tailmarkerzulu unique sentinel
+'
+    $capEvent = [ordered]@{ id = 'evt_capseed_1'; session_id = 'sess_cap_1'; project_root = $RepoA; timestamp = 1700000000; role = 'tool'; content = $capBody; tool_name = 'bash'; touched_files = ''; weight = 1.0 }
+    Write-Utf8NoBom (Join-Path $capDir 'l2/events.jsonl') (($capEvent | ConvertTo-Json -Compress -Depth 5) + "`n")
+    $capL2 = Get-L2Snapshot $capDir
+    Assert-Contains $capL2 'tailmarkerzulu' 'L2 keeps the full raw content uncapped'
+    $rCapIn = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'capword', '--json') -DataDir $capDir).StdOut 'search within cap')
+    Assert-True ($rCapIn.Count -ge 1 -and $rCapIn[0].event_id -eq 'evt_capseed_1') 'tokens within the index cap remain searchable'
+    $rCapOut = @(ConvertFrom-MemlogJson (Invoke-Memlog -Arguments @('search', 'tailmarkerzulu', '--json') -DataDir $capDir).StdOut 'search beyond cap')
+    Assert-True ($rCapOut.Count -eq 0) 'tokens beyond the index cap are not indexed'
 
     Write-Host ""
     Write-Host "============================================================"

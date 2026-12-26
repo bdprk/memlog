@@ -3,6 +3,7 @@
 
 use "./types.ae";
 use "./embed.ae";
+use "./index.ae";
 use "../../ae/ae/std/std/fs.ae";
 use "../../ae/ae/std/std/fs_atomic.ae";
 use "../../ae/ae/std/core/json_value.ae";
@@ -156,7 +157,7 @@ pub fn vectors_sync(data_dir: &string, events: &Vec[Event], cfg: &EmbedConfig, f
                 }
                 if !known && len(events[i].content) > 0 {
                     push(pending_ids, id);
-                    push(pending_events, vec_copy(events[i].content));
+                    push(pending_events, vec_copy(index_content_for_tokens(events[i].content)));
                 }
             }
             i += 1;
@@ -221,7 +222,7 @@ pub fn vectors_sync(data_dir: &string, events: &Vec[Event], cfg: &EmbedConfig, f
             if !dup {
                 seen_ids[id] = 1;
                 push(all_ids, id);
-                push(all_texts, vec_copy(events[ei].content));
+                push(all_texts, vec_copy(index_content_for_tokens(events[ei].content)));
             }
         }
         ei += 1;

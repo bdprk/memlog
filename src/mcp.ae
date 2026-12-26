@@ -427,15 +427,13 @@ stale_flags: &Map[string, i64]
             i += 1;
             continue;
         }
-        var combined = events[i].content + " " + events[i].tool_name + " " + events[i].touched_files;
         if starts_with(events[i].tool_name, "supersedes:") {
-            combined = events[i].content + " " + events[i].touched_files;
             let tid = trim(slice(events[i].tool_name, 11, len(events[i].tool_name)));
             if len(tid) > 0 && tid != events[i].id {
                 push(out_lines, "{\"k\":\"sup\",\"id\":" + json_quote(tid) + "}");
             }
         }
-        let toks = tokenize_text(combined);
+        let toks = index_doc_tokens(&events[i]);
         let stale = mem_stale_lookup(stale_flags, events[i].id);
         let snip = mem_snippet(events[i].content, 240);
         var parts: Vec[string] = Vec[];
