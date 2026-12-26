@@ -1,0 +1,322 @@
+// memlog watch: low-overhead session directory watcher that incrementally ingests
+// Pi / Claude Code / Codex JSONL logs and triggers gated `sleep --auto`.
+
+use "./types.ae";
+use "./ingest.ae";
+use "./sleep.ae";
+use "./embed.ae";
+use "../../ae/ae/std/std/fs.ae";
+use "../../ae/ae/std/std/env.ae";
+use "../../ae/ae/std/std/time.ae";
+use "../../ae/ae/std/std/cli_flags.ae";
+
+pub struct WatchScan {
+    signature: string,
+    files: i64,
+}
+
+pub struct WatchCycleResult {
+    cycle: i64,
+    files_scanned: i64,
+    files_updated: i64,
+    events_ingested: i64,
+    sleep_triggered: bool,
+    sleep_executed: bool,
+    sleep_mode: string,
+    sleep_reason: string,
+}
+
+pub struct WatchSummary {
+    cycles_executed: i64,
+    sources_count: i64,
+    files_scanned: i64,
+    files_updated: i64,
+    events_ingested: i64,
+    sleep_runs: i64,
+    sleep_executed_runs: i64,
+    last_sleep_mode: string,
+    errors: Vec[string],
+    cycle_results: Vec[WatchCycleResult],
+}
+
+fn watch_copy(text: &string) -> string {
+    return slice(text, 0, len(text));
+}
+
+fn watch_bool_text(value: bool) -> string {
+    if value { return "true"; }
+    return "false";
+}
+
+fn watch_json_str_array(items: &Vec[string]) -> string {
+    var parts: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(items) {
+        push(parts, json_quote(items[i]));
+        i += 1;
+    }
+    return "[" + join(parts, ",") + "]";
+}
+
+fn watch_default_sources() -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    let home = env_or("USERPROFILE", env_or("HOME", ""));
+    if len(home) == 0 {
+        return out;
+    }
+    var candidates: Vec[string] = Vec[];
+    push(candidates, slice(home, 0, len(home)) + "/.codex/sessions");
+    push(candidates, slice(home, 0, len(home)) + "/.claude/projects");
+    push(candidates, slice(home, 0, len(home)) + "/.pi/agent/sessions");
+    var i = 0;
+    while i < len(candidates) {
+        if is_dir(candidates[i]) {
+            push(out, watch_copy(candidates[i]));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn watch_collect_sources(argv: &Vec[string]) -> Vec[string] {
+    var out: Vec[string] = Vec[];
+    let raw = flag_value_or(argv, "--source", "");
+    let trimmed = trim(raw);
+    if len(trimmed) > 0 {
+        let parts = split(trimmed, ",");
+        var i = 0;
+        while i < len(parts) {
+            let p = trim(parts[i]);
+            if len(p) > 0 {
+                push(out, watch_copy(p));
+            }
+            i += 1;
+        }
+        return out;
+    }
+    return watch_default_sources();
+}
+
+pub fn watch_scan_source(source: &string) -> WatchScan {
+    var parts: Vec[string] = Vec[];
+    var count = 0;
+    if is_dir(source) {
+        let files = walk_files(source, 4);
+        var i = 0;
+        while i < len(files) {
+            let fp = files[i];
+            if ends_with(fp, ".jsonl") {
+                match try_file_info(fp) {
+                    FileResult::Ok(meta) => {
+                        push(parts, fp + "|" + to_string(meta.size) + "|" + to_string(meta.mtime));
+                        count += 1;
+                    }
+                    FileResult::Err(_) => {}
+                }
+            }
+            i += 1;
+        }
+    } else if exists(source) {
+        if ends_with(source, ".jsonl") {
+            match try_file_info(source) {
+                FileResult::Ok(meta) => {
+                    push(parts, source + "|" + to_string(meta.size) + "|" + to_string(meta.mtime));
+                    count += 1;
+                }
+                FileResult::Err(_) => {}
+            }
+        }
+    }
+    sort(parts);
+    return WatchScan { signature: join(parts, "\n"), files: count };
+}
+
+pub fn watch_summary_to_json(summary: &WatchSummary) -> string {
+    var out = "{\"cycles_executed\":" + to_string(summary.cycles_executed)
+        + ",\"sources_count\":" + to_string(summary.sources_count)
+        + ",\"files_scanned\":" + to_string(summary.files_scanned)
+        + ",\"files_updated\":" + to_string(summary.files_updated)
+        + ",\"events_ingested\":" + to_string(summary.events_ingested)
+        + ",\"sleep_runs\":" + to_string(summary.sleep_runs)
+        + ",\"sleep_executed_runs\":" + to_string(summary.sleep_executed_runs)
+        + ",\"last_sleep_mode\":" + json_quote(summary.last_sleep_mode)
+        + ",\"errors\":" + watch_json_str_array(&summary.errors)
+        + ",\"cycles\":[";
+    var items: Vec[string] = Vec[];
+    var i = 0;
+    while i < len(summary.cycle_results) {
+        var item = "{\"cycle\":" + to_string(summary.cycle_results[i].cycle)
+            + ",\"files_scanned\":" + to_string(summary.cycle_results[i].files_scanned)
+            + ",\"files_updated\":" + to_string(summary.cycle_results[i].files_updated)
+            + ",\"events_ingested\":" + to_string(summary.cycle_results[i].events_ingested)
+            + ",\"sleep_triggered\":" + watch_bool_text(summary.cycle_results[i].sleep_triggered)
+            + ",\"sleep_executed\":" + watch_bool_text(summary.cycle_results[i].sleep_executed)
+            + ",\"sleep_mode\":" + json_quote(summary.cycle_results[i].sleep_mode)
+            + ",\"sleep_reason\":" + json_quote(summary.cycle_results[i].sleep_reason) + "}";
+        push(items, item);
+        i += 1;
+    }
+    out += join(items, ",");
+    out += "]}";
+    return out;
+}
+
+pub fn watch_summary_to_text(summary: &WatchSummary) -> string {
+    return "watch: cycles=" + to_string(summary.cycles_executed)
+        + " sources=" + to_string(summary.sources_count)
+        + " files_scanned=" + to_string(summary.files_scanned)
+        + " files_updated=" + to_string(summary.files_updated)
+        + " events_ingested=" + to_string(summary.events_ingested)
+        + " sleep_runs=" + to_string(summary.sleep_runs)
+        + " sleep_executed=" + to_string(summary.sleep_executed_runs)
+        + " last_sleep_mode=" + summary.last_sleep_mode;
+}
+
+pub fn memlog_watch_run(data_dir: &string, argv: &Vec[string]) -> WatchSummary {
+    let sources = watch_collect_sources(argv);
+    var format = flag_value_or(argv, "--format", "auto");
+    if format == "claude-code" { format = "claude"; }
+    var interval_seconds = 5;
+    let interval_text = flag_value_or(argv, "--interval-seconds", "");
+    if len(interval_text) > 0 {
+        match parse_int(interval_text) {
+            IntResult::Ok(v) => { if v >= 0 { interval_seconds = v; } }
+            IntResult::Err(_) => {}
+        }
+    }
+    var cycles = 0;
+    let cycles_text = flag_value_or(argv, "--cycles", "");
+    if len(cycles_text) > 0 {
+        match parse_int(cycles_text) {
+            IntResult::Ok(v) => { if v >= 0 { cycles = v; } }
+            IntResult::Err(_) => {}
+        }
+    }
+    if has_flag(argv, "--once") {
+        cycles = 1;
+    }
+    var min_events = 1;
+    let min_text = flag_value_or(argv, "--min-events", "");
+    if len(min_text) > 0 {
+        match parse_int(min_text) {
+            IntResult::Ok(v) => { if v >= 0 { min_events = v; } }
+            IntResult::Err(_) => {}
+        }
+    }
+
+    var summary = WatchSummary {
+        cycles_executed: 0,
+        sources_count: len(sources),
+        files_scanned: 0,
+        files_updated: 0,
+        events_ingested: 0,
+        sleep_runs: 0,
+        sleep_executed_runs: 0,
+        last_sleep_mode: "",
+        errors: Vec[],
+        cycle_results: Vec[],
+    };
+
+    var prev_sigs: Vec[string] = Vec[];
+    var si0 = 0;
+    while si0 < len(sources) {
+        push(prev_sigs, "");
+        si0 += 1;
+    }
+    var pending_events = 0;
+    var cycle = 1;
+    var keep_running = true;
+    while keep_running {
+        if cycles > 0 && cycle > cycles {
+            keep_running = false;
+            continue;
+        }
+        var cyc = WatchCycleResult {
+            cycle: cycle,
+            files_scanned: 0,
+            files_updated: 0,
+            events_ingested: 0,
+            sleep_triggered: false,
+            sleep_executed: false,
+            sleep_mode: "",
+            sleep_reason: "",
+        };
+        var si = 0;
+        while si < len(sources) {
+            let scan = watch_scan_source(sources[si]);
+            var changed = false;
+            if cycle == 1 {
+                changed = true;
+            } else {
+                let cur_sig = watch_copy(scan.signature);
+                if cur_sig != prev_sigs[si] {
+                    changed = true;
+                }
+            }
+            if changed {
+                prev_sigs[si] = watch_copy(scan.signature);
+                match ingest_source(sources[si], data_dir, format, "") {
+                    Result::Ok(isum) => {
+                        cyc.files_scanned += isum.files_scanned;
+                        cyc.files_updated += isum.files_updated;
+                        cyc.events_ingested += isum.events_ingested;
+                        pending_events += isum.events_ingested;
+                    }
+                    Result::Err(reason) => {
+                        push(summary.errors, "source " + sources[si] + ": " + reason);
+                    }
+                }
+            } else {
+                cyc.files_scanned += scan.files;
+            }
+            si += 1;
+        }
+
+        var should_sleep = false;
+        if min_events <= 0 {
+            should_sleep = true;
+        } else if pending_events >= min_events {
+            should_sleep = true;
+        }
+        if should_sleep {
+            let embed_cfg_now = embed_config_resolve(argv);
+            let srep = memlog_run_sleep_embed(data_dir, "auto", false, "", embed_cfg_now);
+            cyc.sleep_triggered = true;
+            cyc.sleep_executed = srep.executed;
+            cyc.sleep_mode = watch_copy(srep.mode);
+            cyc.sleep_reason = watch_copy(srep.reason);
+            pending_events = 0;
+            summary.sleep_runs += 1;
+            if srep.executed {
+                summary.sleep_executed_runs += 1;
+                summary.last_sleep_mode = watch_copy(srep.mode);
+            } else if len(summary.last_sleep_mode) == 0 {
+                summary.last_sleep_mode = "skipped";
+            }
+        }
+
+        summary.files_scanned += cyc.files_scanned;
+        summary.files_updated += cyc.files_updated;
+        summary.events_ingested += cyc.events_ingested;
+        summary.cycles_executed += 1;
+
+        if !has_flag(argv, "--json") {
+            let _w = write_stdout("watch cycle " + to_string(cycle)
+                + ": files_scanned=" + to_string(cyc.files_scanned)
+                + " files_updated=" + to_string(cyc.files_updated)
+                + " events_ingested=" + to_string(cyc.events_ingested)
+                + " sleep=" + cyc.sleep_mode
+                + " executed=" + watch_bool_text(cyc.sleep_executed) + "\n");
+        }
+        push(summary.cycle_results, cyc);
+        cycle += 1;
+        if cycles <= 0 || cycle <= cycles {
+            if interval_seconds > 0 {
+                let _sl = sleep_millis(interval_seconds * 1000);
+            }
+        } else {
+            keep_running = false;
+        }
+    }
+    return summary;
+}

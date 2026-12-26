@@ -1204,6 +1204,108 @@ return $served
     $cleanApplyJson = ConvertFrom-MemlogJson $r.StdOut 'clean l0 apply'
     Assert-True ($cleanApplyJson.l0_apply -eq $true -and $cleanApplyJson.l0_apply_diff -eq '' -and $cleanApplyJson.l0_apply_duplicates_removed -eq 0 -and $cleanApplyJson.l0_apply_broken_removed -eq 0) 'clean L0 profile produces empty cleanup diff'
 
+    # 20. memlog watch: incremental multi-agent ingestion daemon + thresholded sleep --auto
+    $script:StepCount++
+    $WatchRoot = Join-Path $script:TempRoot 'watch_root'
+    $WatchSrc = Join-Path $WatchRoot 'sessions'
+    $WatchData = Join-Path $WatchRoot 'data'
+    $null = New-Item -ItemType Directory -Path (Join-Path $WatchSrc 'sub') -Force
+    $null = Invoke-Memlog -Arguments @('init') -DataDir $WatchData
+
+    $wClaude = Join-Path $WatchSrc 'sub\claude_watch.jsonl'
+    $wPi = Join-Path $WatchSrc 'pi_watch.jsonl'
+    $wCodex = Join-Path $WatchSrc 'codex_watch.jsonl'
+    $wClaudeLine1 = @{ type = 'user'; sessionId = 'watch_claude_1'; cwd = $RepoA; uuid = 'wcl_u1'; timestamp = '2026-12-20T10:00:00.000Z'; message = @{ role = 'user'; content = 'watchClaudeSignalAlpha session event' } } | ConvertTo-Json -Compress -Depth 10
+    $wPiLine1 = @{ type = 'message'; id = 'wpi_1'; timestamp = 1766000100; message = @{ role = 'user'; content = @(@{ type = 'text'; text = 'watchPiSignalAlpha tool session event' }) } } | ConvertTo-Json -Compress -Depth 10
+    $wCodexLine1 = @{ timestamp = '2026-12-21T09:00:00.000Z'; type = 'response_item'; payload = @{ type = 'message'; id = 'wcx_1'; role = 'user'; content = @(@{ type = 'input_text'; text = 'watchCodexSignalAlpha persistence event' }) } } | ConvertTo-Json -Compress -Depth 10
+    Write-Utf8NoBom $wClaude ($wClaudeLine1 + "`n")
+    Write-Utf8NoBom $wPi ($wPiLine1 + "`n")
+    Write-Utf8NoBom $wCodex ($wCodexLine1 + "`n")
+    $watchL0HashBefore = Get-Sha256OfFile (Join-Path $WatchData 'l0\global.md')
+
+    $r = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '2', '--interval-seconds', '0', '--json') -DataDir $WatchData
+    $watchJson = ConvertFrom-MemlogJson $r.StdOut 'watch first two cycles'
+    Assert-True ($watchJson.cycles_executed -eq 2 -and @($watchJson.cycles).Count -eq 2) 'watch --cycles 2 executes exactly two cycles'
+    Assert-True ($watchJson.sources_count -eq 1 -and $watchJson.files_scanned -ge 3) 'watch scans recursive session directory files'
+    Assert-True ($watchJson.events_ingested -ge 3 -and $watchJson.files_updated -ge 3) 'watch ingests pi/claude/codex events on first cycle'
+    Assert-True ($watchJson.cycles[0].events_ingested -ge 3 -and $watchJson.cycles[0].sleep_triggered -eq $true -and $watchJson.cycles[0].sleep_executed -eq $true -and ($watchJson.cycles[0].sleep_mode -eq 'deep' -or $watchJson.cycles[0].sleep_mode -eq 'shallow')) 'watch triggers gated sleep --auto after ingesting new events'
+    Assert-True ($watchJson.cycles[1].events_ingested -eq 0 -and $watchJson.cycles[1].files_scanned -ge 3) 'watch second cycle skips unchanged sources without re-ingesting'
+    Assert-True ($watchJson.sleep_runs -eq 1 -and $watchJson.sleep_executed_runs -eq 1 -and ($watchJson.last_sleep_mode -eq 'shallow' -or $watchJson.last_sleep_mode -eq 'deep')) 'watch summary reports one executed auto sleep run'
+    Assert-True ((Get-Sha256OfFile (Join-Path $WatchData 'l0\global.md')) -eq $watchL0HashBefore) 'watch auto sleep leaves L0 untouched'
+    foreach ($wsig in @('watchClaudeSignalAlpha', 'watchPiSignalAlpha', 'watchCodexSignalAlpha')) {
+        $wr = Invoke-Memlog -Arguments @('search', $wsig, '--json') -DataDir $WatchData
+        Assert-True (@(ConvertFrom-MemlogJson $wr.StdOut "watch search $wsig").Count -ge 1) "watch ingested and indexed $wsig"
+    }
+
+    $watchL2Before = Get-L2Snapshot $WatchData
+    $wClaudeLine2 = @{ type = 'user'; sessionId = 'watch_claude_1'; cwd = $RepoA; uuid = 'wcl_u2'; timestamp = '2026-12-20T10:00:05.000Z'; message = @{ role = 'user'; content = 'watchClaudeSignalBeta appended line' } } | ConvertTo-Json -Compress -Depth 10
+    Add-Utf8NoBom $wClaude ($wClaudeLine2 + "`n")
+    $r = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '1', '--interval-seconds', '0', '--json') -DataDir $WatchData
+    $watchInc = ConvertFrom-MemlogJson $r.StdOut 'watch incremental append'
+    Assert-True ($watchInc.events_ingested -eq 1 -and $watchInc.files_updated -eq 1) 'watch incrementally ingests only appended bytes after change'
+    Assert-True ($watchInc.sleep_runs -eq 1 -and $watchInc.sleep_executed_runs -eq 1) 'watch triggers shallow auto sleep for new appended event'
+    Assert-L2AppendOnly $watchL2Before (Get-L2Snapshot $WatchData) 'watch append ingest'
+    $wr = Invoke-Memlog -Arguments @('search', 'watchClaudeSignalBeta', '--json') -DataDir $WatchData
+    Assert-True (@(ConvertFrom-MemlogJson $wr.StdOut 'watch search beta').Count -ge 1) 'watch searchable appended event'
+
+    $r = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '1', '--interval-seconds', '0', '--json') -DataDir $WatchData
+    $watchNoop = ConvertFrom-MemlogJson $r.StdOut 'watch no-op cycle'
+    Assert-True ($watchNoop.events_ingested -eq 0 -and $watchNoop.sleep_runs -eq 0) 'watch with no file changes does not trigger sleep'
+
+    # Threshold: one new event below --min-events 2 does not trigger sleep; two events do
+    $wPiLine2 = @{ type = 'message'; id = 'wpi_2'; timestamp = 1766000200; message = @{ role = 'user'; content = @(@{ type = 'text'; text = 'watchPiSignalBeta threshold one' }) } } | ConvertTo-Json -Compress -Depth 10
+    Add-Utf8NoBom $wPi ($wPiLine2 + "`n")
+    $r = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '1', '--interval-seconds', '0', '--min-events', '2', '--json') -DataDir $WatchData
+    $watchThresh1 = ConvertFrom-MemlogJson $r.StdOut 'watch below min-events'
+    Assert-True ($watchThresh1.events_ingested -eq 1 -and $watchThresh1.sleep_runs -eq 0) 'watch below --min-events threshold ingests but does not trigger sleep'
+    $wCodexLine2 = @{ timestamp = '2026-12-21T09:00:05.000Z'; type = 'response_item'; payload = @{ type = 'message'; id = 'wcx_2'; role = 'user'; content = @(@{ type = 'input_text'; text = 'watchCodexSignalBeta threshold two' }) } } | ConvertTo-Json -Compress -Depth 10
+    Add-Utf8NoBom $wCodex ($wCodexLine2 + "`n")
+    $r = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '1', '--interval-seconds', '0', '--min-events', '1', '--json') -DataDir $WatchData
+    $watchThresh2 = ConvertFrom-MemlogJson $r.StdOut 'watch meets min-events'
+    Assert-True ($watchThresh2.events_ingested -eq 1 -and $watchThresh2.sleep_runs -eq 1 -and $watchThresh2.sleep_executed_runs -eq 1) 'watch triggers sleep once threshold met'
+
+    $r = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '1', '--interval-seconds', '0') -DataDir $WatchData
+    Assert-Contains $r.StdOut 'watch cycle 1:' 'watch text mode prints per-cycle line'
+    Assert-Contains $r.StdOut 'watch: cycles=1' 'watch text mode prints summary line'
+    $badWatch = Invoke-Memlog -Arguments @('watch', '--source', $WatchSrc, '--format', 'badfmt', '--cycles', '1') -DataDir $WatchData -AllowFailure
+    Assert-True ($badWatch.ExitCode -ne 0) 'watch rejects invalid --format with non-zero exit'
+
+    # Live loop: append while watch is running with 1s interval; daemon picks it up in a later cycle
+    $liveOut = Join-Path $WatchRoot 'watch_live.json'
+    $liveErr = Join-Path $WatchRoot 'watch_live.err'
+    $psiW = [System.Diagnostics.ProcessStartInfo]::new()
+    $psiW.FileName = $MemlogExe
+    foreach ($wa in @('watch', '--source', $WatchSrc, '--format', 'auto', '--cycles', '3', '--interval-seconds', '1', '--json', '--data-dir', $WatchData)) { $null = $psiW.ArgumentList.Add($wa) }
+    $psiW.UseShellExecute = $false
+    $psiW.RedirectStandardOutput = $true
+    $psiW.RedirectStandardError = $true
+    $psiW.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $liveProc = [System.Diagnostics.Process]::new()
+    $liveProc.StartInfo = $psiW
+    $null = $liveProc.Start()
+    try {
+        $liveOutTask = $liveProc.StandardOutput.ReadToEndAsync()
+        $liveErrTask = $liveProc.StandardError.ReadToEndAsync()
+        Start-Sleep -Milliseconds 700
+        $wClaudeLine3 = @{ type = 'user'; sessionId = 'watch_claude_1'; cwd = $RepoA; uuid = 'wcl_u3'; timestamp = '2026-12-20T10:00:09.000Z'; message = @{ role = 'user'; content = 'watchClaudeSignalGamma live daemon append' } } | ConvertTo-Json -Compress -Depth 10
+        Add-Utf8NoBom $wClaude ($wClaudeLine3 + "`n")
+        $exitedLive = $liveProc.WaitForExit(15000)
+        if (-not $exitedLive) { try { $liveProc.Kill($true) } catch {} }
+        Assert-True $exitedLive 'watch live loop exits after --cycles completed'
+        Assert-True ($liveProc.ExitCode -eq 0) "watch live loop exit code 0 (got $($liveProc.ExitCode))"
+        $liveText = $liveOutTask.GetAwaiter().GetResult()
+        $liveJson = ConvertFrom-MemlogJson $liveText 'watch live json'
+        Assert-True ($liveJson.cycles_executed -eq 3 -and $liveJson.events_ingested -ge 1) 'watch live loop detects mid-run appended session log'
+        Assert-True ($liveJson.sleep_runs -ge 1) 'watch live loop triggers sleep after mid-run ingest'
+    } finally {
+        if ($null -ne $liveProc) {
+            if (-not $liveProc.HasExited) { try { $liveProc.Kill($true) } catch {} }
+            $liveProc.Dispose()
+        }
+    }
+    $wr = Invoke-Memlog -Arguments @('search', 'watchClaudeSignalGamma', '--json') -DataDir $WatchData
+    Assert-True (@(ConvertFrom-MemlogJson $wr.StdOut 'watch search live gamma').Count -ge 1) 'live daemon appended event is searchable after watch exits'
+
     Write-Host ""
     Write-Host "============================================================"
     Write-Host " memlog E2E PASSED: $script:StepCount scenario groups, $script:PassCount assertions"

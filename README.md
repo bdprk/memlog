@@ -50,6 +50,28 @@
 
 `--source` 可传单个文件或目录；目录会递归扫描 `.jsonl`，并根据 `l2/offsets.json` 只读取新增内容。`project_root` 会统一路径分隔符、去除尾斜杠，并在可用时从 Git worktree 解析到主仓库根目录。
 
+## 后台采集守护（watch）
+
+```powershell
+# 持续监听 Pi / Claude Code / Codex 会话目录，增量 ingest 后按阈值触发 sleep --auto
+.\memlog.exe watch --data-dir .\data --source D:\sessions --format auto --interval-seconds 5 --min-events 1
+
+# 单次扫描模式，适合 cron / Windows 任务计划程序定时调用
+.\memlog.exe watch --data-dir .\data --source D:\sessions --cycles 1 --json
+```
+
+- 未传 `--source` 时自动探测存在的 `%USERPROFILE%\.codex\sessions`、`.claude\projects`、`.pi\agent\sessions`。
+- 每轮以文件路径 + size + mtime 快照签名判断变化，未变源不重复 ingest；变化源通过 `l2/offsets.json` 只读新增字节。
+- 累计新事件达到 `--min-events`（默认 1）时调用 `sleep --auto`，由自动睡眠门控决定浅层/深层/跳过。
+- `--cycles N`（0 为持续）、`--once`、`--interval-seconds N`、`--json` 输出逐轮与汇总统计。
+
+定时任务示例：
+
+```powershell
+schtasks /create /sc minute /mo 5 /tn memlog-watch /tr "D:\path\to\memlog.exe watch --data-dir D:\data --source D:\sessions --cycles 1"
+# crontab -e: */5 * * * * /path/to/memlog watch --data-dir /data --source ~/.codex/sessions --cycles 1
+```
+
 ## 睡眠与健康检查
 
 ```powershell

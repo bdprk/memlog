@@ -37,6 +37,7 @@ use "./index.ae";
 use "./embed.ae";
 use "./hybrid.ae";
 use "./l1shards.ae";
+use "./watch.ae";
 use "./explain.ae";
 use "./eval.ae";
 use "./doctor.ae";
@@ -68,6 +69,8 @@ fn main_usage() {
     print("  explain   QUERY [--query TEXT] [--project-root DIR] [--file-filter PATH]");
     print("            [--event ID] [--limit 5] [--now TS] [--json]");
     print("            [--embed-backend none|local-hash|openai] [--embed-endpoint URL] [--embed-model M] [--embed-dims N]");
+    print("  watch     [--source DIR[,DIR...]] [--format auto|pi|claude|codex|jsonl] [--interval-seconds N]");
+    print("            [--cycles N | --once] [--min-events N] [--json]");
     print("  mcp-serve");
     print("");
     print("global: --data-dir DIR (default: MEMLOG_DATA_DIR or .memlog)");
@@ -140,6 +143,9 @@ fn main_option_takes_value(name: &string) -> bool {
     if name == "--embed-model" { return true; }
     if name == "--embed-dims" { return true; }
     if name == "--embed-timeout-ms" { return true; }
+    if name == "--interval-seconds" { return true; }
+    if name == "--cycles" { return true; }
+    if name == "--min-events" { return true; }
     return false;
 }
 
@@ -956,6 +962,25 @@ fn main() {
     }
     if cmd == "eval" {
         main_cmd_eval(&argv, data_dir);
+        return;
+    }
+    if cmd == "watch" {
+        let format = flag_value_or(&argv, "--format", "auto");
+        if format != "auto" && format != "pi" && format != "claude" && format != "claude-code" && format != "codex" && format != "jsonl" {
+            let _err = write_stderr("memlog watch: invalid --format '" + main_owned(format) + "' (expected auto|pi|claude|codex|jsonl)\n");
+            exit(2);
+        }
+        let summary = memlog_watch_run(data_dir, &argv);
+        if has_flag(&argv, "--json") {
+            print(watch_summary_to_json(&summary));
+        } else {
+            print(watch_summary_to_text(&summary));
+            var ei = 0;
+            while ei < len(summary.errors) {
+                let _err = write_stderr("watch error: " + summary.errors[ei] + "\n");
+                ei += 1;
+            }
+        }
         return;
     }
     if cmd == "mcp-serve" || cmd == "mcp" {

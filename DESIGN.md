@@ -168,6 +168,22 @@ out/
 - `INDEX.md` 与文档内链接形成双向可导航的交叉引用。
 - 导出目标之外不写入任何文件，L2 保持字节不变。
 
+## 6.1 后台采集守护（`memlog watch`，P2.1）
+
+`src/watch.ae` 提供低开销轮询守护进程，用于自动监听 Pi / Claude Code / Codex 会话目录：
+
+```powershell
+.\memlog.exe watch --source D:\sessions --format auto --interval-seconds 5 --min-events 1
+.\memlog.exe watch --source D:\sessions --cycles 1 --json   # 定时任务/一次性模式
+```
+
+- 数据源：`--source DIR[,DIR...]` 支持单个/逗号分隔的目录或文件（目录递归扫描 4 层内 `.jsonl`）；未传时自动探测存在的 `%USERPROFILE%\.codex\sessions`、`.claude\projects`、`.pi\agent\sessions`。
+- 低开销变更检测：每个源维护文件快照签名（路径 + size + mtime 排序拼接），签名未变则完全跳过 ingest；变化时调用增量 `ingest_source`，仅读 `l2/offsets.json` 之后的新字节。
+- 阈值触发睡眠：累积新采集事件数达到 `--min-events`（默认 1，`0` 表示每轮尝试）后调用 `sleep --auto`，由自动睡眠自身门控决定浅层/深层或跳过；新会话 ≥ 3 且距上次深层睡眠 ≥ 24h 时可能直接进入深层睡眠。
+- 运行控制：`--interval-seconds N`（默认 5，0 为无等待连续轮询）、`--cycles N`（0 为持续运行）、`--once`（等价 `--cycles 1`，适合 cron/schtasks）、`--format auto|pi|claude|codex|jsonl`、`--json`。
+- 输出：文本模式每轮打印 `watch cycle ...` 与汇总行；`--json` 输出含 `cycles_executed`、`files_scanned`、`files_updated`、`events_ingested`、`sleep_runs`、`sleep_executed_runs`、`last_sleep_mode`、`errors` 与逐轮 `cycles` 数组的单个 JSON 对象。无效 `--format` 返回退出码 `2`；采集错误记入 `errors` 并输出到 stderr，不中断后续轮次。
+- 定时任务集成：Windows 可用 `schtasks /create /sc minute /mo 5 /tn memlog-watch /tr "D:\path\memlog.exe watch --data-dir D:\data --source D:\sessions --once"`；Linux/macOS 可用 cron 定时调用 `memlog watch ... --once`。
+
 ## 6.2 性能压测基线（P1.2）
 
 `scripts/bench_perf.ps1` 在 10k / 50k / 100k 事件规模下生成 L2 并测量 P95（默认 3 次冷启动、20 次 `record`、10 次增量浅层睡眠、20 次 `search`、10 次 `explain`、1 次深层 Compaction）：
@@ -239,6 +255,7 @@ src/
   index.ae      # 倒排索引（整数键 postings + 候选预筛）、BM25、时间衰减、stale 降权与 RRF 融合
   l1shards.ae   # L1 时间/追加顺序分段存储、增量追加与深层 Compaction
   l1meta.ae     # L1 轻量事件元数据 TSV、会话缓存与 stale_ids.txt
+  watch.ae      # 会话目录监听守护（快照签名变更检测 + 增量 ingest + 阈值 sleep --auto）
   embed.ae      # 可插拔 Embedding 后端（none / local-hash / OpenAI 兼容接口）
   vectors.ae    # 可重建 L1 向量存储 l1/vectors.dat 增量与合并
   hybrid.ae     # BM25 + 向量 RRF 混合检索与通道排名归因
