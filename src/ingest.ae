@@ -2536,6 +2536,11 @@ pub fn ingest_source(
     }
     let events_path = l2_events_path(data_dir);
     let offsets_path = l2_offsets_path(data_dir);
+    if !is_dir(source) && ingest_path_is_within(source, data_dir) {
+        return Result[IngestSummary, string]::Err(
+            "source path is inside the memlog data directory; refusing to ingest memlog's own L2"
+        );
+    }
     if !is_dir(source) {
         match ingest_file_with_paths(
             source,
