@@ -4,11 +4,11 @@ Captured: 2026-12-27 (Asia/Shanghai), before comprehensive optimization pass.
 
 ## Post-optimization state (2026-12-27 strict review pass)
 
-- Local `main` is ahead of `origin/main` by the optimization pass (not yet pushed); enumerate with `git log --oneline edee24e..main`.
-- Pass range: 16+ commits from `2f1a1b8` (first) up to current `main` on top of anchor `edee24e`.
+- **PUSHED**: `origin/main` == local `main` == `5a8f010` (fast-forward `edee24e..5a8f010`, 25 commits). Verify with `git fetch && git rev-parse origin/main`.
+- Pass range: 25 commits from `2f1a1b8` (first) up to `5a8f010` on top of anchor `edee24e`.
 - All commits are additive on top of the `rollback-pre-optimize-20261227` anchor; nothing has been force-pushed or rebased.
-- Verification at HEAD: `eval` 53/53 cases green (recall@5=1.0, mrr=1.0, ndcg@10=0.9919, stale_acc=1.0, forbidden=0); E2E 23 scenario groups / 558 assertions PASSED.
-- To publish: `git push origin main` (fast-forward). To discard everything: `git reset --hard rollback-pre-optimize-20261227`.
+- Verification at HEAD: `eval` 53/53 cases green (recall@5=1.0, mrr=1.0, ndcg@10=0.9919, stale_acc=1.0, forbidden=0); E2E 24 scenario groups / 568 assertions PASSED; clean build from committed sources.
+- Local rollback still available: `git reset --hard rollback-pre-optimize-20261227` (rewinds local `main` to the anchor; the pushed history on origin is unaffected).
 
 ## Remote
 
