@@ -374,6 +374,7 @@ try {
     $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--json') -DataDir $autoSleepDir
     $autoJson = ConvertFrom-MemlogJson $r.StdOut 'first auto sleep'
     Assert-True ($autoJson.executed -eq $true) 'auto sleep executes shallow when new events exist'
+    Assert-True ($autoJson.event_count -ge 1 -and $autoJson.session_count -ge 1) 'executed sleep reports real event/session counts instead of zeros'
     Assert-True (Test-Path -LiteralPath (Join-Path $autoSleepDir 'l1/sleep_state.json')) 'sleep_state.json created'
     $state = ConvertFrom-MemlogJson ([System.IO.File]::ReadAllText((Join-Path $autoSleepDir 'l1/sleep_state.json'))) 'sleep_state.json'
     Assert-True ($state.last_shallow_ts -gt 0) 'sleep_state.json records last_shallow_ts'
@@ -412,6 +413,13 @@ try {
     $r = Invoke-Memlog -Arguments @('sleep', '--auto', '--force', '--json') -DataDir $autoSleepDir
     $forceJson = ConvertFrom-MemlogJson $r.StdOut 'forced auto sleep'
     Assert-True ($forceJson.executed -eq $true) 'sleep --auto --force executes even when gates closed'
+
+    # sessions.txt is a cache: losing it must not under-count sessions in the fast path
+    Remove-Item -LiteralPath (Join-Path $autoSleepDir 'l1/sessions.txt') -Force -ErrorAction SilentlyContinue
+    $null = Invoke-Memlog -Arguments @('record', '--content', 'session recorded after cache loss', '--project-root', $RepoA, '--session', 'auto_s6') -DataDir $autoSleepDir
+    $r = Invoke-Memlog -Arguments @('sleep', '--shallow', '--json') -DataDir $autoSleepDir
+    $cacheLossJson = ConvertFrom-MemlogJson $r.StdOut 'shallow after sessions.txt loss'
+    Assert-True ($cacheLossJson.session_count -ge 6) 'sleep derives session count from meta even when sessions.txt is lost'
 
     # 7. status & doctor
     $script:StepCount++

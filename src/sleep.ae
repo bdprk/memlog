@@ -2250,16 +2250,13 @@ fn sleep_run_locked(
                 push(fast_meta, l1_meta_from_event(&delta_events[di]));
                 di += 1;
             }
-            fast_sessions = l1_sessions_load_ids(data_dir);
+            // Derive the session set from the authoritative meta records + delta
+            // events instead of the sessions.txt cache, so a missing or stale
+            // sessions.txt cannot under-count sessions in the fast path.
             var sess_set: Map[string, i64] = map_new();
-            var si = 0;
-            while si < len(fast_sessions) {
-                sess_set[slice(fast_sessions[si], 0, len(fast_sessions[si]))] = 1;
-                si += 1;
-            }
-            di = 0;
-            while di < len(delta_events) {
-                let sid = slice(delta_events[di].session_id, 0, len(delta_events[di].session_id));
+            var msi = 0;
+            while msi < len(fast_meta) {
+                let sid = slice(fast_meta[msi].session_id, 0, len(fast_meta[msi].session_id));
                 if len(sid) > 0 {
                     match map_get(sess_set, sid) {
                         IntResult::Ok(_) => {}
@@ -2269,7 +2266,7 @@ fn sleep_run_locked(
                         }
                     }
                 }
-                di += 1;
+                msi += 1;
             }
             fast_ok = true;
         }
@@ -2393,6 +2390,8 @@ fn sleep_run_locked(
     report.executed = true;
     report.skipped = false;
     report.reason = "ok";
+    report.event_count = event_count;
+    report.session_count = session_count;
     report.new_events = pre_new_events;
     report.new_sessions = pre_new_sessions;
     report.new_sessions_since_deep = pre_new_sessions_since_deep;
