@@ -198,7 +198,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1
 - `--baseline FILE --threshold N`：检测 `recall_at_5`、`recall_at_10`、`mrr`、`ndcg_at_10`、`stale_accuracy` 与 `forbidden_cases` 回归；存在回归返回退出码 `2`，无回归返回 `0`。
 - `--no-fail`：未指定基线时跳过硬阈值失败；默认硬阈值仍要求 `recall@5 >= 0.96`、`recall@10 == 1.0`、`mrr >= 0.97`、`ndcg@10 >= 0.95`、`stale_acc == 1.0`。
 
-端到端测试使用真实 `memlog.exe`（21 组场景、518 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
+端到端测试使用真实 `memlog.exe`（21 组场景、519 条断言），覆盖全部 CLI、`record --supersedes`、`retract --event`、`explain --event` 的 `superseded=true` 与 `filter_reason="retracted"` 归因、诊断只读性、真实 `git worktree` 跨目录归一化检索、可选混合检索、L1 分段/Compaction、L0 `--apply` diff、`watch` 守护、OKF 增量导出/只读团队导入/隐私隔离、`eval` 归因与基线门禁、`doctor --deep` 真实坏行/越界 offset、三路日志采集、OKF 导出与 MCP stdio 交互；路径已适配跨平台，可在 Windows / Linux / macOS 的 pwsh 7 下运行；构建前会先删除已存在的 `memlog.exe`，可稳定重复运行。
 
 ## CI 与发布
 
@@ -225,6 +225,10 @@ CI 将基线与金标一起放在发布包的 eval/ 目录。上传前在独立�
 ### 外部向量接口验证
 
 E2E 在本地回环地址运行兼容 OpenAI 接口的字符二元组向量服务。服务对每段输入独立计算 256 维归一化频率向量。测试通过真实 sleep 和 explain 检查不同查询的向量首位结果，并覆盖服务不可用时的 BM25 回退。该用例验证接口与排序，不衡量神经模型的语义质量。
+
+### 查询时间
+
+使用 search --now 指定 Unix 秒时，排名衰减和 JSON 字段 age_days 使用同一时间。事件时间晚于查询时间时，天数取零。
 
 ### 分片读取边界
 

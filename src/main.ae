@@ -465,7 +465,7 @@ fn main_cmd_search(argv: &Vec[string], ci: i64, data_dir: &string) -> () {
         hits = memlog_search_at(data_dir, query, project_root, file_filter, limit, now_ts);
     }
     if has_flag(argv, "--json") {
-        print(memlog_hits_json(&hits));
+        print(memlog_hits_json_at(&hits, now_ts));
         return;
     }
     main_print_hits(&hits);

@@ -1104,9 +1104,8 @@ fn mem_f64_json(value: f64) -> string {
     return text;
 }
 
-pub fn memlog_hits_json(hits: &Vec[MemHit]) -> string {
+pub fn memlog_hits_json_at(hits: &Vec[MemHit], now_ts: i64) -> string {
     var items: Vec[string] = Vec[];
-    let now_ts = now_seconds();
     var i = 0;
     while i < len(hits) {
         var age_days = 0.0;
@@ -2278,7 +2277,7 @@ gen: &mut MemIdGen
         let file_filter = mem_arg_string(doc, arg_obj, "file_filter");
         let limit = mem_arg_i64(doc, arg_obj, "limit", 10);
         let hits = memlog_search(data_dir, query, project_root, file_filter, limit);
-        return mcp_server_tool_text_reply(doc, root, memlog_hits_json(&hits), false);
+        return mcp_server_tool_text_reply(doc, root, memlog_hits_json_at(&hits, now_seconds()), false);
     }
     if name == "memory_read_context" {
         let session_id = mem_arg_string(doc, arg_obj, "session_id");

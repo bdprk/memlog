@@ -615,9 +615,10 @@ try {
         Assert-True ($mTerm.PSObject.Properties.Name -contains $field) "matched term includes $field"
     }
     Assert-True (@($topDoc.unmatched_terms) -contains 'nonexistenttoken') 'explain unmatched_terms lists unmatched query token'
-    $fixedNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $fixedNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 86400
     $r = Invoke-Memlog -Arguments @('search', 'quasarDecisionAlpha', '--project-root', $RepoA, '--limit', '5', '--now', ([string]$fixedNow), '--json') -DataDir $DataDir
     $sHits = @(ConvertFrom-MemlogJson $r.StdOut 'search consistency check')
+    Assert-True ([Math]::Abs($sHits[0].age_days - ($fixedNow - $sHits[0].timestamp) / 86400.0) -lt 1e-10) 'search JSON age_days uses the same explicit clock as scoring'
     $rExFixed = Invoke-Memlog -Arguments @('explain', 'quasarDecisionAlpha', '--project-root', $RepoA, '--limit', '5', '--now', ([string]$fixedNow), '--json') -DataDir $DataDir
     $exFixed = ConvertFrom-MemlogJson $rExFixed.StdOut 'explain fixed now'
     foreach ($sd in $exFixed.docs) {
