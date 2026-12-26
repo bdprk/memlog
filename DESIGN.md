@@ -320,7 +320,7 @@ pwsh -NoProfile -File tests\e2e_test.ps1 -SkipBuild
 
 ### 平台构建
 
-macOS CI 在临时检出的 AE 源码根目录执行 `git apply ../../memlog/scripts/macos/runtime.patch`，以 poll 和 getaddrinfo 适配单套接字等待及 IPv4 解析，再编译 AE。macOS 在 AE 编译 memlog 时将 scripts/macos 加入 CPATH。SDK 缺少 C11 threads.h 时，兼容头用系统 pthread 实现 AE 1.0.2 生成代码引用的线程接口。产物仍为单二进制。CI 通过独立 pwsh 进程运行 E2E，使用该进程退出码判定结果。OKF 的 decisions 和 sessions 均写入实际子目录。
+macOS CI 在临时检出的 AE 源码根目录执行 `git apply ../../memlog/scripts/macos/runtime.patch`，启用 _DARWIN_C_SOURCE 以提供文件锁和信号声明，并用 poll 和 getaddrinfo 适配单套接字等待及 IPv4 解析，再编译 AE。macOS 在 AE 编译 memlog 时将 scripts/macos 加入 CPATH。SDK 缺少 C11 threads.h 时，兼容头用系统 pthread 实现 AE 1.0.2 生成代码引用的线程接口。产物仍为单二进制。CI 通过独立 pwsh 进程运行 E2E，使用该进程退出码判定结果。OKF 的 decisions 和 sessions 均写入实际子目录。
 
 ### 发布包自检
 

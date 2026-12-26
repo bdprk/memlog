@@ -102,3 +102,14 @@
  #endif
  }
  static inline bool ae_net_tcp_accept_timeout(int64_t handle, int64_t ms, int64_t *out, size_t line, size_t column) {
+--- a/crates/ae-codegen-c/src/runtime.rs
++++ b/crates/ae-codegen-c/src/runtime.rs
+@@ -13,7 +13,7 @@
+ pub(crate) fn emit_preamble(out: &mut String, program: &str) {
+     out.push_str(
+         "#if !defined(_WIN32) && !defined(_GNU_SOURCE)\n\
+-         #define _GNU_SOURCE\n\
++         #define _DARWIN_C_SOURCE 1\n#define _GNU_SOURCE\n\
+          #endif\n\
+          #if !defined(_WIN32) && !defined(_XOPEN_SOURCE)\n\
+          #define _XOPEN_SOURCE 700\n\
