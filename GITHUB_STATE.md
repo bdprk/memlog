@@ -4,8 +4,8 @@ Captured: 2026-12-27 (Asia/Shanghai), before comprehensive optimization pass.
 
 ## Post-optimization state (2026-12-27 strict review pass)
 
-- Local `main` is 13 commits ahead of `origin/main` (not yet pushed).
-- HEAD: `eb4edeb test(eval): lock kana/hangul retrieval with 3 golden cases and refreshed baseline`.
+- Local `main` is 15 commits ahead of `origin/main` (not yet pushed).
+- HEAD: `0369b2b perf: A/B benchmark vs rollback anchor (cold -28%, search -51% at 10k; no regressions)`.
 - All commits are additive on top of the `rollback-pre-optimize-20261227` anchor; nothing has been force-pushed or rebased.
 - Verification at HEAD: `eval` 53/53 cases green (recall@5=1.0, mrr=1.0, ndcg@10=0.9919, stale_acc=1.0, forbidden=0); E2E 23 scenario groups / 558 assertions PASSED.
 - To publish: `git push origin main` (fast-forward). To discard everything: `git reset --hard rollback-pre-optimize-20261227`.
